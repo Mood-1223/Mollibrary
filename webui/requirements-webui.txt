@@ -1,0 +1,5 @@
+# WebUI 控制台附加依赖（主依赖见项目根目录 requirements.txt）
+# 安装: pip install -r webui/requirements-webui.txt
+fastapi>=0.110
+uvicorn>=0.29
+python-multipart>=0.0.9

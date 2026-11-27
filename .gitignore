@@ -139,12 +139,19 @@ log/
 *.txt
 *.bin
 
+# 例外：以下 .txt 依赖清单 / 示例文件需要入库
+!requirements.txt
+!prompt_template_sample.txt
+!webui/requirements-webui.txt
+
 # WebUI runtime artifacts
 webui/runs/
 webui/schedule.json
 webui/last_task.json
 webui/frontend/node_modules/
 # 注: webui/frontend/dist/ 特意入库，克隆后无需 Node 环境即可运行 WebUI
+!webui/frontend/dist/
+!webui/frontend/dist/**
 
 # 本地配置（含 API Key，切勿上传！）
 config.json
