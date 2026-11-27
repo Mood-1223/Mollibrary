@@ -108,7 +108,7 @@ Mollibrary/
 
 ## ⚖️ 许可证与致谢
 
-本项目基于 [Yihong0618](https://github.com/Yihong0618) 的 [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker)（[MIT 许可证](./LICENSE)）修改而来——没有原作就没有 Mollibrary，强烈建议去给原项目点个 ⭐。
+本项目基于 [Yihong0618](https://github.com/Yihong0618) 的 [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker)（[MIT 许可证](./LICENSE)）修改而来——没有原作就没有 Mollibrary，强烈建议去给原项目点个 ⭐。WebUI 界面风格参考了 [AstrBot](https://github.com/AstrBotDevs/AstrBot)。
 
 本版本的主要改动：新增 WebUI 控制台（FastAPI + Vue 3 + 定时调度）、`config.json` 配置加载、断点进度提取/恢复工具、翻译稳定性与超时处理改进。
 

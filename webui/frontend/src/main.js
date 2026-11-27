@@ -9,7 +9,7 @@ import '@mdi/font/css/materialdesignicons.css'
 import App from './App.vue'
 import './globals.css'
 
-// 主题色值取自 AstrBot dashboard（LightTheme.ts / DarkTheme.ts）
+// Vuetify 主题：浅色 / 深色双色板
 const vuetify = createVuetify({
   components,
   directives,
