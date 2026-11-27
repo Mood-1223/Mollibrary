@@ -106,7 +106,7 @@ Mollibrary/
 
 ## ⚖️ License & Credits
 
-This project is a modified version of [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker) by [Yihong0618](https://github.com/Yihong0618), released under the [MIT License](./LICENSE) — no original, no Mollibrary. The upstream project deserves your ⭐.
+This project is a modified version of [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker) by [Yihong0618](https://github.com/Yihong0618), released under the [MIT License](./LICENSE) — no original, no Mollibrary. The upstream project deserves your ⭐. The WebUI design takes cues from [AstrBot](https://github.com/AstrBotDevs/AstrBot).
 
 Changes in this fork: a WebUI console (FastAPI + Vue 3 with scheduling), `config.json` loading, checkpoint extraction/recovery helpers, and translation resilience/timeout improvements.
 

@@ -1,8 +1,7 @@
 # Mollibrary WebUI · 网页控制台
 
 为 `bilingual_book_maker` 提供的图形化控制台：**FastAPI 后端 + Vue 3 / Vuetify 前端**
-（界面风格参考 [AstrBot](https://github.com/AstrBotDevs/AstrBot) dashboard，Material Design 深浅双主题），
-完整覆盖命令行能力，并新增定时运行窗口与实时进度监控。
+（Material Design 深浅双主题），完整覆盖命令行能力，并新增定时运行窗口与实时进度监控。
 
 ## 快速开始
 
@@ -50,7 +49,7 @@ npm run build    # 产物输出到 frontend/dist，由后端直接托管
 ```
 
 技术栈：Vue 3 + Vuetify（Material Design）+ vue-router + @mdi/font；
-主题色值取自 AstrBot dashboard 的 `LightTheme.ts` / `DarkTheme.ts`，默认深色，可一键切换浅色。
+默认深色主题，可一键切换浅色。
 
 ## 主要 API
 
