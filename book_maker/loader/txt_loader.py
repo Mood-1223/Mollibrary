@@ -21,6 +21,9 @@ class TXTBookLoader(BaseBookLoader):
         single_translate=False,
         context_flag=False,
         temperature=1.0,
+        translation_first=False,
+        translation_profile="standard",
+        max_segment_chars=320,
     ) -> None:
         self.txt_name = txt_name
         self.translate_model = model(
@@ -28,6 +31,7 @@ class TXTBookLoader(BaseBookLoader):
             language,
             api_base=model_api_base,
             temperature=temperature,
+            translation_profile=translation_profile,
             **prompt_config_to_kwargs(prompt_config),
         )
         self.is_test = is_test
@@ -37,6 +41,10 @@ class TXTBookLoader(BaseBookLoader):
         self.test_num = test_num
         self.batch_size = 10
         self.single_translate = single_translate
+        self.translation_first = translation_first
+        # glossary prescan switches, set by cli.py after construction
+        self.glossary_flag = False
+        self.glossary_refresh = False
 
         try:
             with open(f"{txt_name}", encoding="utf-8") as f:
@@ -58,6 +66,23 @@ class TXTBookLoader(BaseBookLoader):
         pass
 
     def make_bilingual_book(self):
+        if getattr(self, "glossary_flag", False):
+            from book_maker.glossary import ensure_glossary
+
+            paragraphs = [
+                line.strip()
+                for line in self.origin_book
+                if line.strip() and not self._is_special_text(line.strip())
+            ]
+            self.translate_model.set_glossary(
+                ensure_glossary(
+                    Path(self.txt_name),
+                    self.translate_model,
+                    paragraphs,
+                    refresh=getattr(self, "glossary_refresh", False),
+                )
+            )
+
         index = 0
         p_to_save_len = len(self.p_to_save)
 
@@ -78,8 +103,21 @@ class TXTBookLoader(BaseBookLoader):
                         print(e)
                         raise Exception("Something is wrong when translate") from e
                     self.p_to_save.append(temp)
-                    if not self.single_translate:
-                        self.bilingual_result.append(batch_text)
+                else:
+                    # resume: fetch the already-translated batch back so the
+                    # final book contains the WHOLE text (previously resumed
+                    # batches were skipped entirely and the output only held
+                    # the second half). Special batches `continue` before
+                    # `index +=` and p_to_save only stores non-special
+                    # batches, so this mapping is exact.
+                    temp = self.p_to_save[index // self.batch_size]
+                if self.single_translate:
+                    self.bilingual_result.append(temp)
+                elif self.translation_first:
+                    self.bilingual_result.append(temp)
+                    self.bilingual_result.append(batch_text)
+                else:
+                    self.bilingual_result.append(batch_text)
                     self.bilingual_result.append(temp)
                 index += self.batch_size
                 if self.is_test and index > self.test_num:
@@ -95,7 +133,7 @@ class TXTBookLoader(BaseBookLoader):
             print("you can resume it next time")
             self._save_progress()
             self._save_temp_book()
-            sys.exit(0)
+            sys.exit(0 if isinstance(e, KeyboardInterrupt) else 1)
 
     def _save_temp_book(self):
         index = 0
@@ -106,11 +144,21 @@ class TXTBookLoader(BaseBookLoader):
 
         for i in range(len(sliced_list)):
             batch_text = "".join(sliced_list[i])
-            self.bilingual_temp_result.append(batch_text)
-            if self._is_special_text(self.origin_book[i]):
+            if self._is_special_text(batch_text):
+                self.bilingual_temp_result.append(batch_text)
                 continue
             if index < len(self.p_to_save):
-                self.bilingual_temp_result.append(self.p_to_save[index])
+                temp = self.p_to_save[index]
+                if self.single_translate:
+                    self.bilingual_temp_result.append(temp)
+                elif self.translation_first:
+                    self.bilingual_temp_result.append(temp)
+                    self.bilingual_temp_result.append(batch_text)
+                else:
+                    self.bilingual_temp_result.append(batch_text)
+                    self.bilingual_temp_result.append(temp)
+            else:
+                self.bilingual_temp_result.append(batch_text)
             index += 1
 
         self.save_file(

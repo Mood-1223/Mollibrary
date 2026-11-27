@@ -1,0 +1,5 @@
+# 行尾规范：防止跨平台行尾污染。
+# （曾因 start_webui.sh 被存成 CRLF，导致 shebang 变 "bash\r" 无法运行。）
+*.sh text eol=lf
+*.bat text eol=crlf
+bootstrap.py text eol=lf

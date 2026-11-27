@@ -18,6 +18,35 @@ const snack = reactive({ show: false, text: '', color: 'success' })
 const toc = ref(null)
 const tocLoading = ref(false)
 const checkedChapters = ref({})
+const readerOpen = ref(false)
+const reader = ref(null)
+const readerLoading = ref(false)
+const readerError = ref('')
+let readerBook = ''
+let readerPreview = false
+let readerRequest = 0
+
+async function loadChapter(chapter) {
+  const request = ++readerRequest
+  readerLoading.value = true
+  readerError.value = ''
+  try {
+    const result = await api.readTranslation(readerBook, readerPreview, chapter)
+    if (request === readerRequest) reader.value = result
+  } catch (e) {
+    if (request === readerRequest) readerError.value = e.message
+  } finally {
+    if (request === readerRequest) readerLoading.value = false
+  }
+}
+
+function openReader(preview) {
+  readerBook = selected.value.name
+  readerPreview = preview
+  reader.value = null
+  readerOpen.value = true
+  loadChapter()
+}
 
 const filtered = computed(() =>
   books.value.filter((b) => b.name.toLowerCase().includes(query.value.toLowerCase())))
@@ -106,6 +135,31 @@ onMounted(load)
   <div>
     <v-snackbar v-model="snack.show" :color="snack.color" timeout="3000" location="bottom right">{{ snack.text }}</v-snackbar>
 
+    <v-dialog v-model="readerOpen" max-width="760" scrollable>
+      <v-card>
+        <v-card-title>{{ readerPreview ? '阅读试译' : '阅读译本' }}</v-card-title>
+        <div v-if="reader" class="px-6">
+          <v-select :model-value="reader.chapter" :items="reader.chapters" label="章节"
+                    density="compact" :disabled="readerLoading" @update:model-value="loadChapter" />
+        </div>
+        <v-card-text>
+          <v-progress-linear v-if="readerLoading" indeterminate color="primary" />
+          <v-alert v-else-if="readerError" type="error" variant="tonal">{{ readerError }}</v-alert>
+          <article v-else-if="reader" :key="reader.chapter" class="reader-text">
+            <template v-for="(block, index) in reader.blocks" :key="index">
+              <h2 v-if="block.heading">{{ block.text }}</h2>
+              <p v-else>{{ block.text }}</p>
+            </template>
+            <p v-if="!reader.blocks.length">本章没有可显示的文字。</p>
+          </article>
+        </v-card-text>
+        <v-card-actions>
+          <v-spacer />
+          <v-btn @click="readerOpen = false">关闭</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+
     <!-- 删除确认 -->
     <v-dialog v-model="delTarget" max-width="420">
       <v-card v-if="delTarget">
@@ -181,6 +235,8 @@ onMounted(load)
                   <v-chip v-if="b.has_bilingual" size="x-small" color="success" variant="tonal"
                           prepend-icon="mdi-check">已有译本</v-chip>
                   <v-chip v-if="b.bin_done" size="x-small" color="warning" variant="tonal">译至 {{ b.bin_done }} 段</v-chip>
+                  <v-chip v-if="b.terms_count" size="x-small" color="info" variant="tonal"
+                          prepend-icon="mdi-format-list-text">术语 {{ b.terms_count }}</v-chip>
                   <v-chip v-if="!b.has_bilingual && !b.bin_done" size="x-small" variant="outlined">未翻译</v-chip>
                 </div>
               </v-card-text>
@@ -201,6 +257,23 @@ onMounted(load)
             </v-btn>
           </v-card-title>
           <v-card-text>
+            <v-btn v-if="selected?.has_bilingual && selected.type === 'epub'" class="mb-3" size="small"
+                   variant="text" prepend-icon="mdi-book-open-variant" @click="openReader(false)">
+              阅读译本
+            </v-btn>
+            <v-btn v-if="selected?.has_preview && selected.type === 'epub'" class="mb-3" size="small"
+                   variant="text" prepend-icon="mdi-book-open-variant" @click="openReader(true)">
+              阅读试译
+            </v-btn>
+            <v-btn v-if="selected?.has_preview" class="mb-3" size="small" variant="text" prepend-icon="mdi-file-eye-outline"
+                   :href="api.downloadUrl(selected.name.replace(/\.[^.]+$/, '') + '_bilingual_preview.' + selected.type)">
+              下载试译
+            </v-btn>
+            <v-btn v-if="selected?.has_bilingual && selected.type === 'epub'" class="mb-3" size="small"
+                   variant="text" prepend-icon="mdi-book-arrow-right-outline"
+                   href="https://www.amazon.co.jp/sendtokindle" target="_blank" rel="noopener noreferrer">
+              打开 Send to Kindle
+            </v-btn>
             <div v-if="!selected" class="text-center text-medium-emphasis pa-8">
               <v-icon size="40" class="mb-3" style="opacity:.5">mdi-book-search-outline</v-icon>
               <div>从左侧选择一本书，</div>
@@ -306,6 +379,9 @@ onMounted(load)
 </template>
 
 <style scoped>
+.reader-text { font-size: 1.0625rem; line-height: 1.8; overflow-wrap: anywhere; }
+.reader-text p, .reader-text h2 { margin: 0 0 1em; white-space: pre-wrap; }
+
 .dropzone-over { border-color: rgb(var(--v-theme-primary)) !important; background: rgba(var(--v-theme-primary), 0.06) !important; }
 .text-truncate-2 {
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;

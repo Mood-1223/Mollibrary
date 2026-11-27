@@ -60,10 +60,10 @@ Using Caiyun model to translate. The api currently only support:
 1. Simplified Chinese <-> English
 2. Simplified Chinese <-> Japanese
 
-The official Caiyun has provided a test token (3975l6lr5pcbvidl6jl2). You can apply your own token by following this [tutorial].(https://bobtranslate.com/service/translate/caiyun.html)
+The official Caiyun has provided a test token for testing. You can apply for your own token by following this [tutorial].(https://bobtranslate.com/service/translate/caiyun.html)
 
             
-    bbook_maker --model caiyun --caiyun_key 3975l6lr5pcbvidl6jl2 --book_name test_books/animal_farm.epub
+    bbook_maker --model caiyun --caiyun_key $CAIYUN_API_KEY --book_name test_books/animal_farm.epub
 
 ### DEEPL
 

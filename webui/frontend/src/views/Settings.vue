@@ -1,11 +1,20 @@
 <script setup>
 import { computed, onMounted, reactive, ref } from 'vue'
 import { api } from '../api'
+import { fmtBytes } from '../store'
 
 const languages = ref([])
 const langItems = computed(() => languages.value.map((l) => ({ code: l.code, label: `${l.code} · ${l.name}` })))
 const info = ref({})
-const cfg = reactive({ model_name: '', api_key: '', api_base: '', language: 'zh-hans', temperature: 1.0, prompt: '' })
+const cfg = reactive({
+  model_name: '', api_key: '', api_base: '', language: 'zh-hans', temperature: 1.0,
+  prompt: '', translation_profile: 'standard', max_segment_chars: 320, glossary: false,
+})
+const hyMtModel = 'hf.co/tencent/Hy-MT2-1.8B-GGUF:Q4_K_M'
+const localRuntime = ref('llama')
+const hyMtCommand = computed(() => localRuntime.value === 'llama'
+  ? 'llama serve -hf tencent/Hy-MT2-1.8B-GGUF:Q4_K_M --alias hymt2-local --host 127.0.0.1 --port 8080 -ngl 99'
+  : `ollama pull ${hyMtModel}`)
 const showKey = ref(false)
 const busy = ref(false)
 const msg = ref({ type: '', text: '' })
@@ -25,6 +34,55 @@ async function load() {
   languages.value = await api.languages()
   Object.assign(cfg, await api.config())
   if (cfg.api_base) fetchModels(true)
+  loadCache()
+}
+
+// ---- 缓存清理 ----
+const cache = ref({ books: [], grand_total: 0 })
+const cacheLoading = ref(false)
+const clearing = ref(false)
+const clearTarget = ref(null)      // 单本清除确认（delTarget 式）
+const clearAllConfirm = ref(false) // 全部清除二次确认
+
+const tempSize = (row) => (row.temp || []).reduce((s, t) => s + t.size, 0)
+
+async function loadCache() {
+  cacheLoading.value = true
+  try {
+    cache.value = await api.cache()
+  } catch (e) {
+    snack.text = `缓存清单加载失败：${e.message}`; snack.color = 'error'; snack.show = true
+  } finally {
+    cacheLoading.value = false
+  }
+}
+
+async function clearOne(name) {
+  clearTarget.value = null
+  clearing.value = true
+  try {
+    await api.clearCache({ name })
+    await loadCache()
+    snack.text = '该书缓存已清除'; snack.color = 'success'; snack.show = true
+  } catch (e) {
+    snack.text = e.message; snack.color = 'error'; snack.show = true
+  } finally {
+    clearing.value = false
+  }
+}
+
+async function clearAll() {
+  clearAllConfirm.value = false
+  clearing.value = true
+  try {
+    await api.clearCache({ all: 1 })
+    await loadCache()
+    snack.text = '全部缓存已清除'; snack.color = 'success'; snack.show = true
+  } catch (e) {
+    snack.text = e.message; snack.color = 'error'; snack.show = true
+  } finally {
+    clearing.value = false
+  }
 }
 
 async function fetchModels(silent = false) {
@@ -51,6 +109,29 @@ function onBaseBlur() {
   if (cfg.api_base && cfg.api_base !== lastFetchedBase) fetchModels()
 }
 
+function applyHyMtPreset() {
+  cfg.api_base = localRuntime.value === 'llama'
+    ? 'http://127.0.0.1:8080/v1'
+    : 'http://127.0.0.1:11434/v1'
+  cfg.api_key = ''
+  cfg.model_name = localRuntime.value === 'llama' ? 'hymt2-local' : hyMtModel
+  cfg.temperature = 0.7
+  cfg.translation_profile = 'hymt_fast'
+  cfg.max_segment_chars = 320
+  cfg.glossary = true
+  modelList.value = [cfg.model_name]
+  snack.text = '已应用 Hy-MT2 本机预设，请保存配置并测试连接'
+  snack.color = 'success'
+  snack.show = true
+}
+
+async function copyHyMtCommand() {
+  await navigator.clipboard.writeText(hyMtCommand.value)
+  snack.text = '启动命令已复制'
+  snack.color = 'success'
+  snack.show = true
+}
+
 async function save() {
   busy.value = true
   msg.value = { type: '', text: '' }
@@ -69,6 +150,7 @@ async function testConn() {
     testResult.value = await api.testConnection({
       api_key: cfg.api_key, api_base: cfg.api_base,
       model_name: cfg.model_name, language: cfg.language,
+      translation_profile: cfg.translation_profile,
     })
   } catch (e) {
     testResult.value = { ok: false, error: e.message }
@@ -84,6 +166,38 @@ onMounted(load)
       {{ snack.text }}
     </v-snackbar>
 
+    <!-- 单本清除确认 -->
+    <v-dialog v-model="clearTarget" max-width="420">
+      <v-card v-if="clearTarget">
+        <v-card-title class="text-h6">清除缓存？</v-card-title>
+        <v-card-text>
+          将清除《{{ clearTarget.name }}》的断点 / 术语 / 临时文件（共 {{ fmtBytes(clearTarget.total) }}），
+          译文成品保留。清除断点后再译将从头开始。
+        </v-card-text>
+        <v-card-actions>
+          <v-spacer />
+          <v-btn variant="text" @click="clearTarget = null">取消</v-btn>
+          <v-btn color="error" variant="flat" :loading="clearing" @click="clearOne(clearTarget.name)">清除</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+
+    <!-- 全部清除二次确认 -->
+    <v-dialog v-model="clearAllConfirm" max-width="420">
+      <v-card>
+        <v-card-title class="text-h6">清除全部缓存？</v-card-title>
+        <v-card-text>
+          将清除所有书籍的断点 / 术语 / 临时文件（合计 {{ fmtBytes(cache.grand_total) }}），
+          译文成品保留，不可恢复。
+        </v-card-text>
+        <v-card-actions>
+          <v-spacer />
+          <v-btn variant="text" @click="clearAllConfirm = false">取消</v-btn>
+          <v-btn color="error" variant="flat" :loading="clearing" @click="clearAll">全部清除</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+
     <v-row>
       <v-col cols="12" lg="7">
         <v-card class="mb-4">
@@ -93,6 +207,18 @@ onMounted(load)
           </v-card-title>
           <v-card-subtitle class="pt-2">写入项目根目录 config.json，命令行同样生效</v-card-subtitle>
           <v-card-text>
+            <v-alert type="info" variant="tonal" class="mb-4" title="推荐本机方案 · Hy-MT2 1.8B Q4">
+              <v-btn-toggle v-model="localRuntime" mandatory divided density="compact" class="mb-3">
+                <v-btn value="llama">llama.cpp · RX 580 Vulkan</v-btn>
+                <v-btn value="ollama">Ollama</v-btn>
+              </v-btn-toggle>
+              <div class="text-body-2 mb-2">先在终端运行以下命令。首次运行会下载模型，之后可完全离线使用。</div>
+              <code class="d-block mb-3" style="overflow-wrap:anywhere">{{ hyMtCommand }}</code>
+              <div class="d-flex ga-2 flex-wrap">
+                <v-btn size="small" variant="outlined" prepend-icon="mdi-content-copy" @click="copyHyMtCommand">复制命令</v-btn>
+                <v-btn size="small" color="primary" prepend-icon="mdi-tune-variant" @click="applyHyMtPreset">应用推荐配置</v-btn>
+              </div>
+            </v-alert>
             <v-text-field
               v-model="cfg.api_base"
               label="API Base"
@@ -143,6 +269,20 @@ onMounted(load)
             </v-row>
 
             <v-row class="mt-1">
+              <v-col cols="12" sm="7">
+                <v-select v-model="cfg.translation_profile"
+                          :items="[
+                            { title: '通用模式', value: 'standard' },
+                            { title: 'Hy-MT2 快速翻译', value: 'hymt_fast' },
+                            { title: 'Hy-MT2 文学翻译', value: 'hymt_literary' },
+                          ]"
+                          label="默认翻译档位" />
+              </v-col>
+              <v-col cols="12" sm="5">
+                <v-text-field v-model.number="cfg.max_segment_chars" type="number"
+                              :min="0" :max="5000" label="智能分段长度"
+                              hint="推荐 320；0 表示关闭" persistent-hint />
+              </v-col>
               <v-col cols="12" sm="5">
                 <div class="text-caption text-medium-emphasis mb-1">
                   Temperature：<b>{{ cfg.temperature }}</b>
@@ -202,6 +342,57 @@ onMounted(load)
                 <tr><td class="text-medium-emphasis">服务器时间</td><td style="font-family:'Roboto Mono',monospace">{{ info.time }}</td></tr>
               </tbody>
             </v-table>
+          </v-card-text>
+        </v-card>
+
+        <v-card class="mb-4">
+          <v-card-title class="text-subtitle-1 font-weight-bold d-flex align-center">
+            <v-icon start color="primary">mdi-broom</v-icon>缓存清理
+            <v-spacer />
+            <span class="text-caption text-medium-emphasis font-weight-regular mr-2"
+                  style="font-family:'Roboto Mono',monospace">
+              合计 {{ fmtBytes(cache.grand_total) }}
+            </span>
+            <v-btn icon size="small" variant="text" :loading="cacheLoading" @click="loadCache">
+              <v-icon>mdi-refresh</v-icon>
+            </v-btn>
+            <v-btn size="small" color="error" variant="tonal" prepend-icon="mdi-delete-alert-outline"
+                   :disabled="!cache.books.length" :loading="clearing" @click="clearAllConfirm = true">
+              全部清除
+            </v-btn>
+          </v-card-title>
+          <v-card-text>
+            <v-alert v-if="!cache.books.length" variant="outlined" type="info" class="text-body-2">
+              暂无缓存文件
+            </v-alert>
+            <v-list v-else density="compact" class="bg-transparent pa-0">
+              <v-list-item v-for="c in cache.books" :key="c.name" class="px-1">
+                <v-list-item-title class="text-body-2" style="word-break:break-all;line-height:1.4">
+                  {{ c.name }}
+                </v-list-item-title>
+                <v-list-item-subtitle style="font-family:'Roboto Mono',monospace">
+                  {{ fmtBytes(c.total) }}
+                </v-list-item-subtitle>
+                <template #append>
+                  <div class="d-flex align-center ga-1 flex-wrap justify-end" style="max-width:400px">
+                    <v-chip v-if="c.bin" size="x-small" color="warning" variant="tonal">断点 {{ fmtBytes(c.bin.size) }}</v-chip>
+                    <v-chip v-if="c.terms" size="x-small" color="info" variant="tonal">术语 {{ fmtBytes(c.terms.size) }}</v-chip>
+                    <v-chip v-if="tempSize(c)" size="x-small" variant="tonal">临时 {{ fmtBytes(tempSize(c)) }}</v-chip>
+                    <v-tooltip text="清除该书缓存" location="top">
+                      <template #activator="{ props }">
+                        <v-btn v-bind="props" icon size="x-small" variant="text" color="error"
+                               @click="clearTarget = c">
+                          <v-icon size="16">mdi-broom</v-icon>
+                        </v-btn>
+                      </template>
+                    </v-tooltip>
+                  </div>
+                </template>
+              </v-list-item>
+            </v-list>
+            <div class="text-caption text-medium-emphasis mt-3">
+              含续译断点 .bin / 术语库 / _bilingual_temp 中间文件；译文成品不在清理范围内。
+            </div>
           </v-card-text>
         </v-card>
 

@@ -32,7 +32,6 @@ def load_config(config_path):
     with open(config_path, encoding="utf-8") as f:
         cfg = json.load(f)
     print(f"[config] Loaded config from: {config_path}")
-    print(f"[config] Settings: {json.dumps(cfg, ensure_ascii=False, indent=2)}")
     return cfg
 
 
@@ -85,9 +84,27 @@ def apply_config(options, cfg):
     if "temperature" in cfg and options.temperature == 1.0:
         options.temperature = float(cfg["temperature"])
 
+    if "translation_profile" in cfg and options.translation_profile == "standard":
+        options.translation_profile = cfg["translation_profile"]
+
+    if "max_segment_chars" in cfg and options.max_segment_chars == 320:
+        options.max_segment_chars = int(cfg["max_segment_chars"])
+
     # single_translate
     if "single_translate" in cfg and not options.single_translate:
         options.single_translate = bool(cfg["single_translate"])
+
+    # glossary
+    if "glossary" in cfg and not options.glossary:
+        options.glossary = bool(cfg["glossary"])
+
+    # glossary_refresh
+    if "glossary_refresh" in cfg and not options.glossary_refresh:
+        options.glossary_refresh = bool(cfg["glossary_refresh"])
+
+    # translation_first
+    if "translation_first" in cfg and not options.translation_first:
+        options.translation_first = bool(cfg["translation_first"])
 
     # use_context
     if "use_context" in cfg and not options.context_flag:
@@ -268,6 +285,18 @@ def main():
         help="use ollama",
     )
     parser.add_argument(
+        "--translation-profile",
+        choices=["standard", "hymt_fast", "hymt_literary"],
+        default="standard",
+        help="translation pipeline profile",
+    )
+    parser.add_argument(
+        "--max-segment-chars",
+        type=int,
+        default=320,
+        help="split long plain EPUB paragraphs near this many characters; 0 disables",
+    )
+    parser.add_argument(
         "--language",
         type=str,
         choices=sorted(LANGUAGES.keys())
@@ -387,6 +416,21 @@ So you are close to reaching the limit. You have to choose your own value, there
         "--single_translate",
         action="store_true",
         help="output translated book, no bilingual",
+    )
+    parser.add_argument(
+        "--translation_first",
+        action="store_true",
+        help="put the translation before the original text in the bilingual output (has no effect together with --single_translate)",
+    )
+    parser.add_argument(
+        "--glossary",
+        action="store_true",
+        help="prescan the book with AI to build a per-book terminology database, then inject matched terms into every translation request so names are translated consistently",
+    )
+    parser.add_argument(
+        "--glossary_refresh",
+        action="store_true",
+        help="force regenerating the per-book terminology database even if one already exists (implies --glossary)",
     )
     parser.add_argument(
         "--use_context",
@@ -552,6 +596,9 @@ So you are close to reaching the limit. You have to choose your own value, there
         single_translate=options.single_translate,
         context_flag=options.context_flag,
         temperature=options.temperature,
+        translation_first=options.translation_first,
+        translation_profile=options.translation_profile,
+        max_segment_chars=options.max_segment_chars,
     )
     # other options
     if options.allow_navigable_strings:
@@ -610,6 +657,12 @@ So you are close to reaching the limit. You have to choose your own value, there
         e.batch_flag = options.batch_flag
     if options.batch_use_flag:
         e.batch_use_flag = options.batch_use_flag
+    if options.glossary:
+        e.glossary_flag = True
+    if options.glossary_refresh:
+        # refreshing the glossary implies building/using one
+        e.glossary_flag = True
+        e.glossary_refresh = True
 
     if options.model in ("gemini", "geminipro"):
         e.translate_model.set_interval(options.interval)

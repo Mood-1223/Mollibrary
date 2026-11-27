@@ -22,6 +22,19 @@ Use this option to set how many paragraph you want to translate for testing. Def
 
 Use this option to manually resume the process after an interruption.
 
+## Local translation profiles
+
+`--translation-profile standard|hymt_fast|hymt_literary`
+
+Use `hymt_fast` with a Hy-MT2 OpenAI-compatible local server for the official
+translation prompt and automatic structural repair. `hymt_literary` also
+selectively polishes long prose and suspicious translations.
+
+`--max-segment-chars 320`
+
+Long plain EPUB paragraphs are split at sentence boundaries into adjacent
+source/translation pairs. Set this to `0` to keep the original paragraphs.
+
 ## Retranslate (epub only)
 `--retranslate <translated_filepath, file_name_in_epub, start_str [, end_str]>`<br>
 
@@ -99,3 +112,29 @@ output 2200 tokens and maybe 200 tokens for other messages in the system message
 
 You have to choose your own
 value, there is no way to tell if the limit is reached before sending request.
+
+## Glossary (术语库)
+`--glossary` <br>
+
+翻译前先让 AI 预扫描全书，生成本书的专属术语库（人名、地名、专有名词等），正式翻译时参照该术语库，保证全书译名一致。术语库以 `.{书名}.terms.json` 的形式保存在书籍同目录下，续译（`--resume`）时会自动复用，无需重复扫描。
+
+```sh
+bbook_maker --book_name test_books/animal_farm.epub --openai_key ${openai_key} --glossary
+```
+
+`--glossary_refresh` <br>
+
+强制重新扫描并重新生成术语库（忽略已有的 `.{书名}.terms.json`）。当你对自动生成的术语译名不满意、或原书内容有更新时使用。
+
+```sh
+bbook_maker --book_name test_books/animal_farm.epub --openai_key ${openai_key} --glossary --glossary_refresh
+```
+
+## Translation first
+`--translation_first` <br>
+
+默认情况下双语输出为「原文在前、译文在后」，使用该选项后改为「译文排在原文之前」。注意：它与 `--single_translate`（仅输出译文、不保留原文）互斥，当两者同时指定时以 `--single_translate` 优先。
+
+```sh
+bbook_maker --book_name test_books/animal_farm.epub --openai_key ${openai_key} --translation_first
+```

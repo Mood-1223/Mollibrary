@@ -10,12 +10,12 @@ const snack = ref({ show: false, text: '', color: 'success' })
 
 const st = computed(() => task.status)
 
-const overnight = computed(() => form.value.start >= form.value.end)
+const overnight = computed(() => form.value.start > form.value.end)
 const windowLen = computed(() => {
   const [sh, sm] = form.value.start.split(':').map(Number)
   const [eh, em] = form.value.end.split(':').map(Number)
   let mins = eh * 60 + em - (sh * 60 + sm)
-  if (mins <= 0) mins += 24 * 60
+  if (mins < 0) mins += 24 * 60
   return `${Math.floor(mins / 60)} 小时 ${mins % 60 ? mins % 60 + ' 分' : ''}`.trim()
 })
 
@@ -47,7 +47,12 @@ function tickCountdown() {
 let pollTimer = null
 onMounted(async () => {
   await load()
-  pollTimer = setInterval(load, 15000)
+  pollTimer = setInterval(async () => {
+    try {
+      sched.value = await api.schedule()
+      tickCountdown()
+    } catch { /* 下次轮询重试 */ }
+  }, 15000)
 })
 onBeforeUnmount(() => { clearInterval(timer); clearInterval(pollTimer) })
 
@@ -70,9 +75,11 @@ async function bindCurrentTask() {
   if (!p) { snack.value = { show: true, text: '还没有运行过任务，请先在「翻译任务」页启动一次', color: 'warning' }; return }
   busy.value = true
   try {
-    sched.value = await api.saveSchedule({ task: { ...p, api_key: '' } })
-    await load()
+    sched.value = await api.saveSchedule({ task: { ...p, api_key: '', test: false } })
+    tickCountdown()
     snack.value = { show: true, text: '已绑定上次的任务配置', color: 'success' }
+  } catch (e) {
+    snack.value = { show: true, text: e.message, color: 'error' }
   } finally { busy.value = false }
 }
 
@@ -80,12 +87,18 @@ async function bindSelectedBook() {
   if (!appState.selectedBook) { snack.value = { show: true, text: '请先在书库中选择一本书', color: 'warning' }; return }
   busy.value = true
   try {
-    const base = appState.lastPayload || { language: 'zh-hans' }
+    const config = await api.config()
+    const { model_name, api_base, language, temperature, translation_profile,
+      max_segment_chars, single_translate, translation_first, glossary, use_context, prompt } = config
+    const base = { model_name, api_base, language, temperature, single_translate,
+      translation_profile, max_segment_chars, translation_first, glossary, use_context, prompt }
     sched.value = await api.saveSchedule({
       task: { ...base, book: appState.selectedBook, only_filelist: appState.onlyFilelist || '', api_key: '' },
     })
-    await load()
+    tickCountdown()
     snack.value = { show: true, text: '已绑定书库选中的书', color: 'success' }
+  } catch (e) {
+    snack.value = { show: true, text: e.message, color: 'error' }
   } finally { busy.value = false }
 }
 
@@ -109,7 +122,7 @@ function fmtIso(iso) { return iso ? iso.replace('T', ' ') : '—' }
           </v-card-title>
           <v-card-text>
             <v-sheet rounded="lg" class="pa-8 text-center" color="surface-variant">
-              <div class="text-caption text-medium-emphasis mb-4" style="letter-spacing:3px">每天自动开工 · 收工</div>
+              <div class="text-caption text-medium-emphasis mb-4" style="letter-spacing:3px">按运行 WebUI 的电脑时间</div>
               <div class="d-flex align-center justify-center ga-4">
                 <v-text-field v-model="form.start" type="time" hide-details
                               style="max-width:170px;font-size:20px" class="time-input" />
@@ -157,7 +170,7 @@ function fmtIso(iso) { return iso ? iso.replace('T', ' ') : '—' }
           </v-card-title>
           <v-card-text>
             <v-alert :type="sched.task_book ? 'info' : 'warning'" variant="tonal" density="compact" class="mb-4">
-              当前绑定：<b>{{ sched.task_book || '（未绑定 —— 不会自动启动）' }}</b>
+              当前绑定：<b>{{ sched.task_book || '（未绑定）' }}</b><span v-if="sched.completed"> · 已完成</span>
             </v-alert>
             <div class="d-flex ga-3 flex-wrap">
               <v-btn prepend-icon="mdi-bookmark-plus" :loading="busy" @click="bindSelectedBook">
@@ -169,7 +182,7 @@ function fmtIso(iso) { return iso ? iso.replace('T', ' ') : '—' }
               </v-btn>
             </div>
             <div class="text-caption text-medium-emphasis mt-3">
-              密钥使用「模型设置」页保存的默认配置；任务参数沿用最近一次手动运行的配置。
+              绑定所选书籍时使用已保存的模型设置。运行时从模型设置读取 API Key。
             </div>
           </v-card-text>
         </v-card>
@@ -228,10 +241,14 @@ function fmtIso(iso) { return iso ? iso.replace('T', ' ') : '—' }
 <style scoped>
 .pulse-dot { animation: pdot 1.4s ease-in-out infinite; }
 @keyframes pdot { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+.time-input :deep(.v-field__overlay) { background: #fff !important; }
 .time-input :deep(input) {
   font-family: 'Roboto Mono', monospace !important;
   font-size: 26px !important;
   font-weight: 500;
   text-align: center;
+  color: rgba(0, 0, 0, 0.87) !important;
+  color-scheme: light;
 }
+.time-input :deep(input::-webkit-calendar-picker-indicator) { cursor: pointer; opacity: 0.7; }
 </style>

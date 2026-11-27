@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useTheme } from 'vuetify'
 import { task, startTaskStream, hydrateLogs } from './store'
+import { docTask } from './docstore'
 
 const route = useRoute()
 const router = useRouter()
@@ -13,9 +14,16 @@ const NAV = [
   { to: '/task', name: 'task', label: '翻译任务', icon: 'mdi-translate' },
   { to: '/schedule', name: 'schedule', label: '定时计划', icon: 'mdi-clock-outline' },
   { to: '/settings', name: 'settings', label: '模型设置', icon: 'mdi-cog-outline' },
+  { to: '/docs', name: 'docs', label: '文档处理', icon: 'mdi-file-pdf-box' },
 ]
 
 const st = computed(() => task.status)
+// 文档处理任务状态（只读展示；SSE 由 DocumentProcessing.vue 自己开合，不在此启动）
+const dst = computed(() => docTask.status)
+const dstPct = computed(() => {
+  const v = Number(dst.value.pct)
+  return Number.isFinite(v) ? Math.min(100, Math.max(0, v)) : null
+})
 const stateMeta = computed(() => ({
   running: { color: 'success', text: '翻译进行中', pulse: true },
   stopping: { color: 'warning', text: '正在停止…', pulse: true },
@@ -75,6 +83,11 @@ onMounted(async () => {
           <template v-if="n.name === 'task' && st.state === 'running' && st.pct != null" #append>
             <v-chip size="x-small" color="success" variant="flat" class="num">
               {{ st.pct.toFixed(0) }}%
+            </v-chip>
+          </template>
+          <template v-else-if="n.name === 'docs' && dst.state === 'running' && dstPct != null" #append>
+            <v-chip size="x-small" color="primary" variant="flat" class="num">
+              {{ dstPct.toFixed(0) }}%
             </v-chip>
           </template>
         </v-list-item>

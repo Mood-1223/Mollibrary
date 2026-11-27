@@ -1,0 +1,28 @@
+# PDF -> EPUB/AZW3 子系统依赖（可选安装；不安装时翻译功能完全不受影响）
+# 安装： pip install -r requirements-pdf.txt
+#
+# ★ 安装顺序警告（实测踩中，勿删本段）★
+#   PyMuPDF 2.x 会拖入 pymupdf-layout -> onnxruntime，而 onnxruntime 要求 protobuf>=4.25.8；
+#   但既有翻译栈的 proto-plus 要求 protobuf<5.0.0、google-api-core 要求 <6.0.0，
+#   requirements.txt 原本钉的是 protobuf==4.25.3。
+#   若放任 pip 自由解析，protobuf 会被升到 7.x，导致
+#     import google.generativeai / import proto
+#   抛 AttributeError: module 'google._upb._message' has no attribute 'MessageMapContainer'
+#   —— --model google 翻译彻底失效（违反本子系统硬性要求 #13）。
+#   三个约束的交集是 >=4.25.8,<5，故下方显式钉住。
+#   安装完必须验证：
+#     pip check
+#     python -c "import google.generativeai, proto, onnxruntime, rapidocr, pymupdf; print('双栈 OK')"
+protobuf>=4.25.8,<5     # 同时满足 onnxruntime 与翻译栈，勿放宽上界
+
+PyMuPDF>=1.24
+Pillow>=10.0
+ebooklib>=0.18          # 已在主依赖中，此处仅声明
+# OCR（二选一或都装）
+rapidocr>=3.0           # 首选，自带 onnxruntime 模型
+onnxruntime>=1.17       # rapidocr 的推理后端；PyMuPDF 2.x 亦会拖入
+# rapidocr-onnxruntime>=1.3   # rapidocr 3.x 装不上时的替代
+# OCR 兜底：系统 tesseract 二进制（非 pip 包），通过 MOL_TESSERACT_CMD 或 PATH 发现
+# 测试夹具生成
+img2pdf>=0.5
+fpdf2>=2.7
