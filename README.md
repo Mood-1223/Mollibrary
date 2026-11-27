@@ -3,24 +3,26 @@
 # 📚 Mollibrary
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
-[![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org)
+[![Python](https://img.shields.io/badge/Python-3.9+-blue.svg)](https://www.python.org)
 [![WebUI](https://img.shields.io/badge/WebUI-Vue%203%20%2B%20FastAPI-brightgreen.svg)](./webui)
 
 **Mollibrary** is an AI bilingual book translation tool built on top of the excellent [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker). It keeps the full power of the original CLI and adds a **ready-to-use WebUI console** — pick books, configure models, schedule translation windows, and watch live progress, all from your browser.
 
-Supported formats: `epub` / `txt` / `srt`. Works with any **OpenAI-compatible endpoint** (OpenAI, DeepSeek, Ollama, one-api relays, …) as well as Claude, Gemini, DeepL and more.
+Supported formats: `epub` / `txt` / `srt`. Works with any **OpenAI-compatible endpoint** (OpenAI, DeepSeek, Ollama, one-api relays, …) as well as Claude, Gemini, DeepL, Groq, xAI and more.
 
-> This tool is intended **only for public-domain works**. Please read the [disclaimer](./disclaimer.md) before use.
+> ❤️ **Credits to the original**: This project is a modified version of [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker) by [Yihong0618](https://github.com/Yihong0618) ([MIT License](./LICENSE)) — **without the original there would be no Mollibrary. Please go give the upstream project a ⭐**.
+
+> ⚠️ This tool is intended **only for public-domain works**. Please read the [disclaimer](./disclaimer.md) before use.
 
 ---
 
 ## ✨ Highlights
 
 - **🖥️ WebUI console** — book library, translation tasks, scheduling, and model settings; no need to memorize CLI flags
-- **⏰ Scheduled translation windows** — e.g. run nightly `23:00 → 07:00` (overnight windows supported); auto-start, auto-pause, auto-resume from checkpoint each day until the whole book is done
+- **⏰ Scheduled translation windows** — e.g. run nightly `23:00 → 07:00` (overnight windows supported); auto-start, auto-pause, and auto-resume from checkpoint each day until the whole book is done
 - **📊 Live progress** — percentage bar, translation speed, ETA, and an SSE real-time log stream
 - **💾 Resumable** — checkpoints every 20 paragraphs; stop, crash, or scheduled pause and pick up exactly where you left off
-- **📖 TOC parsing** — auto-generated epub table of contents and per-chapter paragraph counts; translate only selected chapters
+- **📖 TOC parsing** — auto-generated epub table of contents with per-chapter paragraph counts; translate only selected chapters
 - **🔐 Key hygiene** — API keys are passed to the translation process via a temp config file, never in command-line arguments
 - **⌨️ CLI fully preserved** — all original command-line usage still works, see [docs/](./docs/)
 
@@ -30,7 +32,7 @@ Supported formats: `epub` / `txt` / `srt`. Works with any **OpenAI-compatible en
 git clone https://github.com/Mood-1223/Mollibrary.git
 cd Mollibrary
 pip install -r requirements.txt              # core translation deps
-pip install -r webui/requirements-webui.txt  # WebUI deps (fastapi / uvicorn)
+pip install -r webui/requirements-webui.txt  # WebUI deps (fastapi / uvicorn / python-multipart)
 ```
 
 ## 🚀 Quick start
@@ -44,7 +46,7 @@ python webui/server.py        # on Windows you can also run webui/start_webui.ba
 Open **http://127.0.0.1:8723**, then:
 
 1. **Library** — upload or pick a book; its table of contents is generated automatically
-2. **Task** — enter API Base / API Key / model name, choose a target language, hit *Start*
+2. **Task** — enter API Base / API Key / model name (the model list can be fetched automatically), choose a target language, hit *Start*
 3. Sip some tea and watch the progress bar do its thing ☕
 
 First-time setup: copy `config.example.json` to `config.json` and fill in your credentials (the real `config.json` is gitignored and will never be committed).
@@ -72,7 +74,7 @@ The translated book is written to `${book_name}_bilingual.epub`. See [docs/cmd.m
 | 📚 Library | List / drag-and-drop upload / delete books; epub TOC tree and chapter stats; per-chapter selection |
 | ⚡ Task | Model name, API key/base, target language, temperature, translation-only mode, context memory, custom prompt, test mode; live progress + log terminal |
 | ⏰ Schedule | Daily run window (overnight supported) with auto start/stop/resume; countdown and scheduler log |
-| ⚙️ Settings | Default config management (writes `config.json`, also used by the CLI); one-click connection test |
+| ⚙️ Settings | Default config management (writes `config.json`, also used by the CLI); one-click connection test; light/dark theme |
 
 Details in [webui/README.md](./webui/README.md).
 
@@ -82,7 +84,7 @@ Details in [webui/README.md](./webui/README.md).
 
 | Field | Description |
 | --- | --- |
-| `model` | Translation backend: `chatgptapi` / `claude` / `gemini` / `deepl` / `groq` / `xai` … |
+| `model` | Translation backend: `chatgptapi` / `claude` / `gemini` / `deepl` / `groq` / `xai` / `litellm` … |
 | `api_key` | API key for that backend |
 | `api_base` | OpenAI-compatible endpoint URL (omit for official OpenAI) |
 | `model_name` | Model id, e.g. `gpt-4o-mini` |
@@ -106,7 +108,7 @@ Mollibrary/
 
 ## ⚖️ License & Credits
 
-This project is a modified version of [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker) by [Yihong0618](https://github.com/Yihong0618), released under the [MIT License](./LICENSE) — no original, no Mollibrary. The upstream project deserves your ⭐. The WebUI design takes cues from [AstrBot](https://github.com/AstrBotDevs/AstrBot).
+This project is a modified version of [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker) by [Yihong0618](https://github.com/Yihong0618), released under the [MIT License](./LICENSE) — **without the original there would be no Mollibrary; please go give the upstream project a ⭐**. The WebUI also drew inspiration from some of the design ideas in [AstrBot](https://github.com/AstrBotDevs/AstrBot), which we gratefully acknowledge.
 
 Changes in this fork: a WebUI console (FastAPI + Vue 3 with scheduling), `config.json` loading, checkpoint extraction/recovery helpers, and translation resilience/timeout improvements.
 
