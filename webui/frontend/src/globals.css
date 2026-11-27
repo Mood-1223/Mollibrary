@@ -1,0 +1,59 @@
+/* 全局补充样式（主题与组件样式全部由 Vuetify 提供） */
+
+body {
+  font-family: Roboto, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif !important;
+}
+
+/* 日志终端：两种主题下都用深色底，保证可读性 */
+.log-terminal {
+  background: #0d1117;
+  color: #9fb6a8;
+  font-family: "Roboto Mono", ui-monospace, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.75;
+  padding: 14px 16px;
+  overflow-y: auto;
+  height: 100%;
+  border-radius: 0 0 12px 12px;
+}
+.log-terminal .tl { white-space: pre-wrap; word-break: break-all; animation: tline 0.25s ease-out; }
+.log-terminal .tl.t-webui { color: #f0b429; }
+.log-terminal .tl.t-progress { color: #52c41a; font-weight: 600; }
+.log-terminal .tl.t-error { color: #ff7875; }
+.log-terminal .tl.t-skip { color: #6e7681; }
+.log-terminal .cursor {
+  display: inline-block; width: 7px; height: 13px;
+  background: #52c41a; animation: blink 1s steps(2) infinite; vertical-align: -2px;
+}
+@keyframes blink { 50% { opacity: 0; } }
+@keyframes tline { from { opacity: 0; transform: translateY(4px); } }
+
+/* sparkline */
+.spark path.line { fill: none; stroke: #52c41a; stroke-width: 1.6; }
+.spark path.area { fill: rgba(82, 196, 26, 0.14); stroke: none; }
+
+/* 大百分比数字 */
+.big-pct {
+  font-family: Roboto, "Noto Sans SC", sans-serif;
+  font-weight: 700;
+  font-size: 72px;
+  line-height: 1;
+  letter-spacing: -2px;
+  font-variant-numeric: tabular-nums;
+}
+.big-pct .unit { font-size: 26px; opacity: 0.55; margin-left: 4px; letter-spacing: 0; }
+
+/* 倒计时 */
+.countdown-num {
+  font-family: "Roboto Mono", ui-monospace, monospace;
+  font-size: 42px; font-weight: 500; letter-spacing: 3px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 视图切换动画 */
+.view-enter-active { animation: viewin 0.3s cubic-bezier(0.22, 1, 0.36, 1); }
+@keyframes viewin { from { opacity: 0; transform: translateY(10px); } }
+
+/* 书籍卡片悬浮 */
+.book-card { transition: transform 0.18s ease, box-shadow 0.18s ease; cursor: pointer; }
+.book-card:hover { transform: translateY(-3px); }
