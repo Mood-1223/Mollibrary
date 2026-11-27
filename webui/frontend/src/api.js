@@ -48,6 +48,7 @@ export const api = {
   saveSchedule: (s) => req('/schedule', { method: 'PUT', body: s }),
 
   testConnection: (p) => req('/test_connection', { method: 'POST', body: p }),
+  fetchModels: (api_base, api_key) => req('/models/fetch', { method: 'POST', body: { api_base, api_key } }),
   outputs: () => req('/outputs'),
   downloadUrl: (name) => `${BASE}/download?name=${encodeURIComponent(name)}`,
 }

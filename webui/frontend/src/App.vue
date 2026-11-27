@@ -1,34 +1,41 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
-import { useRoute } from 'vue-router'
-import { icons } from './icons'
+import { useRoute, useRouter } from 'vue-router'
+import { useTheme } from 'vuetify'
 import { task, startTaskStream, hydrateLogs } from './store'
 
 const route = useRoute()
+const router = useRouter()
+const theme = useTheme()
 
 const NAV = [
-  { to: '/', name: 'bookshelf', label: '书库', icon: 'book' },
-  { to: '/task', name: 'task', label: '翻译任务', icon: 'play' },
-  { to: '/schedule', name: 'schedule', label: '定时计划', icon: 'clock' },
-  { to: '/settings', name: 'settings', label: '模型设置', icon: 'gear' },
+  { to: '/', name: 'bookshelf', label: '书库', icon: 'mdi-bookshelf' },
+  { to: '/task', name: 'task', label: '翻译任务', icon: 'mdi-translate' },
+  { to: '/schedule', name: 'schedule', label: '定时计划', icon: 'mdi-clock-outline' },
+  { to: '/settings', name: 'settings', label: '模型设置', icon: 'mdi-cog-outline' },
 ]
 
 const st = computed(() => task.status)
 const stateMeta = computed(() => ({
-  running: { lamp: 'lamp-run', text: '翻译进行中' },
-  stopping: { lamp: 'lamp-warn', text: '正在停止…' },
-  completed: { lamp: 'lamp-idle', text: '任务已完成' },
-  failed: { lamp: 'lamp-err', text: '任务异常退出' },
-  idle: { lamp: 'lamp-idle', text: '空闲' },
-}[st.value.state] || { lamp: 'lamp-idle', text: st.value.state }))
+  running: { color: 'success', text: '翻译进行中', pulse: true },
+  stopping: { color: 'warning', text: '正在停止…', pulse: true },
+  completed: { color: 'info', text: '任务已完成', pulse: false },
+  failed: { color: 'error', text: '任务异常退出', pulse: false },
+  idle: { color: 'grey', text: '空闲', pulse: false },
+}[st.value.state] || { color: 'grey', text: st.value.state, pulse: false }))
+
+function toggleTheme() {
+  const next = theme.global.current.value.dark ? 'light' : 'dark'
+  theme.global.name.value = next
+  localStorage.setItem('molly-theme', next)
+}
 
 const now = ref(new Date())
 setInterval(() => (now.value = new Date()), 1000)
 const clockStr = computed(() => {
   const d = now.value, p = (x) => String(x).padStart(2, '0')
-  return `${p(d.getHours())}:${p(d.getMinutes())}`
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
 })
-const secStr = computed(() => String(now.value.getSeconds()).padStart(2, '0'))
 
 onMounted(async () => {
   startTaskStream()
@@ -37,61 +44,90 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="shell">
-    <aside class="sidebar">
-      <router-link to="/" class="brand" style="text-decoration:none;color:inherit">
-        <div class="brand-mark">
-          <span class="seal">译</span>
-          <span class="txt">译书坊</span>
-        </div>
-        <div class="brand-sub">Bilingual Book Maker</div>
-      </router-link>
-
-      <router-link
-        v-for="n in NAV" :key="n.name" :to="n.to"
-        class="nav-item" :class="{ active: route.name === n.name }"
-        style="text-decoration:none"
-      >
-        <span v-html="icons[n.icon]"></span>
-        <span class="label">{{ n.label }}</span>
-        <span v-if="n.name === 'task' && st.state === 'running' && st.pct != null" class="mini-pct num">
-          {{ st.pct.toFixed(0) }}%
-        </span>
-      </router-link>
-
-      <div class="sidebar-foot">
-        <div class="row" style="gap:9px; margin-bottom:10px">
-          <span class="lamp" :class="stateMeta.lamp"></span>
-          <span style="font-size:12px;color:var(--ink-2)">{{ stateMeta.text }}</span>
-        </div>
-        <div v-if="st.state === 'running' && st.pct != null" class="progress-track thin" style="margin-bottom:10px">
-          <div class="progress-fill running" :style="{ width: st.pct + '%' }"></div>
-        </div>
-        <div class="clock">
-          <span v-html="icons.clock" style="width:15px;height:15px"></span>
-          <span class="txt">{{ clockStr }}</span><span class="sec">:{{ secStr }}</span>
+  <v-app>
+    <!-- 左侧导航抽屉 -->
+    <v-navigation-drawer permanent width="244" :mobile-breakpoint="null">
+      <div class="pa-5 pb-4">
+        <div class="d-flex align-center ga-3">
+          <div
+            class="d-flex align-center justify-center rounded-lg bg-primary"
+            style="width:40px;height:40px;font-size:22px;font-weight:700;color:#fff;font-family:'Noto Sans SC',serif"
+          >译</div>
+          <div>
+            <div style="font-size:19px;font-weight:700;letter-spacing:1px;line-height:1.2">Mollibrary</div>
+            <div class="text-caption text-medium-emphasis" style="letter-spacing:2px">莫莉的译书房</div>
+          </div>
         </div>
       </div>
-    </aside>
 
-    <div class="main">
-      <header class="topbar">
-        <h1>{{ route.meta.title }}</h1>
-        <span class="sub">{{ route.meta.sub }}</span>
-        <span class="spacer"></span>
-        <span class="conn-chip">
-          <span class="lamp" :class="task.connected ? 'lamp-run' : 'lamp-err'"></span>
-          {{ task.connected ? '已连接后端' : '连接断开' }}
-        </span>
-      </header>
+      <v-divider />
 
-      <main class="content">
+      <v-list nav class="pa-2" density="comfortable">
+        <v-list-item
+          v-for="n in NAV" :key="n.name"
+          :to="n.to" :value="n.name"
+          :prepend-icon="n.icon"
+          :title="n.label"
+          :active="route.name === n.name"
+          rounded="lg"
+          class="mb-1"
+        >
+          <template v-if="n.name === 'task' && st.state === 'running' && st.pct != null" #append>
+            <v-chip size="x-small" color="success" variant="flat" class="num">
+              {{ st.pct.toFixed(0) }}%
+            </v-chip>
+          </template>
+        </v-list-item>
+      </v-list>
+
+      <template #append>
+        <v-divider />
+        <div class="pa-4">
+          <div class="d-flex align-center ga-2 mb-2">
+            <v-icon :color="stateMeta.color" size="11" :class="{ 'pulse-dot': stateMeta.pulse }">mdi-circle</v-icon>
+            <span class="text-body-2 text-medium-emphasis">{{ stateMeta.text }}</span>
+          </div>
+          <v-progress-linear
+            v-if="st.state === 'running' && st.pct != null"
+            :model-value="st.pct" color="success" height="5" rounded class="mb-2"
+          />
+          <div class="d-flex align-center ga-2 text-caption text-medium-emphasis">
+            <v-icon size="14">mdi-clock-time-four-outline</v-icon>
+            <span style="font-family:'Roboto Mono',monospace">{{ clockStr }}</span>
+          </div>
+        </div>
+      </template>
+    </v-navigation-drawer>
+
+    <!-- 顶栏 -->
+    <v-app-bar flat density="comfortable" style="border-bottom:1px solid rgba(var(--v-border-color), var(--v-border-opacity))">
+      <v-app-bar-title class="text-h6" style="font-weight:700">
+        {{ route.meta.title }}
+        <span class="text-body-2 text-medium-emphasis font-weight-regular ml-3">{{ route.meta.sub }}</span>
+      </v-app-bar-title>
+      <v-spacer />
+      <v-chip size="small" variant="tonal" :color="task.connected ? 'success' : 'error'" class="mr-3">
+        <v-icon start size="14">{{ task.connected ? 'mdi-lan-connect' : 'mdi-lan-disconnect' }}</v-icon>
+        {{ task.connected ? '已连接后端' : '连接断开' }}
+      </v-chip>
+      <v-btn :icon="theme.global.current.value.dark ? 'mdi-weather-sunny' : 'mdi-weather-night'" @click="toggleTheme" />
+    </v-app-bar>
+
+    <!-- 主内容 -->
+    <v-main>
+      <v-container fluid class="pa-6" style="max-width:1500px">
         <router-view v-slot="{ Component }">
           <transition name="view" mode="out-in">
             <component :is="Component" />
           </transition>
         </router-view>
-      </main>
-    </div>
-  </div>
+      </v-container>
+    </v-main>
+
+  </v-app>
 </template>
+
+<style scoped>
+.pulse-dot { animation: pdot 1.4s ease-in-out infinite; }
+@keyframes pdot { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+</style>

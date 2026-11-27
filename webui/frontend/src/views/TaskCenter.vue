@@ -2,22 +2,26 @@
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { api } from '../api'
-import { icons } from '../icons'
 import { task, appState, hydrateLogs, fmtDuration } from '../store'
 
 const router = useRouter()
 
-const providers = ref([])
 const languages = ref([])
+const langItems = computed(() => languages.value.map((l) => ({ code: l.code, label: `${l.code} · ${l.name}` })))
 const cfg = ref({})
 const busy = ref(false)
 const err = ref('')
 const showKey = ref(false)
 const saveAsDefault = ref(true)
-const resume = ref(null) // null = 自动
+const resume = ref(null)
+
+// 模型自动获取
+const modelList = ref([])
+const modelsLoading = ref(false)
+let lastFetchedBase = ''
+const snack = reactive({ show: false, text: '', color: 'success' })
 
 const form = reactive({
-  provider: 'chatgptapi',
   model_name: '',
   api_key: '',
   api_base: '',
@@ -35,8 +39,6 @@ const form = reactive({
 
 const st = computed(() => task.status)
 const running = computed(() => ['running', 'stopping'].includes(st.value.state))
-const provider = computed(() => providers.value.find((p) => p.id === form.provider) || {})
-
 const dispPct = computed(() => (st.value.state === 'completed' ? 100 : st.value.pct ?? 0))
 
 const elapsed = computed(() => {
@@ -58,6 +60,37 @@ const spark = computed(() => {
   return { line, area: `${line}L${w},${h}L0,${h}Z` }
 })
 
+// ---- 模型列表自动拉取 ----
+async function fetchModels(silent = false) {
+  if (!form.api_base) return
+  modelsLoading.value = true
+  try {
+    const r = await api.fetchModels(form.api_base, form.api_key)
+    if (r.ok) {
+      modelList.value = r.models
+      lastFetchedBase = form.api_base
+      if (!silent) notify(`获取到 ${r.models.length} 个模型`, 'success')
+      // 当前模型名不在列表里且为空时，默认选中第一个
+      if (!form.model_name && r.models.length) form.model_name = r.models[0]
+    } else if (!silent) {
+      notify(`模型列表获取失败：${r.error}（可手动输入模型名）`, 'warning')
+    }
+  } catch (e) {
+    if (!silent) notify(`模型列表获取失败：${e.message}`, 'warning')
+  } finally {
+    modelsLoading.value = false
+  }
+}
+
+function onBaseBlur() {
+  if (form.api_base && form.api_base !== lastFetchedBase) fetchModels()
+}
+
+function notify(text, color = 'success') {
+  snack.text = text; snack.color = color; snack.show = true
+}
+
+// ---- 日志 ----
 const logBox = ref(null)
 const autoScroll = ref(true)
 watch(() => task.logs.length, async () => {
@@ -66,35 +99,20 @@ watch(() => task.logs.length, async () => {
   if (logBox.value) logBox.value.scrollTop = logBox.value.scrollHeight
 })
 
-function langName(code) {
-  const l = languages.value.find((x) => x.code === code)
-  return l ? `${code} · ${l.name}` : code
-}
-
-function pickProvider(id) {
-  form.provider = id
-  const p = providers.value.find((x) => x.id === id)
-  if (p?.suggests?.length && !form.model_name) form.model_name = p.suggests[0]
-}
-
 async function loadAll() {
-  const info = await api.info()
-  providers.value = info.providers
   languages.value = await api.languages()
   cfg.value = await api.config()
-  // 用默认配置预填表单
-  form.provider = cfg.value.model || 'chatgptapi'
   form.model_name = cfg.value.model_name || ''
   form.api_base = cfg.value.api_base || ''
-  form.api_key = cfg.value.api_key || '' // 掩码值，后端会回落真实 key
+  form.api_key = cfg.value.api_key || ''
   form.language = cfg.value.language || 'zh-hans'
   if (cfg.value.temperature != null) form.temperature = cfg.value.temperature
+  if (form.api_base) fetchModels(true)
 }
 
 function buildPayload() {
   return {
     book: appState.selectedBook,
-    provider: form.provider,
     model_name: form.model_name,
     api_key: form.api_key,
     api_base: form.api_base,
@@ -120,7 +138,7 @@ async function start() {
     const payload = buildPayload()
     if (saveAsDefault.value) {
       await api.saveConfig({
-        model: form.provider, model_name: form.model_name, api_key: form.api_key,
+        model: 'chatgptapi', model_name: form.model_name, api_key: form.api_key,
         api_base: form.api_base, language: form.language, temperature: form.temperature,
         single_translate: form.single_translate, use_context: form.use_context,
         prompt: form.prompt,
@@ -137,10 +155,10 @@ async function start() {
 }
 
 async function stop() {
-  if (!confirm('停止后进度将保存为断点，之后可用「续译」继续。确认停止？')) return
   busy.value = true
   try { await api.stopTask() } finally { busy.value = false }
 }
+const stopConfirm = ref(false)
 
 const outputName = computed(() => {
   if (!st.value.book) return ''
@@ -151,334 +169,342 @@ onMounted(loadAll)
 </script>
 
 <template>
-  <div class="col">
-    <!-- 错误提示 -->
-    <div v-if="err" class="banner banner-err">
-      <span style="font-size:20px">⚠</span>
-      <div>
-        <div class="big">启动失败</div>
-        <div class="muted" style="font-size:12.5px">{{ err }}</div>
-      </div>
-    </div>
+  <div>
+    <v-snackbar v-model="snack.show" :color="snack.color" timeout="3000" location="bottom right">
+      {{ snack.text }}
+    </v-snackbar>
+
+    <!-- 停止确认 -->
+    <v-dialog v-model="stopConfirm" max-width="420">
+      <v-card>
+        <v-card-title class="text-h6">停止任务？</v-card-title>
+        <v-card-text>停止后进度将保存为断点，之后可继续续译。</v-card-text>
+        <v-card-actions>
+          <v-spacer />
+          <v-btn variant="text" @click="stopConfirm = false">取消</v-btn>
+          <v-btn color="error" variant="flat" :loading="busy"
+                 @click="stopConfirm = false; stop()">确认停止</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+
+    <v-alert v-if="err" type="error" variant="tonal" class="mb-4" closable @click:close="err = ''">
+      <b>启动失败：</b>{{ err }}
+    </v-alert>
 
     <!-- ============ 空闲：配置表单 ============ -->
     <template v-if="!running && st.state !== 'completed' && st.state !== 'failed'">
-      <div class="grid-2" style="grid-template-columns: 1.35fr 1fr; align-items:start">
-        <div class="col">
+      <v-row>
+        <v-col cols="12" lg="7">
           <!-- 书籍 -->
-          <div class="panel rise">
-            <div class="panel-h"><span class="dot"></span> 待翻译书籍</div>
-            <div class="panel-b row" style="justify-content:space-between">
-              <div class="row">
-                <span v-html="icons.fileText" style="width:26px;height:26px;color:var(--sky)"></span>
-                <div>
-                  <div style="font-family:var(--serif);font-weight:700;font-size:16px">
-                    {{ appState.selectedBook || '（未选择）' }}
-                  </div>
-                  <div class="hint">
-                    <template v-if="appState.onlyFilelist">仅翻译勾选章节：{{ appState.onlyFilelist }}</template>
-                    <template v-else-if="appState.selectedToc?.paragraphs">全书 {{ appState.selectedToc.paragraphs }} 段</template>
-                    <template v-else>去书库选择一本书</template>
-                  </div>
+          <v-card class="mb-4">
+            <v-card-title class="text-subtitle-1 font-weight-bold">
+              <v-icon start color="primary">mdi-book-open-variant</v-icon>待翻译书籍
+            </v-card-title>
+            <v-card-text class="d-flex align-center ga-3">
+              <v-icon size="34" color="secondary">mdi-file-document-outline</v-icon>
+              <div class="flex-grow-1">
+                <div class="text-body-1 font-weight-bold" style="font-family:'Noto Sans SC',serif">
+                  {{ appState.selectedBook || '（未选择）' }}
+                </div>
+                <div class="text-caption text-medium-emphasis">
+                  <template v-if="appState.onlyFilelist">仅翻译勾选章节：{{ appState.onlyFilelist }}</template>
+                  <template v-else-if="appState.selectedToc?.paragraphs">全书 {{ appState.selectedToc.paragraphs }} 段</template>
+                  <template v-else>去书库选择一本书</template>
                 </div>
               </div>
-              <button class="btn btn-ghost" @click="router.push('/')">
-                <span v-html="icons.book"></span> 重选
-              </button>
-            </div>
-          </div>
+              <v-btn variant="outlined" prepend-icon="mdi-swap-horizontal" @click="router.push('/')">重选</v-btn>
+            </v-card-text>
+          </v-card>
 
-          <!-- 模型 -->
-          <div class="panel rise" style="animation-delay:60ms">
-            <div class="panel-h"><span class="dot"></span> 模型与接口</div>
-            <div class="panel-b col">
-              <div class="field">
-                <label>模型供应商</label>
-                <div class="provider-grid">
-                  <div v-for="p in providers" :key="p.id"
-                       class="provider-chip" :class="{ on: form.provider === p.id }"
-                       @click="pickProvider(p.id)">
-                    <div class="nm">{{ p.name }}</div>
-                    <div class="id">{{ p.id }}</div>
-                  </div>
-                </div>
-                <div v-if="provider.note" class="hint">{{ provider.note }}</div>
-              </div>
+          <!-- 模型与接口 -->
+          <v-card class="mb-4">
+            <v-card-title class="text-subtitle-1 font-weight-bold">
+              <v-icon start color="primary">mdi-api</v-icon>模型与接口
+              <v-chip size="x-small" variant="tonal" color="primary" class="ml-2">OpenAI 兼容</v-chip>
+            </v-card-title>
+            <v-card-text>
+              <v-text-field
+                v-model="form.api_base"
+                label="API Base"
+                placeholder="https://api.openai.com/v1 或中转地址"
+                prepend-inner-icon="mdi-link-variant"
+                hint="填写后失焦会自动拉取该接口的模型列表"
+                persistent-hint
+                class="mb-3"
+                @blur="onBaseBlur"
+                @keyup.enter="fetchModels()"
+              />
 
-              <div class="grid-2">
-                <div class="field">
-                  <label>模型名称 <span class="opt">（model_name）</span></label>
-                  <input v-model="form.model_name" class="input" list="model-suggest"
-                         placeholder="如 gpt-4o-mini / qwen-plus" />
-                  <datalist id="model-suggest">
-                    <option v-for="s in provider.suggests || []" :key="s" :value="s" />
-                  </datalist>
-                </div>
-                <div class="field">
-                  <label>目标语言</label>
-                  <select v-model="form.language" class="input">
-                    <option v-for="l in languages" :key="l.code" :value="l.code">
-                      {{ l.code }} · {{ l.name }}
-                    </option>
-                  </select>
-                </div>
-              </div>
+              <v-text-field
+                v-model="form.api_key"
+                :label="'API Key'"
+                :type="showKey ? 'text' : 'password'"
+                placeholder="sk-…"
+                prepend-inner-icon="mdi-key-outline"
+                :append-inner-icon="showKey ? 'mdi-eye-off' : 'mdi-eye'"
+                hint="显示 **** 表示沿用已保存的密钥；留空则清除"
+                persistent-hint
+                class="mb-3"
+                @click:append-inner="showKey = !showKey"
+              />
 
-              <div class="grid-2">
-                <div class="field">
-                  <label>API Key</label>
-                  <div class="input-wrap">
-                    <input v-model="form.api_key" class="input"
-                           :type="showKey ? 'text' : 'password'" placeholder="sk-…" />
-                    <button class="eye" @click="showKey = !showKey" type="button"
-                            v-html="showKey ? icons.eyeOff : icons.eye"></button>
-                  </div>
-                  <div class="hint">显示 <code>****</code> 表示沿用已保存的密钥；留空则清除</div>
-                </div>
-                <div class="field">
-                  <label>API Base <span class="opt">（第三方接口必填）</span></label>
-                  <input v-model="form.api_base" class="input"
-                         placeholder="https://api.openai.com/v1 或中转地址" />
-                </div>
-              </div>
-            </div>
-          </div>
+              <v-row>
+                <v-col cols="12" sm="7">
+                  <v-combobox
+                    v-model="form.model_name"
+                    :items="modelList"
+                    :loading="modelsLoading"
+                    label="模型名称（可从列表选择，也可手动输入）"
+                    prepend-inner-icon="mdi-robot-outline"
+                    clearable
+                  >
+                    <template #append-inner>
+                      <v-tooltip text="重新拉取模型列表" location="top">
+                        <template #activator="{ props }">
+                          <v-btn v-bind="props" icon size="small" variant="text"
+                                 :loading="modelsLoading" @click.stop="fetchModels()">
+                            <v-icon>mdi-refresh</v-icon>
+                          </v-btn>
+                        </template>
+                      </v-tooltip>
+                    </template>
+                    <template #no-data>
+                      <v-list-item>
+                        <v-list-item-title class="text-caption text-medium-emphasis">
+                          暂无列表 —— 直接输入模型名即可
+                        </v-list-item-title>
+                      </v-list-item>
+                    </template>
+                  </v-combobox>
+                </v-col>
+                <v-col cols="12" sm="5">
+                  <v-select
+                    v-model="form.language"
+                    :items="langItems"
+                    item-title="label" item-value="code"
+                    label="目标语言"
+                    prepend-inner-icon="mdi-earth"
+                  />
+                </v-col>
+              </v-row>
+            </v-card-text>
 
-          <!-- 高级 -->
-          <div class="panel rise" style="animation-delay:120ms">
-            <div class="panel-b">
-              <details class="collapse" style="border-top:none;margin-top:0;padding-top:0">
-                <summary>高级选项</summary>
-                <div class="inner">
-                  <div class="grid-3">
-                    <div class="field">
-                      <label>Temperature <span class="num">{{ form.temperature }}</span></label>
-                      <input type="range" v-model.number="form.temperature" min="0" max="2" step="0.1"
-                             style="accent-color:var(--amber)" />
-                    </div>
-                    <div class="field">
-                      <label>翻译标签</label>
-                      <input v-model="form.translate_tags" class="input" placeholder="p 或 p,blockquote" />
-                    </div>
-                    <div class="field">
-                      <label>代理 <span class="opt">（可选）</span></label>
-                      <input v-model="form.proxy" class="input" placeholder="http://127.0.0.1:7890" />
-                    </div>
+            <v-expansion-panels variant="accordion" flat>
+              <v-expansion-panel title="高级选项">
+                <v-expansion-panel-text>
+                  <v-row>
+                    <v-col cols="12" sm="4">
+                      <div class="text-caption text-medium-emphasis mb-1">
+                        Temperature：<b>{{ form.temperature }}</b>
+                      </div>
+                      <v-slider v-model="form.temperature" :min="0" :max="2" :step="0.1"
+                                thumb-label color="primary" />
+                    </v-col>
+                    <v-col cols="12" sm="4">
+                      <v-text-field v-model="form.translate_tags" label="翻译标签"
+                                    placeholder="p 或 p,blockquote" density="compact" />
+                    </v-col>
+                    <v-col cols="12" sm="4">
+                      <v-text-field v-model="form.proxy" label="代理（可选）"
+                                    placeholder="http://127.0.0.1:7890" density="compact" />
+                    </v-col>
+                  </v-row>
+                  <div class="d-flex flex-wrap ga-6 mb-2">
+                    <v-switch v-model="form.single_translate" label="仅译文（不保留双语）" hide-details />
+                    <v-switch v-model="form.use_context" label="上下文记忆" hide-details />
+                    <v-switch v-model="form.test" label="测试模式" hide-details />
+                    <v-text-field v-if="form.test" v-model.number="form.test_num" type="number"
+                                  label="前 N 段" style="max-width:110px" density="compact" hide-details />
                   </div>
-                  <div class="row" style="gap:26px">
-                    <label class="row" style="gap:9px;cursor:pointer">
-                      <span class="switch"><input type="checkbox" v-model="form.single_translate" /><span class="track"></span><span class="knob"></span></span>
-                      仅译文（不保留双语）
-                    </label>
-                    <label class="row" style="gap:9px;cursor:pointer">
-                      <span class="switch"><input type="checkbox" v-model="form.use_context" /><span class="track"></span><span class="knob"></span></span>
-                      上下文记忆（叙事更连贯）
-                    </label>
-                    <label class="row" style="gap:9px;cursor:pointer">
-                      <span class="switch"><input type="checkbox" v-model="form.test" /><span class="track"></span><span class="knob"></span></span>
-                      测试模式
-                    </label>
-                    <div v-if="form.test" class="field" style="flex-direction:row;align-items:center;gap:8px">
-                      <label style="font-size:12px">前</label>
-                      <input v-model.number="form.test_num" type="number" class="input" style="width:70px" />
-                      <label style="font-size:12px">段</label>
-                    </div>
-                  </div>
-                  <div class="field">
-                    <label>译文样式 <span class="opt">（CSS，如 color:#808080;font-style:italic）</span></label>
-                    <input v-model="form.translation_style" class="input" placeholder="留空 = 默认样式" />
-                  </div>
-                  <div class="field">
-                    <label>自定义 Prompt <span class="opt">（须含 {text} 与 {language}）</span></label>
-                    <textarea v-model="form.prompt" class="input" rows="3"
-                              placeholder='{"system": "你是专业译者", "user": "将 `{text}` 翻译成{language}"}'></textarea>
-                  </div>
-                </div>
-              </details>
-            </div>
-          </div>
-        </div>
+                  <v-text-field v-model="form.translation_style" class="mt-2"
+                                label="译文样式（CSS，如 color:#808080;font-style:italic）" density="compact" />
+                  <v-textarea v-model="form.prompt" rows="3" class="mt-2"
+                              label='自定义 Prompt（须含 {text} 与 {language}）'
+                              placeholder='{"system": "你是专业译者", "user": "将 `{text}` 翻译成{language}"}'
+                              style="font-family:'Roboto Mono',monospace;font-size:13px" />
+                </v-expansion-panel-text>
+              </v-expansion-panel>
+            </v-expansion-panels>
+          </v-card>
+        </v-col>
 
         <!-- 右：启动控制 -->
-        <div class="col">
-          <div class="panel rise" style="animation-delay:90ms">
-            <div class="panel-h"><span class="dot"></span> 启动控制</div>
-            <div class="panel-b col">
-              <div class="field">
-                <label>断点续译</label>
-                <select v-model="resume" class="input">
-                  <option :value="null">自动（有进度则续译）</option>
-                  <option :value="true">强制续译 --resume</option>
-                  <option :value="false">从头开始（忽略已有进度）</option>
-                </select>
-              </div>
-              <label class="row" style="gap:9px;cursor:pointer">
-                <span class="switch"><input type="checkbox" v-model="saveAsDefault" /><span class="track"></span><span class="knob"></span></span>
-                <span style="font-size:13px">同时保存为默认配置 <code class="muted" style="font-family:var(--mono)">config.json</code></span>
-              </label>
+        <v-col cols="12" lg="5">
+          <v-card class="mb-4">
+            <v-card-title class="text-subtitle-1 font-weight-bold">
+              <v-icon start color="primary">mdi-rocket-launch-outline</v-icon>启动控制
+            </v-card-title>
+            <v-card-text>
+              <v-select
+                v-model="resume"
+                :items="[
+                  { title: '自动（有进度则续译）', value: null },
+                  { title: '强制续译 --resume', value: true },
+                  { title: '从头开始（忽略已有进度）', value: false },
+                ]"
+                label="断点续译"
+                class="mb-3"
+              />
+              <v-switch v-model="saveAsDefault" hide-details class="mb-4">
+                <template #label>
+                  <span>同时保存为默认配置 <code class="text-caption">config.json</code></span>
+                </template>
+              </v-switch>
 
-              <div class="kv"><span class="k">供应商</span><span class="v">{{ provider.name || form.provider }}</span></div>
-              <div class="kv"><span class="k">模型</span><span class="v">{{ form.model_name || '（默认）' }}</span></div>
-              <div class="kv"><span class="k">语言</span><span class="v">{{ langName(form.language) }}</span></div>
-              <div class="kv"><span class="k">输出</span><span class="v">{{ (appState.selectedBook || 'book').replace(/\.[^.]+$/, '') }}_bilingual.*</span></div>
+              <v-table density="compact" class="bg-transparent mb-4">
+                <tbody>
+                  <tr><td class="text-medium-emphasis" style="width:80px">模型</td><td style="font-family:'Roboto Mono',monospace">{{ form.model_name || '（默认）' }}</td></tr>
+                  <tr><td class="text-medium-emphasis">语言</td><td>{{ form.language }}</td></tr>
+                  <tr><td class="text-medium-emphasis">接口</td><td style="font-family:'Roboto Mono',monospace;font-size:12px;word-break:break-all">{{ form.api_base || 'OpenAI 官方' }}</td></tr>
+                  <tr><td class="text-medium-emphasis">输出</td><td style="font-family:'Roboto Mono',monospace">{{ (appState.selectedBook || 'book').replace(/\.[^.]+$/, '') }}_bilingual.*</td></tr>
+                </tbody>
+              </v-table>
 
-              <button class="btn btn-primary btn-big" style="justify-content:center"
-                      :disabled="busy || !appState.selectedBook" @click="start">
-                <span v-html="icons.zap"></span>
-                {{ busy ? '正在启动…' : '开始翻译' }}
-              </button>
-              <div v-if="!appState.selectedBook" class="hint" style="text-align:center">
-                尚未选书 —— <router-link to="/" style="color:var(--amber)">去书库选择 →</router-link>
+              <v-btn color="primary" size="large" block prepend-icon="mdi-lightning-bolt"
+                     :loading="busy" :disabled="!appState.selectedBook" @click="start">
+                开始翻译
+              </v-btn>
+              <div v-if="!appState.selectedBook" class="text-caption text-medium-emphasis text-center mt-2">
+                尚未选书 —— <router-link to="/" style="color:rgb(var(--v-theme-primary))">去书库选择 →</router-link>
               </div>
-            </div>
-          </div>
+            </v-card-text>
+          </v-card>
 
-          <div class="panel rise" style="animation-delay:150ms">
-            <div class="panel-h"><span class="dot"></span> 运行机制说明</div>
-            <div class="panel-b" style="font-size:12.5px;color:var(--ink-2);display:grid;gap:9px">
-              <div class="row" style="align-items:flex-start;gap:10px">
-                <span class="tag tag-jade" style="flex:none">断点</span>
-                每 20 段自动保存进度；停止 / 崩溃 / 定时暂停后可一键续译
+          <v-card>
+            <v-card-title class="text-subtitle-1 font-weight-bold">
+              <v-icon start color="primary">mdi-information-outline</v-icon>运行机制
+            </v-card-title>
+            <v-card-text class="text-body-2 text-medium-emphasis">
+              <div class="d-flex ga-3 mb-3">
+                <v-chip size="small" color="success" variant="tonal">断点</v-chip>
+                <span>每 20 段自动保存进度；停止 / 崩溃 / 定时暂停后可续译</span>
               </div>
-              <div class="row" style="align-items:flex-start;gap:10px">
-                <span class="tag tag-amber" style="flex:none">定时</span>
-                可在「定时计划」设置运行窗口（如深夜 23:00–07:00），到点自动开工、收工
+              <div class="d-flex ga-3 mb-3">
+                <v-chip size="small" color="warning" variant="tonal">定时</v-chip>
+                <span>在「定时计划」设置运行窗口（如深夜 23:00–07:00），到点自动开工收工</span>
               </div>
-              <div class="row" style="align-items:flex-start;gap:10px">
-                <span class="tag tag-sky" style="flex:none">安全</span>
-                API Key 经临时配置文件传给子进程，不会出现在命令行参数中
+              <div class="d-flex ga-3">
+                <v-chip size="small" color="info" variant="tonal">安全</v-chip>
+                <span>API Key 经临时配置文件传给子进程，不出现在命令行参数中</span>
               </div>
-            </div>
-          </div>
-        </div>
-      </div>
+            </v-card-text>
+          </v-card>
+        </v-col>
+      </v-row>
     </template>
 
     <!-- ============ 运行 / 结束：控制台 ============ -->
     <template v-else>
-      <div class="grid-2" style="grid-template-columns: 360px minmax(0,1fr); align-items:start">
-        <div class="col">
-          <!-- 大进度 -->
-          <div class="panel rise">
-            <div class="panel-h">
-              <span class="lamp" :class="{
-                'lamp-run': st.state === 'running',
-                'lamp-warn': st.state === 'stopping',
-                'lamp-err': st.state === 'failed',
-                'lamp-idle': st.state === 'completed',
-              }"></span>
-              {{ { running: '翻译进行中', stopping: '正在停止…', completed: '翻译完成', failed: '任务异常退出' }[st.state] }}
-              <span class="right">
-                <button v-if="st.state === 'running'" class="btn btn-danger" :disabled="busy" @click="stop">
-                  <span v-html="icons.stop"></span> 停止
-                </button>
+      <v-row>
+        <v-col cols="12" lg="4">
+          <v-card class="mb-4">
+            <v-card-title class="text-subtitle-1 font-weight-bold d-flex align-center">
+              <v-icon :color="st.state === 'running' ? 'success' : st.state === 'stopping' ? 'warning' : st.state === 'failed' ? 'error' : 'info'"
+                      :class="{ 'pulse-dot': st.state === 'running' }">mdi-circle</v-icon>
+              <span class="ml-2">
+                {{ { running: '翻译进行中', stopping: '正在停止…', completed: '翻译完成', failed: '任务异常退出' }[st.state] }}
               </span>
-            </div>
-            <div class="panel-b" style="text-align:center">
-              <div class="big-pct">
+              <v-spacer />
+              <v-btn v-if="st.state === 'running'" color="error" size="small" prepend-icon="mdi-stop"
+                     @click="stopConfirm = true">停止</v-btn>
+            </v-card-title>
+            <v-card-text class="text-center">
+              <div class="big-pct" :style="{ color: st.state === 'failed' ? 'rgb(var(--v-theme-error))' : 'rgb(var(--v-theme-success))' }">
                 {{ dispPct.toFixed(1) }}<span class="unit">%</span>
               </div>
-              <div class="progress-track mt" style="height:16px">
-                <div class="progress-fill" :class="{ running: st.state === 'running' }"
-                     :style="{ width: dispPct + '%' }"></div>
-              </div>
-              <div class="row mt" style="justify-content:space-between;font-size:12px;color:var(--ink-3)">
-                <span class="num">{{ st.done }} / {{ st.total ?? '—' }} 段</span>
+              <v-progress-linear
+                :model-value="dispPct" height="14" rounded class="my-4"
+                :color="st.state === 'failed' ? 'error' : 'success'"
+                :striped="st.state === 'running'" :indeterminate="st.state === 'stopping'"
+              />
+              <div class="d-flex justify-space-between text-caption text-medium-emphasis">
+                <span style="font-family:'Roboto Mono',monospace">{{ st.done }} / {{ st.total ?? '—' }} 段</span>
                 <span>{{ st.resume_used ? '断点续译' : '全新翻译' }}</span>
               </div>
 
-              <hr class="hr" />
-              <div class="grid-3" style="gap:8px;text-align:center">
-                <div>
-                  <div class="num" style="font-size:19px;font-weight:700;color:var(--ink)">
-                    {{ speed != null ? speed.toFixed(1) : '—' }}
-                  </div>
-                  <div class="muted" style="font-size:10.5px">段 / 分钟</div>
-                </div>
-                <div>
-                  <div class="num" style="font-size:19px;font-weight:700;color:var(--ink)">{{ st.eta || '—' }}</div>
-                  <div class="muted" style="font-size:10.5px">预计剩余</div>
-                </div>
-                <div>
-                  <div class="num" style="font-size:19px;font-weight:700;color:var(--ink)">{{ elapsed }}</div>
-                  <div class="muted" style="font-size:10.5px">已用时</div>
-                </div>
-              </div>
+              <v-divider class="my-4" />
+              <v-row no-gutters>
+                <v-col cols="4">
+                  <div class="text-h6 font-weight-bold">{{ speed != null ? speed.toFixed(1) : '—' }}</div>
+                  <div class="text-caption text-medium-emphasis">段 / 分钟</div>
+                </v-col>
+                <v-col cols="4">
+                  <div class="text-h6 font-weight-bold" style="font-family:'Roboto Mono',monospace">{{ st.eta || '—' }}</div>
+                  <div class="text-caption text-medium-emphasis">预计剩余</div>
+                </v-col>
+                <v-col cols="4">
+                  <div class="text-h6 font-weight-bold" style="font-family:'Roboto Mono',monospace">{{ elapsed }}</div>
+                  <div class="text-caption text-medium-emphasis">已用时</div>
+                </v-col>
+              </v-row>
 
-              <svg v-if="spark && st.state === 'running'" class="spark mt" width="100%" viewBox="0 0 220 44" preserveAspectRatio="none" style="height:44px">
+              <svg v-if="spark && st.state === 'running'" class="spark mt-4" width="100%" viewBox="0 0 220 44"
+                   preserveAspectRatio="none" style="height:44px">
                 <path class="area" :d="spark.area" />
-                <path :d="spark.line" />
+                <path class="line" :d="spark.line" />
               </svg>
-            </div>
-          </div>
+            </v-card-text>
+          </v-card>
 
-          <!-- 完成 / 失败横幅 -->
-          <div v-if="st.state === 'completed'" class="banner banner-ok rise">
-            <span style="font-size:22px">✓</span>
-            <div style="flex:1">
-              <div class="big">译本已生成</div>
-              <div class="muted" style="font-size:12px">{{ outputName }} · 用时 {{ elapsed }}</div>
-            </div>
-            <a class="btn btn-primary" :href="api.downloadUrl(outputName)">
-              <span v-html="icons.download"></span> 下载
-            </a>
-          </div>
-          <div v-else-if="st.state === 'failed'" class="banner banner-err rise">
-            <span style="font-size:22px">✗</span>
-            <div style="flex:1">
-              <div class="big">任务退出（code {{ st.exit_code }}）</div>
-              <div class="muted" style="font-size:12px">进度已保存，可调整配置后续译</div>
-            </div>
-            <button class="btn" @click="router.push('/task'); location.reload()">
-              <span v-html="icons.refresh"></span> 重新配置
-            </button>
-          </div>
-          <div v-else-if="st.state === 'idle' && st.done" class="panel rise" style="padding:14px 18px">
-            <div class="row" style="justify-content:space-between">
-              <div style="font-size:12.5px;color:var(--ink-2)">
-                存在断点进度：<b class="num" style="color:var(--amber)">{{ st.done }}</b> 段
-              </div>
-              <button class="btn btn-primary" @click="router.go(0)">
-                <span v-html="icons.play"></span> 继续 / 新任务
-              </button>
-            </div>
-          </div>
+          <v-alert v-if="st.state === 'completed'" type="success" variant="tonal" class="mb-4">
+            <div class="text-subtitle-2 font-weight-bold">译本已生成</div>
+            <div class="text-caption mb-2">{{ outputName }} · 用时 {{ elapsed }}</div>
+            <v-btn :href="api.downloadUrl(outputName)" color="success" size="small"
+                   prepend-icon="mdi-download">下载译本</v-btn>
+          </v-alert>
+          <v-alert v-else-if="st.state === 'failed'" type="error" variant="tonal" class="mb-4">
+            <div class="text-subtitle-2 font-weight-bold">任务退出（code {{ st.exit_code }}）</div>
+            <div class="text-caption">进度已保存，可调整配置后续译</div>
+          </v-alert>
+          <v-card v-else-if="st.state === 'idle' && st.done" class="mb-4">
+            <v-card-text class="d-flex align-center justify-space-between">
+              <span class="text-body-2">
+                存在断点进度：<b style="color:rgb(var(--v-theme-warning))">{{ st.done }}</b> 段
+              </span>
+              <v-btn color="primary" size="small" prepend-icon="mdi-play" @click="router.go(0)">继续 / 新任务</v-btn>
+            </v-card-text>
+          </v-card>
 
-          <!-- 任务信息 -->
-          <div class="panel rise" style="animation-delay:60ms">
-            <div class="panel-h"><span class="dot"></span> 任务信息</div>
-            <div class="panel-b">
-              <div class="kv"><span class="k">书籍</span><span class="v">{{ st.book || '—' }}</span></div>
-              <div class="kv"><span class="k">进程</span><span class="v">PID {{ st.pid ?? '—' }}</span></div>
-              <div class="kv"><span class="k">来源</span><span class="v">{{ st.started_by_scheduler ? '定时计划自动启动' : '手动启动' }}</span></div>
-            </div>
-          </div>
-        </div>
+          <v-card>
+            <v-card-title class="text-subtitle-1 font-weight-bold">
+              <v-icon start color="primary">mdi-card-text-outline</v-icon>任务信息
+            </v-card-title>
+            <v-card-text>
+              <v-table density="compact" class="bg-transparent">
+                <tbody>
+                  <tr><td class="text-medium-emphasis" style="width:64px">书籍</td><td style="word-break:break-all">{{ st.book || '—' }}</td></tr>
+                  <tr><td class="text-medium-emphasis">进程</td><td style="font-family:'Roboto Mono',monospace">PID {{ st.pid ?? '—' }}</td></tr>
+                  <tr><td class="text-medium-emphasis">来源</td><td>{{ st.started_by_scheduler ? '定时计划自动启动' : '手动启动' }}</td></tr>
+                </tbody>
+              </v-table>
+            </v-card-text>
+          </v-card>
+        </v-col>
 
         <!-- 日志终端 -->
-        <div class="panel rise" style="animation-delay:90ms; height: calc(100vh - 170px); display:flex; flex-direction:column">
-          <div class="panel-h">
-            <span class="dot"></span> 实时日志
-            <span class="right">
-              <label class="row" style="gap:7px;font-size:12px;color:var(--ink-3);cursor:pointer">
-                <span class="switch" style="width:34px;height:19px">
-                  <input type="checkbox" v-model="autoScroll" />
-                  <span class="track"></span>
-                  <span class="knob" style="width:12px;height:12px"></span>
-                </span>
-                自动滚动
-              </label>
-              <button class="btn btn-ghost" style="padding:4px 10px;font-size:12px"
-                      @click="task.logs = []">清空</button>
-            </span>
-          </div>
-          <div class="terminal" ref="logBox" style="flex:1;border-radius:0 0 14px 14px">
-            <div v-for="(l, i) in task.logs" :key="i" class="tl" :class="l.cls">{{ l.text }}</div>
-            <span v-if="st.state === 'running'" class="cursor"></span>
-            <div v-if="!task.logs.length" class="muted" style="padding:8px 0">等待输出…</div>
-          </div>
-        </div>
-      </div>
+        <v-col cols="12" lg="8">
+          <v-card style="height: calc(100vh - 150px); display:flex; flex-direction:column">
+            <v-card-title class="text-subtitle-1 font-weight-bold d-flex align-center">
+              <v-icon start color="primary">mdi-console</v-icon>实时日志
+              <v-spacer />
+              <v-switch v-model="autoScroll" label="自动滚动" hide-details density="compact" class="mr-3" />
+              <v-btn variant="text" size="small" @click="task.logs = []">清空</v-btn>
+            </v-card-title>
+            <div ref="logBox" class="log-terminal">
+              <div v-for="(l, i) in task.logs" :key="i" class="tl" :class="l.cls">{{ l.text }}</div>
+              <span v-if="st.state === 'running'" class="cursor"></span>
+              <div v-if="!task.logs.length" style="color:#6e7681;padding:8px 0">等待输出…</div>
+            </div>
+          </v-card>
+        </v-col>
+      </v-row>
     </template>
+
   </div>
 </template>
+
+<style scoped>
+.pulse-dot { animation: pdot 1.4s ease-in-out infinite; }
+@keyframes pdot { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+</style>

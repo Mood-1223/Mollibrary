@@ -272,18 +272,17 @@ class TaskManager:
     @staticmethod
     def build_command(payload: dict, resume: bool) -> tuple[list[str], Path]:
         """生成 (命令行, 临时config路径)。密钥走临时 config，避免出现在进程参数里。"""
-        provider = payload.get("provider") or "chatgptapi"
+        # UI 已简化为 OpenAI 兼容路线：provider 固定为 chatgptapi，
+        # 模型身份由 api_base + model_name 决定（payload 中的 provider 字段被忽略）。
         model_name = (payload.get("model_name") or "").strip()
 
-        cfg: dict[str, Any] = {"model": provider}
+        cfg: dict[str, Any] = {"model": "chatgptapi"}
         if payload.get("api_key"):
             cfg["api_key"] = payload["api_key"]
         if payload.get("api_base"):
             cfg["api_base"] = payload["api_base"].strip()
         if model_name:
             cfg["model_name"] = model_name
-            if provider in ("gemini", "groq", "openai"):
-                cfg["model_list"] = model_name
         if payload.get("language"):
             cfg["language"] = payload["language"]
         if payload.get("temperature") is not None:
@@ -745,8 +744,10 @@ async def put_config(cfg: dict) -> dict:
 # ---------------- 任务 ----------------
 
 class StartPayload(BaseModel):
+    model_config = {"protected_namespaces": ()}  # 允许 model_name 字段
+
     book: str
-    provider: str = "chatgptapi"
+    provider: Optional[str] = "chatgptapi"  # 已弃用：UI 固定 OpenAI 兼容路线，仅兼容旧数据
     model_name: Optional[str] = ""
     api_key: Optional[str] = ""
     api_base: Optional[str] = ""
@@ -769,9 +770,8 @@ class StartPayload(BaseModel):
 
 @app.post("/api/task/start")
 async def task_start(p: StartPayload) -> dict:
-    if p.provider not in PROVIDER_IDS:
-        raise HTTPException(400, f"未知供应商: {p.provider}")
     payload = p.model_dump()
+    payload["provider"] = "chatgptapi"  # 忽略入参 provider，固定 OpenAI 兼容路线
     # api_key 传掩码时回落到 config.json
     if payload["api_key"].startswith("****"):
         payload["api_key"] = load_json(CONFIG_PATH, {}).get("api_key", "")
@@ -860,40 +860,28 @@ async def put_schedule(p: SchedulePayload) -> dict:
 # ---------------- 连接测试 ----------------
 
 class TestConnPayload(BaseModel):
-    provider: str = "chatgptapi"
+    model_config = {"protected_namespaces": ()}
+
     api_key: str = ""
     api_base: Optional[str] = ""
     model_name: Optional[str] = ""
     language: str = "zh-hans"
+    provider: Optional[str] = None  # 已弃用，仅兼容旧数据
 
 
 @app.post("/api/test_connection")
 async def test_connection(p: TestConnPayload) -> dict:
+    """走 OpenAI 兼容路线（ChatGPTAPI 翻译器）试译一句话。"""
     if p.api_key.startswith("****"):
         p.api_key = load_json(CONFIG_PATH, {}).get("api_key", "")
     lang = LANGUAGES.get(p.language, p.language)
 
     def run() -> str:
-        if p.provider in ("chatgptapi", "openai", "gpt4", "gpt4omini", "gpt4o",
-                          "groq", "xai"):
-            from book_maker.translator import ChatGPTAPI
-            t = ChatGPTAPI(p.api_key or "test", lang, api_base=p.api_base or None)
-            if p.model_name:
-                t.set_gpt35_models(ollama_model=p.model_name)
-            return t.translate("Hello, this is a connection test. Reply briefly.")
-        if p.provider == "claude":
-            from book_maker.translator import Claude
-            t = Claude(p.api_key, lang)
-            if p.model_name:
-                t.model = p.model_name
-            return t.translate("Hello, this is a connection test. Reply briefly.")
-        if p.provider in ("gemini", "geminipro"):
-            from book_maker.translator import Gemini
-            t = Gemini(p.api_key, lang)
-            if p.model_name:
-                t.model = p.model_name
-            return t.translate("Hello, this is a connection test. Reply briefly.")
-        raise ValueError("该供应商暂不支持在线测试，请直接开始任务验证")
+        from book_maker.translator import ChatGPTAPI
+        t = ChatGPTAPI(p.api_key or "test", lang, api_base=p.api_base or None)
+        if p.model_name:
+            t.set_gpt35_models(ollama_model=p.model_name)
+        return t.translate("Hello, this is a connection test. Reply briefly.")
 
     t0 = time.time()
     try:
@@ -903,6 +891,37 @@ async def test_connection(p: TestConnPayload) -> dict:
         return {"ok": False, "error": "请求超时 (45s)，请检查网络 / 代理 / API Base"}
     except Exception as exc:
         return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
+
+
+class FetchModelsPayload(BaseModel):
+    model_config = {"protected_namespaces": ()}
+
+    api_base: str = ""
+    api_key: str = ""
+
+
+@app.post("/api/models/fetch")
+async def fetch_models(p: FetchModelsPayload) -> dict:
+    """拉取 OpenAI 兼容接口的模型列表（GET {api_base}/models），供前端下拉选择。"""
+    key = p.api_key
+    if key.startswith("****"):
+        key = load_json(CONFIG_PATH, {}).get("api_key", "")
+
+    def run() -> list[str]:
+        from openai import OpenAI
+        client = OpenAI(api_key=key or "empty", base_url=p.api_base.strip() or None,
+                        timeout=15, max_retries=0)
+        resp = client.models.list()
+        return sorted(m.id for m in resp.data)
+
+    try:
+        models = await asyncio.wait_for(
+            asyncio.get_running_loop().run_in_executor(None, run), 20)
+        return {"ok": True, "models": models}
+    except asyncio.TimeoutError:
+        return {"ok": False, "error": "请求超时 (20s)，请检查 API Base 与网络/代理"}
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
 
 
 # ---------------- 成品下载 ----------------
