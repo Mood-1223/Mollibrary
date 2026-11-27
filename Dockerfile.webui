@@ -1,0 +1,17 @@
+FROM python:3.10-slim
+
+WORKDIR /app
+
+COPY requirements.txt webui/requirements-webui.txt ./
+
+RUN pip install --no-cache-dir -r requirements.txt -r requirements-webui.txt
+
+COPY . .
+
+ENV PYTHONUNBUFFERED=1
+# server.py 默认监听 127.0.0.1，容器外不可达，必须改为 0.0.0.0
+ENV BBM_WEBUI_HOST=0.0.0.0
+
+EXPOSE 8723
+
+CMD ["python3", "webui/server.py"]

@@ -9,12 +9,18 @@ logger = logging.getLogger(__name__)
 
 class EPUBBookLoaderHelper:
     def __init__(
-        self, translate_model, accumulated_num, translation_style, context_flag
+        self,
+        translate_model,
+        accumulated_num,
+        translation_style,
+        context_flag,
+        translation_first=False,
     ):
         self.translate_model = translate_model
         self.accumulated_num = accumulated_num
         self.translation_style = translation_style
         self.context_flag = context_flag
+        self.translation_first = translation_first
 
     def insert_trans(self, p, text, translation_style="", single_translate=False):
         if text is None:
@@ -28,9 +34,45 @@ class EPUBBookLoaderHelper:
         new_p.string = text
         if translation_style != "":
             new_p["style"] = translation_style
-        p.insert_after(new_p)
+        # translation_first puts the translation before the original;
+        # single_translate extracts the original anyway, so order is moot there
+        if self.translation_first and not single_translate:
+            p.insert_before(new_p)
+        else:
+            p.insert_after(new_p)
         if single_translate:
             p.extract()
+
+    def insert_segment_pairs(
+        self,
+        p,
+        source_segments,
+        translated_segments,
+        translation_style="",
+        single_translate=False,
+    ):
+        """Replace one plain paragraph with shorter aligned paragraph pairs."""
+        if len(source_segments) != len(translated_segments):
+            raise ValueError("source and translation segment counts differ")
+
+        for source, translated in zip(source_segments, translated_segments):
+            source_p = copy(p)
+            source_p.clear()
+            source_p.string = source
+            translated_p = copy(source_p)
+            translated_p.string = translated
+            if translation_style:
+                translated_p["style"] = translation_style
+
+            if single_translate:
+                p.insert_before(translated_p)
+            elif self.translation_first:
+                p.insert_before(translated_p)
+                translated_p.insert_after(source_p)
+            else:
+                p.insert_before(source_p)
+                source_p.insert_after(translated_p)
+        p.extract()
 
     @backoff.on_exception(
         backoff.expo,

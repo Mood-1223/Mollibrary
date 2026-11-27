@@ -19,6 +19,7 @@ export const appState = reactive({
 function classify(line) {
   if (line.startsWith('[webui]')) return 't-webui'
   if (line.startsWith('[进度]')) return 't-progress'
+  if (line.startsWith('[术语]')) return 't-terms'
   if (/error|traceback|exception|failed/i.test(line)) return 't-error'
   if (/skip/i.test(line)) return 't-skip'
   return ''

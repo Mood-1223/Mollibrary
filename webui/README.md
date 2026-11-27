@@ -5,27 +5,73 @@
 
 ## 快速开始
 
+**推荐：一键启动（自动配环境）。** 前端已构建在 `frontend/dist`，无需 Node 环境。
+
 ```bash
-# 1. 安装依赖（主依赖 + WebUI 附加的 fastapi / uvicorn / python-multipart）
-pip install -r requirements.txt -r webui/requirements-webui.txt
+# Linux / macOS
+bash webui/start_webui.sh
 
-# 2. 一键启动（前端已构建在 frontend/dist，无需 Node 环境）
-python webui/server.py            # 或双击 webui/start_webui.bat / ./start_webui.sh
-
-# 3. 浏览器打开
-http://127.0.0.1:8723
+# Windows：双击 webui\start_webui.bat
 ```
 
+首次运行会自动探测 Python 3.10–3.12、创建 `.venv`、安装依赖（约 2–5 分钟），之后秒开。浏览器打开 **http://127.0.0.1:8723**。
+
+> 已有 Python 环境也可手动：`pip install -r requirements.txt -r webui/requirements-webui.txt` 后 `python webui/server.py`。
+
+### 启动流程（bootstrap.py）
+
+```
+探测 Python 3.10–3.12 ──▶ .venv 存在且健康？──是──▶ 依赖指纹变化？──否──▶ 预检端口 ──▶ 启动服务
+        │                        │否                      │是
+        ▼                        ▼                        ▼
+  找不到→分平台安装指引      创建/重建 .venv          pip 安装（成功后写指纹）
+```
+
+- 依赖指纹 = 两个 requirements 的有效行 + venv 内解释器版本，写入 `.venv/.bbm-deps.sha256`；改注释不触发重装，安装失败不写指纹。
+- `BBM_PYTHON` 指定解释器、`BBM_PIP_INDEX` 指定镜像源、`--check` 诊断、`--reinstall` 强制重装、`--recreate-venv` 重建虚拟环境。
+
 可选环境变量：`BBM_WEBUI_HOST`、`BBM_WEBUI_PORT`、`BBM_WEBUI_BOOKS_DIR`（书库目录，默认 `test_books/`）。
+
+### 故障排查
+
+| 现象 | 处理 |
+| --- | --- |
+| 端口 8723 被占用 | `BBM_WEBUI_PORT=8724` 换端口；`lsof -i :8723`（Win: `netstat -ano \| findstr 8723`）查占用 |
+| 提示找不到 / 版本不合的 Python | 安装 3.10–3.12（`winget install Python.Python.3.12` / `brew install python@3.12` / `sudo apt install python3.12 python3.12-venv`），或 `BBM_PYTHON=<路径>` |
+| pip 下载失败 / 超时 | 国内设镜像：`BBM_PIP_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple`；公司网配 `HTTP_PROXY`/`HTTPS_PROXY` |
+| `.venv` 损坏 | 删除 `.venv` 重跑，或 `--recreate-venv` |
+| 手动改过依赖导致异常 | `--reinstall` 强制重装 |
+| 诊断环境 | `python bootstrap.py --check` |
+
+> 旧的本地 `.venv312`（如曾手动创建）可以删除，启动脚本维护的是 `.venv`。
+
+## 从书库到 Kindle
+
+1. 启动 WebUI 后，在「模型设置」里选择翻译模型。
+   - RX 580 推荐 llama.cpp Vulkan：执行 `llama serve -hf tencent/Hy-MT2-1.8B-GGUF:Q4_K_M --alias hymt2-local --host 127.0.0.1 --port 8080 -ngl 99`。也可以使用 Ollama，先执行 `ollama pull hf.co/tencent/Hy-MT2-1.8B-GGUF:Q4_K_M`。在「模型设置」选择对应运行时并点击「应用推荐配置」，保存后测试连接。
+   - 云端 API：填写服务商提供的 OpenAI 兼容 API Base、模型名和 API Key。计划运行时使用「模型设置」为同一 API Base 保存的密钥。
+2. 保存模型设置，在「书库」上传 EPUB。PDF 可先在「文档处理」转换为 EPUB，再送入书库。
+3. 可在「翻译任务」勾选「试译（单独保存）」，先翻译少量段落。返回书库在线阅读或下载试译。试译独立保存，正式译本和正式任务断点会保留。
+4. 在「定时计划」点击「绑定书库选中的书」，设置低峰窗口并启用，例如 `23:00–07:00`。如需译整本书，在绑定前选择全部章节。时间以运行 WebUI 的电脑为准。低峰期间让电脑保持唤醒，并保持 WebUI 和本地 Ollama 服务运行。当前计划一次绑定一本书，窗口结束自动暂停并在下一窗口续译。
+5. 完成后可按章节在书库阅读，也可下载 `*_bilingual.epub`，通过 [Send to Kindle](https://www.amazon.co.jp/sendtokindle) 上传到 Kindle 资料库。
 
 ## 功能
 
 | 页面 | 能力 |
 | --- | --- |
 | 📚 书库 | 书籍列表 / 上传（拖拽）/ 删除；**解析 epub 生成目录树与章节段落统计**；按章节勾选只译部分章节 |
-| ⚡ 翻译任务 | 统一 **OpenAI 兼容** 路线：API Base + API Key + 模型名称；**模型列表自动拉取**（`/v1/models`，可手动输入兜底）；目标语言、temperature、仅译文、上下文记忆、自定义 prompt、测试模式；**实时进度条（百分比 / 已完成段数 / 速度 sparkline / ETA）+ SSE 实时日志**；停止后自动保存断点，可续译 |
+| ⚡ 翻译任务 | 统一 **OpenAI 兼容** 路线：API Base + API Key + 模型名称；支持通用、Hy-MT2 快速、Hy-MT2 文学三种档位；长段落按句智能拆成原文—译文对；异常译文自动检测与选择性校订；实时进度与断点续译 |
 | ⏰ 定时计划 | 设置每日运行窗口（如 `23:00 → 07:00`，支持跨天），到点自动开工、收工；跨天自动 `--resume` 续译直到全书完成；倒计时与调度日志 |
 | ⚙️ 模型设置 | 默认配置写入 `config.json`（CLI 同样生效）；模型列表自动拉取；**一键测试连接**（试译一句话）；深浅主题切换 |
+| 📄 文档处理 | **PDF → EPUB / AZW3 / MOBI / TXT**（独立子系统）：拖拽上传 PDF、十阶段流水线进度、逐页人工校正、QC 报告、产物下载，并可一键「送到翻译书库」；与翻译任务**互不阻塞** |
+
+此外还包含若干便捷能力：
+
+- **术语库**：翻译前 AI 预扫描生成全书术语库（`.{书名}.terms.json`）以保证译名一致，可在「翻译任务」页直接编辑。
+- **智能分段**：纯文本 EPUB 段落超过设定长度时按句切分，默认约 320 字符。每个短段紧邻对应译文，便于 Kindle 对照阅读；含链接或强调样式的复杂段落保留原结构。
+- **本地质量档位**：Hy-MT2 快速模式检查空译、照抄、数字遗漏与长度异常；文学模式还会选择性校订长篇文学段落。质量修复仅重跑被标记的段落。
+- **缓存清理**：「模型设置」页支持按书单本清除，或一键全部清理翻译缓存 / 断点。
+- **输出顺序**：「翻译任务」页可在「原文在前 / 译文在前 / 仅译文」三种输出方式中三选一。
 
 ## 工作原理
 

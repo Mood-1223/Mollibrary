@@ -14,6 +14,7 @@ from rich import print
 from tqdm import tqdm
 
 from book_maker.utils import num_tokens_from_text, prompt_config_to_kwargs
+from book_maker.text_segmenter import split_long_text
 
 from .base_loader import BaseBookLoader
 from .helper import EPUBBookLoaderHelper, is_text_link, not_trans
@@ -35,6 +36,9 @@ class EPUBBookLoader(BaseBookLoader):
         context_flag=False,
         temperature=1.0,
         context_paragraph_limit=0,
+        translation_first=False,
+        translation_profile="standard",
+        max_segment_chars=320,
     ):
         self.epub_name = epub_name
         self.new_epub = epub.EpubBook()
@@ -45,6 +49,7 @@ class EPUBBookLoader(BaseBookLoader):
             context_flag=context_flag,
             context_paragraph_limit=context_paragraph_limit,
             temperature=temperature,
+            translation_profile=translation_profile,
             **prompt_config_to_kwargs(prompt_config),
         )
         self.is_test = is_test
@@ -55,11 +60,14 @@ class EPUBBookLoader(BaseBookLoader):
         self.accumulated_num = 1
         self.translation_style = ""
         self.context_flag = context_flag
+        self.translation_first = translation_first
+        self.max_segment_chars = max(0, int(max_segment_chars or 0))
         self.helper = EPUBBookLoaderHelper(
             self.translate_model,
             self.accumulated_num,
             self.translation_style,
             self.context_flag,
+            self.translation_first,
         )
         self.retranslate = None
         self.exclude_filelist = ""
@@ -68,6 +76,9 @@ class EPUBBookLoader(BaseBookLoader):
         self.block_size = -1
         self.batch_use_flag = False
         self.batch_flag = False
+        # glossary prescan switches, set by cli.py after construction
+        self.glossary_flag = False
+        self.glossary_refresh = False
 
         # monkey patch for # 173
         def _write_items_patch(obj):
@@ -172,7 +183,7 @@ class EPUBBookLoader(BaseBookLoader):
 
     def _process_paragraph(self, p, new_p, index, p_to_save_len):
         if self.resume and index < p_to_save_len:
-            p.string = self.p_to_save[index]
+            saved = self.p_to_save[index]
         else:
             t_text = ""
             if self.batch_flag:
@@ -180,24 +191,28 @@ class EPUBBookLoader(BaseBookLoader):
             elif self.batch_use_flag:
                 t_text = self.translate_model.batch_translate(index)
             else:
-                t_text = self.translate_model.translate(new_p.text)
-            # Skip if translation returned empty (error occurred)
-            if not t_text or not t_text.strip():
-                print(f"[yellow]Warning: empty translation for paragraph {index}, keeping original[/yellow]")
-                self.p_to_save.append(new_p.text)  # save original as placeholder
-                index += 1
-                return index
+                source_segments = split_long_text(new_p.text, self.max_segment_chars)
+                translations = [self.translate_model.translate(segment) for segment in source_segments]
+                if any(not translated or not translated.strip() for translated in translations):
+                    raise ValueError(f"第 {index + 1} 段未收到完整译文，已保留此前的翻译进度")
+                if len(source_segments) > 1:
+                    saved = {
+                        "version": 1,
+                        "source_segments": source_segments,
+                        "translations": translations,
+                        "split_output": type(p) != NavigableString and p.find(True) is None,
+                    }
+                else:
+                    saved = translations[0]
+            if self.batch_flag:
+                return index + 1
+            if self.batch_use_flag and (not t_text or not t_text.strip()):
+                raise ValueError(f"第 {index + 1} 段未收到译文，已保留此前的翻译进度")
+            if self.batch_use_flag:
+                saved = t_text
+            self.p_to_save.append(saved)
 
-            if type(p) == NavigableString:
-                new_p = t_text
-                self.p_to_save.append(new_p)
-            else:
-                new_p.string = t_text
-                self.p_to_save.append(new_p.text)
-
-        self.helper.insert_trans(
-            p, new_p.string, self.translation_style, self.single_translate
-        )
+        self._insert_saved_translation(p, saved)
         index += 1
 
         if index % 20 == 0:
@@ -206,6 +221,26 @@ class EPUBBookLoader(BaseBookLoader):
         if index % 200 == 0:
             self._save_temp_book()
         return index
+
+    def _insert_saved_translation(self, p, saved):
+        if isinstance(saved, dict) and saved.get("version") == 1:
+            source_segments = saved.get("source_segments") or []
+            translations = saved.get("translations") or []
+            if saved.get("split_output") and source_segments and len(source_segments) == len(translations):
+                self.helper.insert_segment_pairs(
+                    p,
+                    source_segments,
+                    translations,
+                    self.translation_style,
+                    self.single_translate,
+                )
+                return
+            translated = " ".join(str(value) for value in translations if value)
+        else:
+            translated = str(saved)
+        self.helper.insert_trans(
+            p, translated, self.translation_style, self.single_translate
+        )
 
     def _process_combined_paragraph(self, p_block, index, p_to_save_len):
         text = []
@@ -407,6 +442,31 @@ class EPUBBookLoader(BaseBookLoader):
         filtered_list = [p for p in p_list if not self.has_nest_child(p, trans_taglist)]
         return filtered_list
 
+    def _iter_glossary_paragraph_texts(self):
+        """Yield paragraph texts for the glossary prescan.
+
+        Mirrors the filtering used on the translation path (process_item):
+        only_filelist / exclude_filelist item filtering, nested-tag
+        filtering and special-text skipping, so the glossary is built from
+        the same corpus that will actually be translated.
+        """
+        trans_taglist = self.translate_tags.split(",")
+        for item in self.origin_book.get_items_of_type(ITEM_DOCUMENT):
+            if self.only_filelist and (
+                item.file_name not in self.only_filelist.split(",")
+            ):
+                continue
+            if not self.only_filelist and (
+                item.file_name in self.exclude_filelist.split(",")
+            ):
+                continue
+            soup = bs(item.content, "html.parser")
+            p_list = self.filter_nest_list(soup.findAll(trans_taglist), trans_taglist)
+            for p in p_list:
+                if not p.text or self._is_special_text(p.text):
+                    continue
+                yield p.get_text(strip=True)
+
     def process_item(
         self,
         item,
@@ -464,7 +524,7 @@ class EPUBBookLoader(BaseBookLoader):
             print(f"dealing {item.file_name} ...")
             self.translate_paragraphs_acc(p_list, send_num)
         else:
-            is_test_done = self.is_test and index > self.test_num
+            is_test_done = self.is_test and index >= self.test_num
             p_block = []
             block_len = 0
             skipped_already_translated = 0
@@ -532,7 +592,18 @@ class EPUBBookLoader(BaseBookLoader):
             self.accumulated_num,
             self.translation_style,
             self.context_flag,
+            self.translation_first,
         )
+        if getattr(self, "glossary_flag", False):
+            from book_maker.glossary import ensure_glossary
+
+            terms = ensure_glossary(
+                Path(self.epub_name),
+                self.translate_model,
+                self._iter_glossary_paragraph_texts(),
+                refresh=getattr(self, "glossary_refresh", False),
+            )
+            self.translate_model.set_glossary(terms)
         self.batch_init_then_wait()
         new_book = self._make_new_book(self.origin_book)
         all_items = list(self.origin_book.get_items())
@@ -597,7 +668,15 @@ class EPUBBookLoader(BaseBookLoader):
             if self.batch_flag:
                 self.translate_model.batch()
             else:
-                epub.write_epub(f"{name}_bilingual.epub", new_book, {})
+                output = Path(f"{name}_bilingual.epub")
+                temporary = output.with_suffix(".epub.tmp")
+                try:
+                    writer = epub.EpubWriter(temporary, new_book, {})
+                    writer.process()
+                    writer.write()
+                    temporary.replace(output)
+                finally:
+                    temporary.unlink(missing_ok=True)
             if self.accumulated_num == 1:
                 pbar.close()
 
@@ -657,17 +736,7 @@ class EPUBBookLoader(BaseBookLoader):
                         if not p.text or self._is_special_text(p.text):
                             continue
                         if index < p_to_save_len:
-                            new_p = copy(p)
-                            if type(p) == NavigableString:
-                                new_p = self.p_to_save[index]
-                            else:
-                                new_p.string = self.p_to_save[index]
-                            self.helper.insert_trans(
-                                p,
-                                new_p.string,
-                                self.translation_style,
-                                self.single_translate,
-                            )
+                            self._insert_saved_translation(p, self.p_to_save[index])
                             index += 1
                         else:
                             break
@@ -680,8 +749,11 @@ class EPUBBookLoader(BaseBookLoader):
             print(f"[yellow]Warning: Could not save temp book: {e}[/yellow]")
 
     def _save_progress(self):
+        checkpoint = Path(self.bin_path)
+        temporary = checkpoint.with_suffix(".bin.tmp")
         try:
-            with open(self.bin_path, "wb") as f:
+            with temporary.open("wb") as f:
                 pickle.dump(self.p_to_save, f)
-        except Exception:
-            raise Exception("can not save resume file")
+            temporary.replace(checkpoint)
+        finally:
+            temporary.unlink(missing_ok=True)

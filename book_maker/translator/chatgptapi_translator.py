@@ -12,6 +12,7 @@ from rich import print
 
 from .base_translator import Base
 from ..config import config
+from ..translation_quality import inspect_translation
 
 CHATGPT_CONFIG = config["translator"]["chatgptapi"]
 
@@ -52,6 +53,10 @@ GPT4o_MODEL_LIST = [
 
 class ChatGPTAPI(Base):
     DEFAULT_PROMPT = "Please help me to translate,`{text}` to {language}, please return only translated content not include the origin text"
+    HYMT_PROMPT = (
+        "Translate the following text into {language}. Note that you must ONLY "
+        "output the translated result without any additional explanation:\n{text}"
+    )
 
     def __init__(
         self,
@@ -63,6 +68,7 @@ class ChatGPTAPI(Base):
         temperature=1.0,
         context_flag=False,
         context_paragraph_limit=0,
+        translation_profile="standard",
         **kwargs,
     ) -> None:
         super().__init__(key, language)
@@ -82,6 +88,12 @@ class ChatGPTAPI(Base):
         self.max_consecutive_failures = 50
         self.total_translated = 0
         self.total_failures = 0
+        self.quality_flagged = 0
+        self.quality_repairs = 0
+        self.translation_profile = translation_profile or "standard"
+        if self.translation_profile not in {"standard", "hymt_fast", "hymt_literary"}:
+            raise ValueError(f"unsupported translation profile: {self.translation_profile}")
+        self.custom_prompt = bool(prompt_template)
 
         self.prompt_template = (
             prompt_template
@@ -120,14 +132,28 @@ class ChatGPTAPI(Base):
         self.model = next(self.model_list)
 
     def create_messages(self, text, intermediate_messages=None):
-        content = self.prompt_template.format(
+        template = (
+            self.HYMT_PROMPT
+            if self.translation_profile.startswith("hymt_") and not self.custom_prompt
+            else self.prompt_template
+        )
+        content = template.format(
             text=text, language=self.language, crlf="\n"
         )
 
         sys_content = self.system_content or self.prompt_sys_msg.format(crlf="\n")
-        messages = [
-            {"role": "system", "content": sys_content},
-        ]
+        glossary_block = self.build_glossary_block(text)
+        if glossary_block and self.translation_profile.startswith("hymt_"):
+            # Hy-MT2 is trained without a system prompt.  Its official
+            # terminology instruction places the term pairs before the task.
+            content = f"Reference the following translations:\n{glossary_block}\n\n{content}"
+        elif glossary_block:
+            sys_content = (
+                f"{sys_content}\n\n{glossary_block}" if sys_content else glossary_block
+            )
+        messages = []
+        if sys_content:
+            messages.append({"role": "system", "content": sys_content})
 
         if intermediate_messages:
             messages.extend(intermediate_messages)
@@ -149,12 +175,43 @@ class ChatGPTAPI(Base):
 
     def create_chat_completion(self, text):
         messages = self.create_messages(text, self.create_context_messages())
+        request = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": self.temperature,
+        }
+        if self.translation_profile.startswith("hymt_"):
+            request.update({"temperature": 0.7, "top_p": 0.6, "max_tokens": 4096})
         completion = self.openai_client.chat.completions.create(
-            model=self.model,
-            messages=messages,
-            temperature=self.temperature,
+            **request,
         )
         return completion
+
+    def _repair_translation(self, source, draft, issues, literary=False):
+        instruction = (
+            "Revise the draft into natural literary prose while preserving the "
+            "meaning, tone, names, numbers, punctuation, and paragraph structure."
+            if literary
+            else "Correct the draft so no information, numbers, or punctuation are lost."
+        )
+        prompt = (
+            f"[Source Text]\n{source}\n\n[Current Translation]\n{draft}\n\n"
+            f"[Detected Problems]\n{', '.join(issues) or 'fluency'}\n\n"
+            f"[Task]\n{instruction} The target language is {self.language}. "
+            "Output ONLY the revised translation."
+        )
+        glossary_block = self.build_glossary_block(source)
+        if glossary_block:
+            prompt = f"Reference the following translations:\n{glossary_block}\n\n{prompt}"
+        completion = self.openai_client.chat.completions.create(
+            model=self.model,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.7,
+            top_p=0.6,
+            max_tokens=4096,
+        )
+        content = completion.choices[0].message.content
+        return content.strip() if content else ""
 
     def get_translation(self, text):
         self.rotate_key()
@@ -168,6 +225,18 @@ class ChatGPTAPI(Base):
         else:
             t_text = ""
             print("[yellow]Warning: API returned empty content (possible content filter)[/yellow]")
+
+        if self.translation_profile.startswith("hymt_"):
+            report = inspect_translation(text, t_text)
+            literary = self.translation_profile == "hymt_literary"
+            if report.hard_failure or (literary and report.should_polish):
+                self.quality_flagged += 1
+                repaired = self._repair_translation(text, t_text, report.issues, literary)
+                repaired_report = inspect_translation(text, repaired)
+                if repaired and (not repaired_report.hard_failure or report.hard_failure):
+                    t_text = repaired
+                    self.quality_repairs += 1
+                    print(f"[dim]Quality pass repaired: {', '.join(report.issues) or 'literary polish'}[/dim]")
 
         if self.context_flag:
             self.save_context(text, t_text)
@@ -242,6 +311,23 @@ class ChatGPTAPI(Base):
             print(f"[dim]Translation took {elapsed:.1f}s[/dim]")
 
         return t_text if t_text else ""
+
+    def complete_messages(self, messages, temperature=None):
+        """Single-shot chat completion, used by the glossary prescan.
+
+        Deliberately independent of translate()'s retry/backoff loop: one
+        attempt only, and it never touches ``consecutive_failures``, so
+        prescan hiccups cannot poison the real translation run.
+        """
+        self.rotate_key()
+        self.rotate_model()
+        completion = self.openai_client.chat.completions.create(
+            model=self.model,
+            messages=messages,
+            temperature=self.temperature if temperature is None else temperature,
+        )
+        content = completion.choices[0].message.content
+        return content.strip() if content else ""
 
     def translate_and_split_lines(self, text):
         result_str = self.translate(text, False)
@@ -688,4 +774,6 @@ class ChatGPTAPI(Base):
             "total_translated": self.total_translated,
             "total_failures": self.total_failures,
             "consecutive_failures": self.consecutive_failures,
+            "quality_flagged": self.quality_flagged,
+            "quality_repairs": self.quality_repairs,
         }

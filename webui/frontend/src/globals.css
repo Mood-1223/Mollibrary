@@ -19,6 +19,7 @@ body {
 .log-terminal .tl { white-space: pre-wrap; word-break: break-all; animation: tline 0.25s ease-out; }
 .log-terminal .tl.t-webui { color: #f0b429; }
 .log-terminal .tl.t-progress { color: #52c41a; font-weight: 600; }
+.log-terminal .tl.t-terms { color: #79c0ff; }
 .log-terminal .tl.t-error { color: #ff7875; }
 .log-terminal .tl.t-skip { color: #6e7681; }
 .log-terminal .cursor {

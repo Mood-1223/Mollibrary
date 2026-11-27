@@ -46,3 +46,10 @@ requires = ["pdm-backend>=2.0.0"]
 build-backend = "pdm.backend"
 [tool.pdm.version]
 source = "scm"
+
+# ---- document_processing 子系统测试标记（仅追加；刻意不设 testpaths，
+#      避免改变既有 38 个翻译用例的发现方式）----
+[tool.pytest.ini_options]
+markers = ["ocr: 需要 OCR 引擎（rapidocr 或 tesseract），缺失时自动跳过",
+           "slow: 耗时用例",
+           "calibre: 需要 Calibre ebook-convert"]

@@ -107,6 +107,7 @@ celerybeat.pid
 # Environments
 .env
 .venv
+.venv*/
 env/
 venv/
 ENV/
@@ -155,3 +156,12 @@ webui/frontend/node_modules/
 
 # 本地配置（含 API Key，切勿上传！）
 config.json
+
+# ---- document_processing (PDF→OCR→校正→EPUB/AZW3) 运行时数据 ----
+# 源 PDF / OCR 缓存 / SQLite 等全部落在这里，绝不入库（DESIGN §3.2）
+doc_library/
+# SQLite WAL 模式附属文件
+*.db-wal
+*.db-shm
+# 例外：子系统可选依赖清单需要入库（避开上方 *.txt 通配）
+!requirements-pdf.txt

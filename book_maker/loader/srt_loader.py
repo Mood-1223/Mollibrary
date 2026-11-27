@@ -26,6 +26,9 @@ class SRTBookLoader(BaseBookLoader):
         single_translate=False,
         context_flag=False,
         temperature=1.0,
+        translation_first=False,
+        translation_profile="standard",
+        max_segment_chars=320,
     ) -> None:
         self.srt_name = srt_name
         self.translate_model = model(
@@ -33,6 +36,7 @@ class SRTBookLoader(BaseBookLoader):
             language,
             api_base=model_api_base,
             temperature=temperature,
+            translation_profile=translation_profile,
             **prompt_config_to_kwargs(
                 {
                     "system": "You are a srt subtitle file translator.",
@@ -48,6 +52,10 @@ class SRTBookLoader(BaseBookLoader):
         self.accumulated_num = 1
         self.blocks = []
         self.single_translate = single_translate
+        self.translation_first = translation_first
+        # glossary prescan switches, set by cli.py after construction
+        self.glossary_flag = False
+        self.glossary_refresh = False
 
         self.resume = resume
         self.bin_path = f"{Path(srt_name).parent}/.{Path(srt_name).stem}.temp.bin"
@@ -83,6 +91,18 @@ class SRTBookLoader(BaseBookLoader):
 
     def _get_block_except_text(self, block):
         return f"{block['number']}\n{block['time']}"
+
+    def _get_block_bilingual(self, block, text):
+        """Assemble one SRT cue according to the output-order switches.
+
+        The cue number and timeline are always the first two lines so the
+        result stays a valid SRT block in every mode.
+        """
+        if self.single_translate:
+            return f"{self._get_block_except_text(block)}\n{text}"
+        if self.translation_first:
+            return f"{self._get_block_except_text(block)}\n{text}\n{block['text']}"
+        return f"{self._get_block_text(block)}\n{text}"
 
     def _concat_blocks(self, sliced_text: str, text: str):
         return f"{sliced_text}\n\n{text}" if sliced_text else text
@@ -166,6 +186,23 @@ class SRTBookLoader(BaseBookLoader):
         except Exception as e:
             raise Exception("can not load file") from e
 
+        if getattr(self, "glossary_flag", False):
+            from book_maker.glossary import ensure_glossary
+
+            paragraphs = [
+                block["text"]
+                for block in self.blocks
+                if block.get("text", "").strip()
+            ]
+            self.translate_model.set_glossary(
+                ensure_glossary(
+                    Path(self.srt_name),
+                    self.translate_model,
+                    paragraphs,
+                    refresh=getattr(self, "glossary_refresh", False),
+                )
+            )
+
         index = 0
         p_to_save_len = len(self.p_to_save)
 
@@ -218,25 +255,15 @@ class SRTBookLoader(BaseBookLoader):
                     for i, block in enumerate(translated_blocks):
                         text = block.get("text", "")
                         self.p_to_save.append(text)
-                        if self.single_translate:
-                            self.bilingual_result.append(
-                                f"{self._get_block_except_text(self.blocks[begin + i])}\n{text}"
-                            )
-                        else:
-                            self.bilingual_result.append(
-                                f"{self._get_block_text(self.blocks[begin + i])}\n{text}"
-                            )
+                        self.bilingual_result.append(
+                            self._get_block_bilingual(self.blocks[begin + i], text)
+                        )
                 else:
                     for i, block in enumerate(self.blocks[begin:end]):
                         text = self.p_to_save[begin + i]
-                        if self.single_translate:
-                            self.bilingual_result.append(
-                                f"{self._get_block_except_text(self.blocks[begin + i])}\n{text}"
-                            )
-                        else:
-                            self.bilingual_result.append(
-                                f"{self._get_block_text(self.blocks[begin + i])}\n{text}"
-                            )
+                        self.bilingual_result.append(
+                            self._get_block_bilingual(self.blocks[begin + i], text)
+                        )
 
                 index += end - begin
                 if self.is_test and index > self.test_num:
@@ -252,15 +279,13 @@ class SRTBookLoader(BaseBookLoader):
             print("you can resume it next time")
             self._save_progress()
             self._save_temp_book()
-            sys.exit(0)
+            sys.exit(0 if isinstance(e, KeyboardInterrupt) else 1)
 
     def _save_temp_book(self):
         for i, block in enumerate(self.blocks):
             if i < len(self.p_to_save):
                 text = self.p_to_save[i]
-                self.bilingual_temp_result.append(
-                    f"{self._get_block_text(block)}\n{text}"
-                )
+                self.bilingual_temp_result.append(self._get_block_bilingual(block, text))
             else:
                 self.bilingual_temp_result.append(f"{self._get_block_text(block)}\n")
 

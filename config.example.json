@@ -3,5 +3,8 @@
     "api_key": "填入你的 API Key",
     "api_base": "https://api.openai.com/v1（OpenAI 兼容接口地址，官方可删掉此行）",
     "model_name": "gpt-4o-mini",
-    "language": "zh-hans"
+    "language": "zh-hans",
+    "translation_profile": "standard",
+    "max_segment_chars": 320,
+    "glossary": false
 }

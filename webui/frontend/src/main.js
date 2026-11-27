@@ -69,6 +69,8 @@ const router = createRouter({
     { path: '/task', name: 'task', component: () => import('./views/TaskCenter.vue'), meta: { title: '翻译任务', sub: '模型 · 语言 · 实时进度', icon: 'mdi-translate' } },
     { path: '/schedule', name: 'schedule', component: () => import('./views/Scheduler.vue'), meta: { title: '定时计划', sub: '在指定时间窗口内自动运行', icon: 'mdi-clock-outline' } },
     { path: '/settings', name: 'settings', component: () => import('./views/Settings.vue'), meta: { title: '模型设置', sub: 'API · 默认参数 · 连接测试', icon: 'mdi-cog-outline' } },
+    { path: '/docs', name: 'docs', component: () => import('./views/DocumentProcessing.vue'), meta: { title: '文档处理', sub: 'PDF → OCR → 校正 → EPUB / AZW3', icon: 'mdi-file-pdf-box' } },
+    { path: '/docs/:id/review', name: 'doc-review', component: () => import('./views/DocumentReview.vue'), meta: { title: '人工校正', sub: '逐页比对原文与校正结果', icon: 'mdi-spellcheck' } },
   ],
 })
 
