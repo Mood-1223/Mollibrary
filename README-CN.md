@@ -1,161 +1,117 @@
-# bilingual_book_maker
+**中文** | [English](./README.md)
 
-bilingual_book_maker 是一个 AI 翻译工具，使用 ChatGPT 帮助用户制作多语言版本的 epub/txt/srt 文件和图书。该工具仅适用于翻译进入公共版权领域的 epub/txt 图书，不适用于有版权的书籍。请在使用之前阅读项目的 **[免责声明](./disclaimer.md)**。
+# 📚 Mollibrary · 莫莉的译书房
 
-![image](https://user-images.githubusercontent.com/15976103/222317531-a05317c5-4eee-49de-95cd-04063d9539d9.png)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org)
+[![WebUI](https://img.shields.io/badge/WebUI-Vue%203%20%2B%20FastAPI-brightgreen.svg)](./webui)
 
+**Mollibrary** 是一个 AI 双语图书翻译工具，基于优秀的开源项目 [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker) 打造，在完整保留命令行能力的基础上，新增了一套**开箱即用的 WebUI 控制台**——选书、配置模型、定时翻译、实时进度，全部在浏览器里完成。
 
-## 准备
+支持格式：`epub` / `txt` / `srt`，支持任何 **OpenAI 兼容接口**（OpenAI / DeepSeek / 阿里百炼 / Ollama / 中转站……）以及 Claude、Gemini、DeepL 等多家翻译服务。
 
-1. ChatGPT or OpenAI token [^token]
-2. epub/txt books
-3. 能正常联网的环境或 proxy
-4. python3.8+
+> 本工具仅用于翻译**已进入公有领域**的书籍。使用前请阅读[免责声明](./disclaimer.md)。
 
+<!-- 效果截图位：截一张 WebUI 任务页的图放这里 -->
 
-## 使用
+---
 
-- `pip install -r requirements.txt` 或 `pip install -U bbook_maker`
-- 使用 `--openai_key` 指定 OpenAI API key，如果有多个可以用英文逗号分隔(xxx,xxx,xxx)，可以减少接口调用次数限制带来的错误。
-   或者，指定环境变量 `BBM_OPENAI_API_KEY` 来略过这个选项。
-- 本地放了一个 `test_books/animal_farm.epub` 给大家测试
-- 默认用了 [GPT-3.5-turbo](https://openai.com/blog/introducing-chatgpt-and-whisper-apis) 模型，也就是 ChatGPT 正在使用的模型。
-- 可以使用 DeepL 封装的 api 进行翻译，需要付费，[DeepL Translator](https://rapidapi.com/splintPRO/api/dpl-translator) 来获得 token  `--model deepl --deepl_key ${deepl_key}`
-- 可以使用 DeepL free `--model deeplfree`
-- 可以使用 [Claude](https://console.anthropic.com/docs) 模型进行翻译 `--model claude --claude_key ${claude_key}`
-- 可以使用 google 来翻译 `--model google`
-- 可以使用彩云进行翻译 `--model caiyun --caiyun_key ${caiyun_key}`
-- 可以使用 Gemini 进行翻译 `--model gemini --gemini_key ${gemini_key}`
-- 可以使用腾讯交互翻译(免费)进行翻译`--model tencentransmart`
-- 可以使用[xAI](https://x.ai)进行翻译`--model xai --xai_key ${xai_key}`
-- 可以使用 [Ollama](https://github.com/ollama/ollama) 自托管模型进行翻译，使用 `--ollama_model ${ollama_model_name}`
-   - 如果 ollama server 不运行在本地，使用 `--api_base http://x.x.x.x:port/v1` 指向 ollama server 地址
-- 使用 `--test` 命令如果大家没付费可以加上这个先看看效果（有 limit 稍微有些慢）
-- 使用 `--language` 指定目标语言，例如： `--language "Simplified Chinese"`，预设值为 `"Simplified Chinese"`.
-   请阅读 helper message 来查找可用的目标语言：  `python make_book.py --help`
-- 使用 `--proxy` 参数，方便中国大陆的用户在本地测试时使用代理，传入类似 `http://127.0.0.1:7890` 的字符串
-- 使用 `--resume` 命令，可以手动中断后，加入命令继续执行。
-- epub 由 html 文件组成。默认情况下，我们只翻译 `<p>` 中的内容。
-   使用 `--translate-tags` 指定需要翻译的标签。使用逗号分隔多个标签。例如：
-   `--translate-tags h1,h2,h3,p,div`
-- 请使用 --book_from 选项指定电子阅读器类型（现在只有 kobo 可用），并使用 --device_path 指定挂载点。
-- 如果你遇到了墙需要用 Cloudflare Workers 替换 api_base 请使用 `--api_base ${url}` 来替换。
-   **请注意，此处你输入的api应该是'`https://xxxx/v1`'的字样，域名需要用引号包裹**
-- 翻译完会生成一本 ${book_name}_bilingual.epub 的双语书
-- 如果出现了错误或使用 `CTRL+C` 中断命令，不想接下来继续翻译了，会生成一本 ${book_name}_bilingual_temp.epub 的书，直接改成你想要的名字就可以了
-- 如果你想要翻译电子书中的无标签字符串，可以使用 `--allow_navigable_strings` 参数，会将可遍历字符串加入翻译队列，**注意，在条件允许情况下，请寻找更规范的电子书**
-- 如果你想调整 prompt，你可以使用 `--prompt` 参数。有效的占位符包括 `{text}` 和 `{language}`。你可以用以下方式配置 prompt：
-   如果您不需要设置 `system` 角色，可以这样：`--prompt "Translate {text} to {language}"` 或者 `--prompt prompt_template_sample.txt`（示例文本文件可以在 [./prompt_template_sample.txt](./prompt_template_sample.txt) 找到）。
-   如果您需要设置 `system` 角色，可以使用以下方式配置：`--prompt '{"user":"Translate {text} to {language}", "system": "You are a professional translator."}'`，或者 `--prompt prompt_template_sample.json`（示例 JSON 文件可以在 [./prompt_template_sample.json](./prompt_template_sample.json) 找到）。
-   你也可以用环境以下环境变量来配置 `system` 和 `user` 角色 prompt：`BBM_CHATGPTAPI_USER_MSG_TEMPLATE` 和 `BBM_CHATGPTAPI_SYS_MSG`。
-该参数可以是提示模板字符串，也可以是模板 `.txt` 文件的路径。
-- 使用`--batch_size` 参数，指定批量翻译的行数(默认行数为10，目前只对txt生效)
+## ✨ 亮点
 
-### 示范用例
+- **🖥️ WebUI 控制台**：书库管理、翻译任务、定时计划、模型设置四大模块，不用记命令行参数
+- **⏰ 定时翻译窗口**：设定运行时段（如深夜 `23:00 → 07:00`），到点自动开工、收工，支持跨天，第二天自动从断点续译，直到全书译完
+- **📊 实时进度监控**：百分比进度条、翻译速度、剩余时间预估、SSE 实时日志流
+- **💾 断点续译**：每 20 段自动存档，停止 / 崩溃 / 定时暂停后一键继续
+- **📖 目录解析**：自动解析 epub 目录树与章节段落统计，可按章节勾选只译部分
+- **🔐 密钥安全**：API Key 经临时配置传递给翻译进程，不出现在命令行参数中
+- **⌨️ CLI 完全保留**：原有命令行用法全部可用，详见 [docs/](./docs/)
 
-**如果使用 `pip install bbook_maker` 以下命令都可以改成 `bbook args`**
+## 📦 安装
 
-```shell
-# 如果你想快速测一下
-python3 make_book.py --book_name test_books/animal_farm.epub --openai_key ${openai_key} --test
-
-# 或翻译完整本书
-python3 make_book.py --book_name test_books/animal_farm.epub --openai_key ${openai_key} --language zh-hans
-
-# Or translate the whole book using Gemini
-python3 make_book.py --book_name test_books/animal_farm.epub --gemini_key ${gemini_key} --model gemini
-
-# 指定环境变量来略过 --openai_key
-export OPENAI_API_KEY=${your_api_key}
-
-# Use the DeepL model with Japanese
-python3 make_book.py --book_name test_books/animal_farm.epub --model deepl --deepl_key ${deepl_key} --language ja
-
-# Use the Claude model with Japanese
-python3 make_book.py --book_name test_books/animal_farm.epub --model claude --claude_key ${claude_key} --language ja
-
-# Use the CustomAPI model with Japanese
-python3 make_book.py --book_name test_books/animal_farm.epub --model customapi --custom_api ${custom_api} --language ja
-
-# Translate contents in <div> and <p>
-python3 make_book.py --book_name test_books/animal_farm.epub --translate-tags div,p
-
-# 修改prompt
-python3 make_book.py --book_name test_books/animal_farm.epub --prompt prompt_template_sample.txt
-# 或者
-python3 make_book.py --book_name test_books/animal_farm.epub --prompt "Please translate \`{text}\` to {language}"
-# 翻译 kobo e-reader 中，來自 Rakuten Kobo 的书籍
-python3 make_book.py --book_from kobo --device_path /tmp/kobo
-
-# 翻译 txt 文件
-python3 make_book.py --book_name test_books/the_little_prince.txt --test
-# 聚合多行翻译 txt 文件
-python3 make_book.py --book_name test_books/the_little_prince.txt --test --batch_size 20
-
-
-# 使用彩云小译翻译(彩云api目前只支持: 简体中文 <-> 英文， 简体中文 <-> 日语)
-# 彩云提供了测试token（3975l6lr5pcbvidl6jl2）
-# 你可以参考这个教程申请自己的token (https://bobtranslate.com/service/translate/caiyun.html)
-python3 make_book.py --model caiyun --caiyun_key 3975l6lr5pcbvidl6jl2 --book_name test_books/animal_farm.epub
-# 可以在环境变量中设置BBM_CAIYUN_API_KEY，略过--openai_key
-export BBM_CAIYUN_API_KEY=${your_api_key}
-
+```bash
+git clone https://github.com/Mood-1223/Mollibrary.git
+cd Mollibrary
+pip install -r requirements.txt              # 翻译核心依赖
+pip install -r webui/requirements-webui.txt  # WebUI 附加依赖（fastapi / uvicorn）
 ```
 
-更加小白的示例
-```shell
-python3 make_book.py --book_name 'animal_farm.epub' --openai_key sk-XXXXX --api_base 'https://xxxxx/v1'
+## 🚀 快速开始
 
-# 有可能你不需要 python3 而是python
-python make_book.py --book_name 'animal_farm.epub' --openai_key sk-XXXXX --api_base 'https://xxxxx/v1'
+### 方式一：WebUI（推荐）
+
+```bash
+python webui/server.py        # Windows 也可直接双击 webui/start_webui.bat
 ```
 
+浏览器打开 **http://127.0.0.1:8723**，然后：
 
-[演示视频](https://www.bilibili.com/video/BV1XX4y1d75D/?t=0h07m08s)
-[演示视频2](https://www.bilibili.com/video/BV1T8411c7iU/)
+1. **书库** —— 上传或选择一本书，右侧自动生成目录
+2. **翻译任务** —— 填 API Base / API Key / 模型名，选目标语言，点「开始翻译」
+3. 泡杯茶，看进度条自己动 ☕
 
+首次使用可参考配置模板：复制 `config.example.json` 为 `config.json` 后填入你的密钥（该文件已被 gitignore，不会误上传）。
 
-使用 Azure OpenAI service
-```shell
-python3 make_book.py --book_name 'animal_farm.epub' --openai_key XXXXX --api_base 'https://example-endpoint.openai.azure.com' --deployment_id 'deployment-name'
+### 方式二：命令行
 
-# Or python3 is not in your PATH
-python make_book.py --book_name 'animal_farm.epub' --openai_key XXXXX --api_base 'https://example-endpoint.openai.azure.com' --deployment_id 'deployment-name'
+```bash
+# 写好 config.json 后，一条命令开译
+python make_book.py --book_name test_books/animal_farm.epub --language zh-hans
+
+# 断点续译
+python make_book.py --book_name test_books/animal_farm.epub --resume
+
+# 不用配置文件也行，直接传参
+python make_book.py --book_name test_books/animal_farm.epub \
+  --openai_key sk-xxxx --api_base https://api.openai.com/v1 --language zh-hans
 ```
 
+译本输出为 `${书名}_bilingual.epub`。更多命令行用法见 [docs/cmd.md](./docs/cmd.md)。
 
+## 🖥️ WebUI 功能一览
 
-## 注意
+| 模块 | 能力 |
+| --- | --- |
+| 📚 书库 | 书籍列表 / 拖拽上传 / 删除；epub 目录树与章节段落统计；按章节勾选只译部分 |
+| ⚡ 翻译任务 | 模型名 / API Key / API Base / 目标语言 / temperature / 仅译文 / 上下文记忆 / 自定义 prompt / 测试模式；实时进度 + 日志终端 |
+| ⏰ 定时计划 | 每日运行窗口（支持跨天），到点自动开工收工、跨天自动续译；倒计时与调度日志 |
+| ⚙️ 模型设置 | 默认配置管理（写入 `config.json`，CLI 同样生效）；一键连接测试 |
 
-1. Free trail 的 API token 有所限制，如果想要更快的速度，可以考虑付费方案
-2. 欢迎提交 PR
+详细说明见 [webui/README.md](./webui/README.md)。
 
+## ⚙️ 配置文件
 
-# 感谢
+`config.json`（参考 `config.example.json`）：
 
-- @[yetone](https://github.com/yetone)
+| 字段 | 说明 |
+| --- | --- |
+| `model` | 翻译渠道，如 `chatgptapi` / `claude` / `gemini` / `deepl` / `groq` / `xai` … |
+| `api_key` | 对应渠道的 API Key |
+| `api_base` | OpenAI 兼容接口地址（官方接口可省略） |
+| `model_name` | 模型名，如 `gpt-4o-mini` / `qwen-plus` |
+| `language` | 目标语言代码，如 `zh-hans`（简中）/ `ja`（日语） |
 
-# 贡献
+## 🗂️ 项目结构
 
-- 任何 issue PR 都欢迎
-- Issue 中有些 TODO 没做的都可以选
-- 提交代码前请先执行 `black make_book.py` [^black]
+```
+Mollibrary/
+├── make_book.py            # CLI 入口
+├── book_maker/             # 翻译核心（loader + translator）
+├── webui/                  # 🆕 WebUI 控制台（FastAPI + Vue 3）
+│   ├── server.py           #    后端：任务管理 / SSE / 定时调度
+│   └── frontend/           #    前端源码（构建产物在 frontend/dist）
+├── extract_progress.py     # 🆕 从临时译本提取断点进度
+├── recover_progress.py     # 🆕 进度恢复工具
+├── config.example.json     # 🆕 配置模板
+├── test_books/             # 示例书籍
+└── docs/                   # 命令行文档
+```
 
-# 其它推荐项目
+## ⚖️ 许可证与致谢
 
-- 书译 iOS -> [AI 全书翻译工具](https://apps.apple.com/cn/app/%E4%B9%A6%E8%AF%91-ai-%E5%85%A8%E4%B9%A6%E7%BF%BB%E8%AF%91%E5%B7%A5%E5%85%B7/id6447665417)
+本项目基于 [Yihong0618](https://github.com/Yihong0618) 的 [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker)（[MIT 许可证](./LICENSE)）修改而来——没有原作就没有 Mollibrary，强烈建议去给原项目点个 ⭐。
 
-## 赞赏
+本版本的主要改动：新增 WebUI 控制台（FastAPI + Vue 3 + 定时调度）、`config.json` 配置加载、断点进度提取/恢复工具、翻译稳定性与超时处理改进。
 
-谢谢就够了
+## ⚠️ 免责声明
 
-![image](https://user-images.githubusercontent.com/15976103/222407199-1ed8930c-13a8-402b-9993-aaac8ee84744.png)
-
-[^token]: https://platform.openai.com/account/api-keys
-[^black]: https://github.com/psf/black
-
-## 致谢与声明
-
-本项目基于 [Yihong0618](https://github.com/Yihong0618) 的开源项目 [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker)（MIT 许可证）修改而来，感谢原作者的出色工作。
-
-本版本的修改包括：新增 WebUI 控制台（`webui/`，FastAPI + Vue 3，支持定时翻译）、`config.json` 配置文件加载、断点进度提取/恢复工具、翻译稳定性改进等。
+本项目仅供学习与翻译**公有领域**作品使用，请勿用于侵犯版权的用途。完整条款见 [disclaimer.md](./disclaimer.md)。
