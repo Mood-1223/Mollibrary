@@ -47,7 +47,10 @@ _SENTENCE_END_RE = re.compile(
 )
 # 段落分隔：join_lines 之后一个块内的段落用空行表示
 _PARA_SPLIT_RE = re.compile(r"\n[ \t　]*\n")
-_TRAILING_HYPHEN_RE = re.compile(r"[-–‐‑‑]\s*$")
+# 行尾断字连字符（ASCII 连字符 / en-dash / U+2010 / U+2011）+ 软连字符 U+00AD。
+# PDF 提取把排版断词落成「词干\xad\n词尾」，连回整词时软连字符必须摘掉，
+# 否则 join 出「cen\xad trality」这种不可见断字点+真空格的伪词界。
+_TRAILING_HYPHEN_RE = re.compile(r"[-–‐‑‑\xad]\s*$")
 
 
 def _rect(block: models.TextBlock) -> Optional[tuple[float, float, float, float]]:

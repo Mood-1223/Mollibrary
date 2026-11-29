@@ -87,6 +87,15 @@ def _paragraph_texts(para_anchors: list[tuple[str, str]]) -> list[str]:
     return [p[0] for p in para_anchors]
 
 
+def _match_norm(text: str) -> str:
+    """标题匹配用的归一化：去所有非字母数字字符（含空白与标点）。
+
+    书签常带编号标点（「1: History of …」），正文行是「1 History of … (DID) 1」
+    （制表符→空格、行尾还挂着页码）；只去空格的前缀匹配会被冒号卡死，
+    同页的一整组书签就会全部塌成空章。"""
+    return re.sub(r"[\W_]+", "", _oneline(text), flags=re.UNICODE)
+
+
 # ---------------------------------------------------------------------------
 # 1. Bookmarks
 # ---------------------------------------------------------------------------
@@ -124,7 +133,7 @@ def chapters_from_bookmarks(
         return int(page_para_index[page0])
 
     # 归一化文本，用于「同页多书签」的标题匹配
-    norm_paras = [_oneline(t).replace(" ", "") for t, _ in para_anchors]
+    norm_paras = [_match_norm(t) for t, _ in para_anchors]
 
     starts: list[int] = []
     levels: list[int] = []
@@ -138,9 +147,10 @@ def chapters_from_bookmarks(
             # 同一页多个书签（或乱序书签）：按出现顺序，在该页剩余段落里
             # 找与书签标题文本吻合的段落作为切点；找不到则退化为空章，
             # 内容归入后一个书签的章（保证单调 → 无重复无遗漏）。
+            # 空章最终由 prune_empty_chapters 折叠，不会生成空 XHTML。
             page_end = (page_para_index[page_of_this + 1]
                         if page_of_this + 1 <= last_page else n_paras)
-            want = _oneline(str(title)).replace(" ", "")
+            want = _match_norm(str(title))
             match = next(
                 (j for j in range(prev, page_end) if want and norm_paras[j].startswith(want)),
                 None,
@@ -164,13 +174,40 @@ def chapters_from_bookmarks(
         end = starts[k + 1] if k + 1 < len(starts) else n_paras
         paras = para_anchors[start:end]
         chapters.append(Chapter(
-            title=titles[k], level=levels[k],
+            title=_clean_title(titles[k]), level=levels[k],
             paragraphs=_paragraph_texts(paras),
             page_start=pages[k],
             first_block=paras[0][1] if paras else None,
             source="bookmark",
         ))
-    return chapters
+    # 零段落空章折叠：父书签与首个子书签同起点（PDF 大纲的常态）时，
+    # 父书签必然 0 段——保留只会生成空 XHTML。导航折叠到首个有效后代，
+    # 段落守恒不受影响（空章本来就不占段落）。
+    return prune_empty_chapters(chapters)
+
+
+def prune_empty_chapters(chapters: list["Chapter"]) -> list["Chapter"]:
+    """Drop zero-paragraph chapters (fold onto first non-empty descendant).
+
+    段落守恒天然成立：被折叠的章不占任何段落。只有书签路径调用——启发式
+    路径「候选标题」后必须跟 ≥1 段，本就不会产生空章。
+    """
+    kept = [ch for ch in chapters if ch.paragraphs]
+    dropped = len(chapters) - len(kept)
+    if dropped and kept:
+        models.emit_log(
+            f"折叠 {dropped} 个零段落空章（父书签无正文，导航归首个有效后代，"
+            "不生成空 XHTML）", "info")
+    return kept
+
+
+def _clean_title(title: str) -> str:
+    """书签/章节表里的标题也要过派生层清洗（EPUB nav/NCX 直接用它）。"""
+    try:
+        from .reflow_output import sanitize_derived_text
+    except ImportError:  # 直接以脚本方式运行
+        from reflow_output import sanitize_derived_text  # type: ignore[no-redef]
+    return sanitize_derived_text(title)
 
 
 # ---------------------------------------------------------------------------
@@ -448,6 +485,24 @@ if __name__ == "__main__":
         print(f"#   bookmark   L{c.level} [{c.source}] {c.title!r} "
               f"paras={len(c.paragraphs)}", file=sys.stderr)
     assert sum(len(c.paragraphs) for c in bks) == len(demo)
+
+    # 空章折叠：两个书签落同一段落起点，先到者 0 段 → 被折叠，导航归后者
+    same = [("chapter one body", "0:p0000b000"), ("Part Two", "0:p0000b001"),
+            ("part two body", "0:p0000b002")]
+    dup = chapters_from_bookmarks(
+        same, [(1, "Part One", 0), (2, "Part Two", 0)], [0])
+    assert all(c.paragraphs for c in dup), dup
+    assert [c.title for c in dup] == ["Part Two"], dup
+    assert sum(len(c.paragraphs) for c in dup) == len(same)
+    # 同页书签带标点编号（「1: …」）、正文行带行尾页码 → 归一化后仍能精确切分
+    norm = [("lead", "0:p0000b000"),
+            ("1 History of Nothing (DID) 1", "0:p0000b001"),
+            ("body text here", "0:p0000b002")]
+    nrm = chapters_from_bookmarks(
+        norm, [(1, "Front Matter", 0), (1, "1: History of Nothing (DID)", 0)], [0])
+    assert len(nrm) == 2, nrm
+    assert nrm[1].paragraphs == norm[1:], nrm
+    assert sum(len(c.paragraphs) for c in nrm) == len(norm)
 
     def fake_llm(messages):  # 选 #1 #5 #9（第一章/第二章/PART IV）
         return "#1, #5, #9 是标题"

@@ -15,6 +15,11 @@ export const docTask = reactive({
     started_at: null, finished_at: null, exit_code: null,
     stop_requested: false, resume_used: false,
     outputs: [], pages_flagged: null, warnings: [], speed: null,
+    // 新契约可选字段：旧后端不返回时保持 null，UI 据此隐藏对应区块
+    run_id: null, processing_profile: null, profile: null,
+    parser_route: null, parser_backend: null, parser: null,
+    text_coverage: null, coverage: null, exceptions: null, anomalies: null,
+    error_summary: null, cause: null, log_path: null, log_hint: null,
   },
   logs: [],        // [{text, cls}] —— cls 复用 globals.css 的 t-* 类
   history: [],     // sparkline 采样点 [{t, pct}]，上限 240

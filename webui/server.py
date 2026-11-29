@@ -14,7 +14,10 @@ FastAPI 服务，为 Vue 前端提供：
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import hashlib
 import json
+import logging
 import os
 import pickle
 import re
@@ -26,12 +29,15 @@ import tempfile
 import time
 from collections import deque
 from datetime import datetime, timedelta
+from functools import lru_cache
+from logging.handlers import RotatingFileHandler
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -49,6 +55,7 @@ RUNS_DIR.mkdir(exist_ok=True)
 BOOKS_DIR.mkdir(exist_ok=True)
 
 CONFIG_PATH = PROJECT_ROOT / "config.json"
+LOCAL_MODEL_PATH = HERE / "local_model.json"
 SCHEDULE_PATH = HERE / "schedule.json"
 LAST_TASK_PATH = HERE / "last_task.json"
 DIST_DIR = HERE / "frontend" / "dist"
@@ -59,7 +66,52 @@ PORT = int(os.environ.get("BBM_WEBUI_PORT", "8723"))
 SUPPORTED_EXT = {"epub", "txt", "srt"}
 IS_WINDOWS = sys.platform.startswith("win")
 
-from book_maker.utils import LANGUAGES  # noqa: E402
+from book_maker.utils import (  # noqa: E402
+    LANGUAGES,
+    is_loopback_api_base,
+    safe_httpx_kwargs,
+    safe_proxy_desc,
+)
+
+# ---------------------------------------------------------------------------
+# 持久化日志：webui/logs/server.log（轮转），运行时排错用，绝不写 dist/缓存目录
+# ---------------------------------------------------------------------------
+
+LOG_DIR = Path(os.environ.get("BBM_WEBUI_LOG_DIR", HERE / "logs"))
+LOG_FILE = LOG_DIR / "server.log"
+LOG = logging.getLogger("webui")
+
+
+def setup_logging(log_dir: Optional[Path] = None) -> logging.Logger:
+    """挂轮转文件 handler（重复调用幂等）；控制台仅 WARNING 以上，避免与 print 重复。"""
+    target_dir = Path(log_dir) if log_dir is not None else LOG_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
+    if any(isinstance(h, RotatingFileHandler) for h in LOG.handlers):
+        return LOG
+    formatter = logging.Formatter(
+        "%(asctime)s %(levelname)s %(name)s %(message)s", "%Y-%m-%d %H:%M:%S")
+    file_handler = RotatingFileHandler(
+        target_dir / "server.log", maxBytes=1_000_000, backupCount=5, encoding="utf-8")
+    file_handler.setFormatter(formatter)
+    LOG.addHandler(file_handler)
+    console = logging.StreamHandler()
+    console.setLevel(logging.WARNING)
+    console.setFormatter(formatter)
+    LOG.addHandler(console)
+    LOG.setLevel(logging.INFO)
+    return LOG
+
+
+setup_logging()
+
+
+def mask_secrets(text: str, *secrets: str) -> str:
+    """把文本里出现过的密钥替换为 ****（len>=6 才替换，避免误伤普通词）。"""
+    for secret in secrets:
+        if secret and len(secret) >= 6:
+            text = text.replace(secret, "****")
+    return text
+
 
 # 术语库（schema/读写逻辑在 book_maker.glossary，此处直接复用，不重复实现）
 from book_maker.glossary import load_terms, save_terms, terms_path_for  # noqa: E402
@@ -74,6 +126,7 @@ except Exception as _doc_exc:  # noqa: BLE001 - 降级启动，翻译功能不�
     doc_router = None  # type: ignore[assignment]
     DOCTASK = None  # type: ignore[assignment]
     print(f"[webui] 文档处理子系统未挂载（翻译功能不受影响）：{_doc_exc}")
+    LOG.error("文档处理子系统未挂载（翻译功能不受影响）：%s", _doc_exc)
 
 # 供应商定义：与 book_maker.cli 的 _CONFIG_KEY_MAP / MODEL_DICT 对齐
 PROVIDERS = [
@@ -104,6 +157,21 @@ PROVIDER_IDS = [p["id"] for p in PROVIDERS]
 
 def now_str() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def server_timezone() -> dict:
+    """服务器时区（前端据此说明调度/时间展示口径是“服务器时间”）。"""
+    tz = datetime.now().astimezone()
+    offset = tz.utcoffset() or timedelta()
+    total = int(offset.total_seconds())
+    sign = "+" if total >= 0 else "-"
+    hh, mm = divmod(abs(total) // 60, 60)
+    name = tz.tzname() or "UTC"
+    return {
+        "name": name,
+        "offset": f"{sign}{hh:02d}:{mm:02d}",
+        "label": f"{name} (UTC{sign}{hh:02d}:{mm:02d})",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -240,12 +308,463 @@ def save_json(path: Path, data: Any) -> None:
 
 
 # ---------------------------------------------------------------------------
+# api_style：OpenAI 兼容 / Anthropic 兼容端点
+# 存储口径：config.json 平铺键 api_style（显式覆盖）；未存储时按 api_base 推导。
+# ---------------------------------------------------------------------------
+
+_API_STYLES = ("openai", "anthropic")
+
+
+def _clean_api_style(value: Any) -> str:
+    return str(value or "").strip().lower()
+
+
+def derive_api_style(api_base: str = "", explicit: Any = None, stored: Any = None) -> str:
+    """生效 api_style：显式传参 > 已存储覆盖 > 按 api_base 推导（含 /anthropic → anthropic）。"""
+    for candidate in (_clean_api_style(explicit), _clean_api_style(stored)):
+        if candidate in _API_STYLES:
+            return candidate
+    return "anthropic" if "/anthropic" in (api_base or "") else "openai"
+
+
+def validate_api_style_override(value: Any) -> Optional[str]:
+    """/api/config 的 api_style 覆盖值：返回要存储的值；None 表示删除存储（回到自动推导）；非法值 400。"""
+    v = _clean_api_style(value)
+    if v in _API_STYLES:
+        return v
+    if v in ("", "auto"):
+        return None
+    raise HTTPException(400, "api_style 只支持 openai / anthropic（留空或 auto 回到自动推导）")
+
+
+# ---------------------------------------------------------------------------
+# 名称清洗 / run_id / 失败归因
+# ---------------------------------------------------------------------------
+
+def sanitize_name(name: str, limit: int = 60) -> str:
+    """书 stem → 目录/ID 安全片段（保留 Unicode 词字符，中文书名不塌缩）。"""
+    s = re.sub(r"[^\w.-]+", "-", str(name), flags=re.UNICODE).strip("-.")
+    return s[:limit] or "book"
+
+
+def version_key_for(book_stem: str) -> str:
+    """版本目录键：清洗后的 stem + 原始 stem 的稳定短哈希，
+    保证清洗后同名的不同书（如纯中文书名）绝不共享版本池。"""
+    base = sanitize_name(book_stem)
+    digest = hashlib.sha1(str(book_stem).encode("utf-8")).hexdigest()[:8]
+    return f"{base}-{digest}"
+
+
+def _new_run_id(book_stem: str) -> str:
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    base = f"r{stamp}-{sanitize_name(book_stem, 40)}"
+    run_id, n = base, 1
+    while (RUNS_DIR / run_id).exists():
+        n += 1
+        run_id = f"{base}-{n}"
+    return run_id
+
+
+def _run_log_path(run_id: str) -> Path:
+    """run 日志的可信路径：run_id 只能是安全片段，拼出的路径必须仍在 RUNS_DIR 内。"""
+    if not re.fullmatch(r"[\w.-]{1,120}", run_id or "") or ".." in run_id:
+        raise HTTPException(400, "非法的 run_id")
+    p = (RUNS_DIR / run_id).resolve()
+    if not p.is_relative_to(RUNS_DIR.resolve()):
+        raise HTTPException(400, "非法的 run_id")
+    return p / "task.log"
+
+
+# 失败归因规则（按优先级）：401/403 → auth；429/配额 → quota；
+# calibre 缺失 → calibre_missing；缺模块 → dependency；连接/代理 → network；其余 → crash。
+_CODE_401_403 = re.compile(r"(?<![0-9a-zA-Z])40[13](?![0-9a-zA-Z])")
+_CODE_429 = re.compile(r"(?<![0-9a-zA-Z])429(?![0-9a-zA-Z])")
+_ERROR_LINE = re.compile(r"(?i)(error|exception|traceback)")
+
+
+def classify_failure(lines: list[str], exit_code: Optional[int] = None) -> tuple[str, str]:
+    """扫描日志尾部做失败归因，返回 (cause, 单行中文 error_summary)。"""
+    tail = [str(line).strip() for line in (lines or [])[-120:] if str(line).strip()]
+    low = "\n".join(tail).lower()
+
+    def has(*words: str) -> bool:
+        return any(w in low for w in words)
+
+    if _CODE_401_403.search(low) or has("unauthorized", "invalid api key", "invalid_api_key",
+                                       "invalid x-api-key", "authentication", "permission denied",
+                                       "invalid key", "authentication_error"):
+        return "auth", "认证失败：API Key 无效或无权限（收到 401/403），请检查模型设置里的密钥"
+    if _CODE_429.search(low) or has("quota", "insufficient", "余额", "billing", "rate limit",
+                                    "exceeded your current quota"):
+        return "quota", "配额受限：余额不足或请求过于频繁（429），请稍后重试或检查账户余额"
+    if has("ebook-convert", "calibre"):
+        return "calibre_missing", "缺少 Calibre：未找到 ebook-convert，无法生成该格式，请安装 Calibre"
+    if has("modulenotfounderror", "no module named", "importerror"):
+        return "dependency", "依赖缺失：翻译进程缺少 Python 模块，请重装运行环境"
+    if has("invalidurl", "invalid port", "unknown scheme for proxy", "invalidproxyurl"):
+        return "bad_proxy", (
+            "代理地址无效：系统代理环境变量（http_proxy/https_proxy/all_proxy/no_proxy）"
+            "或模型设置里的代理不是合法 URL，请修正或清空后重试"
+            "（合法形如 http://127.0.0.1:7890 或 socks5://…）")
+    if has("timeout", "timed out", "connection", "connect", "proxy", "ssl", "network",
+           "getaddrinfo", "name resolution", "reset by peer", "unreachable"):
+        return "network", "网络错误：连接超时或代理不可用，请检查网络与代理设置"
+    last_error = next((line for line in reversed(tail) if _ERROR_LINE.search(line)), "")
+    summary = re.sub(r"\s+", " ", (last_error or (tail[-1] if tail else "")))[:200]
+    return "crash", summary or f"任务异常退出 (code={exit_code})"
+
+
+# ---------------------------------------------------------------------------
+# Calibre 可用性探测（/api/info 与导出共用；进程内缓存）
+# ---------------------------------------------------------------------------
+
+@lru_cache(maxsize=1)
+def _calibre_probe() -> dict:
+    exe = shutil.which("ebook-convert")
+    if not exe:
+        return {"available": False, "version": None}
+    version = None
+    try:
+        proc = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=10)
+        blob = f"{proc.stdout}\n{proc.stderr}".strip()
+        m = re.search(r"(\d+(?:\.\d+)+)", blob)
+        version = m.group(1) if m else (blob.splitlines() or [""])[0][:80] or None
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return {"available": True, "version": version}
+
+
+# ---------------------------------------------------------------------------
+# 任务运行持久化（runs.json 索引 + 每次运行一个 task.log）
+# 纪律：start_payload 快照剔除 api_key，api_base 过 safe_api_base，绝不落明文密钥。
+# ---------------------------------------------------------------------------
+
+RUNS_INDEX_LIMIT = 200
+
+
+def _runs_index_path() -> Path:
+    return RUNS_DIR / "runs.json"
+
+
+def load_runs_index() -> list[dict]:
+    rows = load_json(_runs_index_path(), [])
+    if not isinstance(rows, list):
+        return []
+    return [r for r in rows if isinstance(r, dict) and r.get("run_id")]
+
+
+def save_runs_index(rows: list[dict]) -> None:
+    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    save_json(_runs_index_path(), rows[:RUNS_INDEX_LIMIT])
+
+
+def upsert_run_entry(entry: dict) -> None:
+    """按 run_id 替换（或头插）一条运行记录；新→旧排序，超限裁剪，原子替换落盘。"""
+    rows = [r for r in load_runs_index() if r.get("run_id") != entry.get("run_id")]
+    rows.insert(0, entry)
+    save_runs_index(rows)
+
+
+def find_run_entry(run_id: str) -> Optional[dict]:
+    for row in load_runs_index():
+        if row.get("run_id") == run_id:
+            return row
+    return None
+
+
+def _read_log_tail(run_id: str, limit: int = 100) -> list[str]:
+    try:
+        path = _run_log_path(run_id)
+    except HTTPException:
+        raise
+    if not path.is_file():
+        return []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    return lines[-max(1, int(limit)):]
+
+
+# ---------------------------------------------------------------------------
+# 版本快照（每次成功运行把正本输出复制一份；每书最多 20 份，绝不动 BOOKS_DIR 正本）
+# ---------------------------------------------------------------------------
+
+VERSIONS_PER_BOOK = 20
+
+
+def _versions_root() -> Path:
+    return RUNS_DIR / "versions"
+
+
+def _versions_index_path() -> Path:
+    return _versions_root() / "index.json"
+
+
+def load_versions_index() -> list[dict]:
+    rows = load_json(_versions_index_path(), [])
+    if not isinstance(rows, list):
+        return []
+    return [r for r in rows if isinstance(r, dict) and r.get("version_id")]
+
+
+def save_versions_index(rows: list[dict]) -> None:
+    _versions_root().mkdir(parents=True, exist_ok=True)
+    save_json(_versions_index_path(), rows)
+
+
+def snapshot_version(book: Path, run_id: Optional[str], status: str = "completed") -> Optional[dict]:
+    """把该书现存正本输出复制进版本目录并登记索引；没有正本时返回 None。
+    run_id=None 表示手动快照（如从头重译前），前缀 manual-<时间戳>。"""
+    out = book.parent / f"{book.stem}_bilingual{book.suffix.lower()}"
+    if not out.is_file():
+        return None
+    key = version_key_for(book.stem)
+    vdir = _versions_root() / key
+    vdir.mkdir(parents=True, exist_ok=True)
+    prefix = run_id or f"manual-{time.strftime('%Y%m%d-%H%M%S')}"
+    dest_name, n = f"{prefix}__{out.name}", 1
+    dest = vdir / dest_name
+    while dest.exists():
+        n += 1
+        dest_name = f"{prefix}__{out.name}-{n}"
+        dest = vdir / dest_name
+    shutil.copyfile(out, dest)
+    entry = {
+        "version_id": dest_name, "book": book.name, "book_key": key,
+        "file_name": dest_name, "format": out.suffix.lower().lstrip("."),
+        "size": dest.stat().st_size, "created_at": now_str(),
+        "run_id": run_id, "status": status,
+    }
+    rows = [r for r in load_versions_index() if r.get("version_id") != dest_name]
+    rows.insert(0, entry)
+    per_book = [r for r in rows if r.get("book_key") == key]
+    if len(per_book) > VERSIONS_PER_BOOK:
+        drop_ids = {r["version_id"] for r in per_book[VERSIONS_PER_BOOK:]}
+        for old in per_book[VERSIONS_PER_BOOK:]:
+            with contextlib.suppress(OSError):
+                (vdir / old["file_name"]).unlink()  # 只删版本副本，绝不动 BOOKS_DIR 正本
+        rows = [r for r in rows if r.get("version_id") not in drop_ids]
+    save_versions_index(rows)
+    return entry
+
+
+# ---------------------------------------------------------------------------
+# 推理来源（cloud / local）：云端 profile 存 config.json 平铺字段，
+# 本地 profile 实时读 BBM_ACTIVE_LOCAL_MODEL / local_model.json，绝不快照端口
+# ---------------------------------------------------------------------------
+
+def local_model_state() -> dict:
+    """本地模型实时状态：活动地址优先取 BBM_ACTIVE_LOCAL_MODEL（启动器拉起服务时注入），
+    回落 local_model.json 的 api_base；两者都没有时 available=False。"""
+    contract = load_json(LOCAL_MODEL_PATH, {})
+    if not isinstance(contract, dict):
+        contract = {}
+    env_base = os.environ.get("BBM_ACTIVE_LOCAL_MODEL", "").strip()
+    if not re.fullmatch(r"https?://\S+", env_base):
+        env_base = ""
+    file_base = str(contract.get("api_base") or "").strip()
+    if not re.fullmatch(r"https?://\S+", file_base):
+        file_base = ""
+    base = env_base or file_base
+    return {
+        "available": bool(base),
+        "active": bool(env_base),
+        "api_base": base,
+        "model_name": str(contract.get("model") or "hymt2-local"),
+        "device_label": str(contract.get("device_label") or ""),
+        "verified_at": str((contract.get("verified") or {}).get("at") or ""),
+    }
+
+
+def resolve_model_profile(model_source: str) -> dict:
+    """按推理来源解析 api_base / model_name / api_key。
+    cloud → config.json 云端字段；local → 实时本地模型状态（密钥固定为占位 "local"）。
+    定时计划到点时也走这里，因此计划里只存 model_source、不存任何密钥。"""
+    source = (model_source or "cloud").strip().lower()
+    if source == "local":
+        local = local_model_state()
+        if not local["available"]:
+            raise HTTPException(
+                400, "本地模型不可用：请先在「模型设置」用启动器 --setup-local 安装并启动本地模型，或改用云端推理")
+        return {"api_base": local["api_base"], "model_name": local["model_name"],
+                "api_key": "local", "model_source": "local"}
+    if source != "cloud":
+        raise HTTPException(400, "推理来源只支持 cloud / local")
+    cfg = load_json(CONFIG_PATH, {})
+    return {"api_base": str(cfg.get("api_base") or "").strip(),
+            "model_name": str(cfg.get("model_name") or ""),
+            "api_key": str(cfg.get("api_key") or ""),
+            "model_source": "cloud"}
+
+
+def normalize_source_language(value: Any) -> str:
+    """源语言口径：空 / auto → "auto"（模型自动判断，绝不当作目标语言）；其余必须是语言代码。"""
+    code = str(value or "auto").strip().lower() or "auto"
+    if code != "auto" and code not in LANGUAGES:
+        raise HTTPException(400, f"未知的源语言：{code}")
+    return code
+
+
+def derive_model_source(cfg: dict) -> str:
+    """兼容迁移：显式 model_source 优先；否则按平铺字段是否为本地模型签名推断
+    （旧版「填入本机模型」会把本地端点写进云端字段——只推断，不改写文件）。"""
+    saved = str(cfg.get("model_source") or "").strip().lower()
+    if saved in ("cloud", "local"):
+        return saved
+    if (str(cfg.get("model_name") or "").strip() == "hymt2-local"
+            and api_base_is_loopback(str(cfg.get("api_base") or ""))):
+        return "local"
+    return "cloud"
+
+
+# ---------------------------------------------------------------------------
+# 成品定位与本机打开（复制目录 / 打开所在文件夹）
+# ---------------------------------------------------------------------------
+
+LOCAL_OPEN_ENV = "BBM_WEBUI_LOCAL_OPEN"
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+# 本机 api_base 判定（实现随代理安全 helper 移入 book_maker.utils，两侧共用）
+api_base_is_loopback = is_loopback_api_base
+
+
+def _in_container() -> bool:
+    if Path("/.dockerenv").exists():
+        return True
+    return bool(os.environ.get("container"))  # docker / podman 注入的 container=<runtime>
+
+
+def _folder_opener() -> Optional[str]:
+    if IS_WINDOWS:
+        return shutil.which("explorer.exe") or "explorer.exe"
+    if sys.platform == "darwin":
+        return shutil.which("open")
+    return shutil.which("xdg-open")
+
+
+def _has_desktop_session() -> bool:
+    if IS_WINDOWS or sys.platform == "darwin":
+        return True
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def local_open_state() -> dict:
+    """「本机打开所在文件夹」的启用策略：
+    显式 BBM_WEBUI_LOCAL_OPEN=1/0 优先，否则自动判定——
+    仅当服务监听回环地址、不在容器里、且本机有桌面会话与打开器时才允许。
+    远程/容器部署一律禁用，只保留“复制目录”。"""
+    raw = os.environ.get(LOCAL_OPEN_ENV, "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return {"enabled": False, "reason": f"已通过 {LOCAL_OPEN_ENV}=0 显式关闭"}
+    if HOST.strip().lower() not in LOOPBACK_HOSTS:
+        return {"enabled": False, "reason": "服务监听在非回环地址（远程部署），无法打开服务器本机文件夹"}
+    if _in_container():
+        return {"enabled": False, "reason": "容器内运行，没有可打开的本机桌面"}
+    if not _has_desktop_session():
+        return {"enabled": False, "reason": "未检测到图形桌面会话（DISPLAY / WAYLAND_DISPLAY）"}
+    if _folder_opener() is None:
+        return {"enabled": False, "reason": "系统里没有可用的文件夹打开器（xdg-open）"}
+    return {"enabled": True, "reason": ""}
+
+
+def _translation_output_path(name: str) -> Path:
+    """翻译成品定位：只认书库内 _bilingual* 命名模式的真实文件，不接受任意路径。"""
+    p = safe_book_path(name)
+    if (not p.stem.endswith(("_bilingual", "_bilingual_temp", "_bilingual_preview"))
+            or p.suffix.lower().lstrip(".") not in SUPPORTED_EXT):
+        raise HTTPException(400, "只支持定位译文成品（*_bilingual.* / *_bilingual_temp.* / *_bilingual_preview.*）")
+    if not p.is_file():
+        raise HTTPException(404, "成品文件不存在")
+    return p.resolve()
+
+
+def _doc_output_path(doc_id: str, fmt: str) -> Path:
+    """文档转换成品定位：doc_id + format 只从文档库登记表（DB）查回可信路径，
+    客户端永远不直接给路径；越出文档库根目录的登记路径一律拒绝。"""
+    if doc_router is None or DOCTASK is None:
+        raise HTTPException(503, "文档处理子系统未挂载")
+    from document_processing import config as dp_config, storage as dp_storage
+
+    doc_id = str(doc_id or "").strip()
+    if not doc_id or "/" in doc_id or "\\" in doc_id or ".." in doc_id:
+        raise HTTPException(400, "非法的 doc_id")
+    fmt = str(fmt or "").strip().lower()
+    if not fmt:
+        raise HTTPException(400, "缺少 format")
+
+    base = dp_config.DocConfig()
+    root = base.resolved_doc_root().expanduser().resolve()
+    db_file = base.db_path()
+    if not db_file.is_file():
+        raise HTTPException(404, "文档库为空（还没有转换过文档）")
+    found: Optional[str] = None
+    with contextlib.closing(dp_storage.open_db(db_file)) as conn:
+        for row in dp_storage.list_outputs(conn, doc_id):
+            if str(row.get("fmt") or "").lower() == fmt:
+                found = str(row.get("path") or "")
+                break
+    if not found:
+        raise HTTPException(404, f"该文档没有登记过 {fmt} 格式的成品")
+    p = Path(found).expanduser()
+    if not p.is_absolute():
+        p = root / p
+    p = p.resolve()
+    if not p.is_relative_to(root):
+        raise HTTPException(400, "成品路径越出文档库目录，拒绝定位")
+    if not p.is_file():
+        raise HTTPException(404, "成品文件已不存在")
+    return p
+
+
+def _resolve_output(kind: str, name: Optional[str],
+                    doc_id: Optional[str], fmt: Optional[str]) -> tuple[str, Path]:
+    if kind == "translation":
+        if not name:
+            raise HTTPException(400, "缺少成品文件名 name")
+        return "translation", _translation_output_path(name)
+    if kind == "doc":
+        return "doc", _doc_output_path(doc_id or "", fmt or "")
+    raise HTTPException(400, "未知的成品类型 kind（translation / doc）")
+
+
+def _open_folder(path: Path) -> None:
+    """在本机打开文件所在文件夹（Windows/macOS 尽量选中该文件）。
+    固定 argv、不经过 shell，只使用解析后的可信路径。"""
+    opener = _folder_opener()
+    if opener is None:
+        raise HTTPException(500, "系统里没有可用的文件夹打开器")
+    path = path.resolve()
+    try:
+        if IS_WINDOWS:
+            args = [opener, "/select,", str(path)]
+        elif sys.platform == "darwin":
+            args = [opener, "-R", str(path)]
+        else:
+            args = [opener, str(path.parent)]
+        subprocess.Popen(args, cwd=str(PROJECT_ROOT),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as exc:
+        raise HTTPException(500, f"启动文件管理器失败：{exc}")
+
+
+# ---------------------------------------------------------------------------
 # 任务管理器：子进程 + 日志广播 + 进度
 # ---------------------------------------------------------------------------
 
 class TaskEvent:
     def __init__(self, type_: str, **data: Any):
         self.payload = {"type": type_, "ts": time.time(), **data}
+
+
+def _scrub_payload_urls(payload: dict) -> dict:
+    """payload 里 URL 类字段（api_base / proxy）去掉 userinfo 凭据后的副本；
+    任何持久化落盘（runs.json / last_task.json / schedule.json）前都必须过这里。"""
+    out = dict(payload)
+    for k in ("api_base", "proxy"):
+        if isinstance(out.get(k), str):
+            out[k] = scrub_url_credentials(out[k])
+    return out
 
 
 class TaskManager:
@@ -271,6 +790,13 @@ class TaskManager:
         self._reader_task: Optional[asyncio.Task] = None
         self.exit_code: Optional[int] = None
         self._pbar_seen: set[str] = set()
+        self._secrets: list[str] = []  # 仅内存，用于日志掩码，绝不进 status/序列化
+        # 运行持久化（runs.json / <run_id>/task.log）
+        self.run_id: Optional[str] = None
+        self.error_summary: Optional[str] = None
+        self.cause: Optional[str] = None
+        self._run_log_fh = None
+        self._run_entry_base: dict = {}
 
     # ---- 广播 ----
     def emit(self, type_: str, **data: Any) -> None:
@@ -285,8 +811,18 @@ class TaskManager:
         line = strip_markup(line).rstrip()
         if not line:
             return
+        # 子进程异常行可能内嵌 socks5://user:pass@host 等代理凭据；logs 队列、
+        # SSE 广播、持久 server.log、运行 task.log 四个出口共用同一行文本，统一脱敏。
+        line = scrub_url_credentials(mask_secrets(line, *self._secrets))
         self.logs.append(line)
+        if self._run_log_fh is not None:
+            try:
+                self._run_log_fh.write(line + "\n")
+                self._run_log_fh.flush()
+            except OSError:
+                pass
         self.emit("log", line=line)
+        LOG.info("task %s", line)
 
     def subscribe(self) -> asyncio.Queue:
         q: asyncio.Queue = asyncio.Queue(maxsize=5000)
@@ -299,15 +835,18 @@ class TaskManager:
     # ---- 命令构建 ----
     @staticmethod
     def build_command(payload: dict, resume: bool) -> tuple[list[str], Path]:
-        """生成 (命令行, 临时config路径)。密钥走临时 config，避免出现在进程参数里。"""
-        # UI 已简化为 OpenAI 兼容路线：provider 固定为 chatgptapi，
-        # 模型身份由 api_base + model_name 决定（payload 中的 provider 字段被忽略）。
+        """生成 (命令行, 临时config路径)。密钥走临时 config，避免出现在进程参数里。
+        api_style 决定翻译管线：anthropic → model:"claude"（book_maker/cli.py 会把通用
+        api_key 映射为 claude_key，claude_translator 用 Anthropic(base_url) 请求）；
+        openai → model:"chatgptapi"。model_name 原样传入。"""
         model_name = (payload.get("model_name") or "").strip()
+        anthropic = (payload.get("api_style") or "").strip().lower() == "anthropic"
 
         api_base = (payload.get("api_base") or "").strip()
         cfg: dict[str, Any] = {
-            "model": "chatgptapi",
-            "api_base": api_base or "https://api.openai.com/v1",
+            "model": "claude" if anthropic else "chatgptapi",
+            "api_base": api_base or ("https://api.anthropic.com" if anthropic
+                                     else "https://api.openai.com/v1"),
         }
         if payload.get("api_key") or api_base:
             cfg["api_key"] = payload.get("api_key") or "local"
@@ -315,6 +854,8 @@ class TaskManager:
             cfg["model_name"] = model_name
         if payload.get("language"):
             cfg["language"] = payload["language"]
+        if payload.get("source_language"):
+            cfg["source_language"] = payload["source_language"]  # 代码原样入库，cli 侧映射为可读名
         if payload.get("temperature") is not None:
             cfg["temperature"] = float(payload["temperature"])
         cfg["translation_profile"] = payload.get("translation_profile") or "standard"
@@ -371,11 +912,29 @@ class TaskManager:
         if not book.is_file() or book.suffix.lower().lstrip(".") not in SUPPORTED_EXT:
             raise HTTPException(404, f"书籍不存在: {payload['book']}")
 
+        # restart：显式从头重译——先把现存正本快照为版本（若有）、清该书 .bin 与
+        # *_bilingual_temp.*，然后不带 --resume 启动。正本本身绝不删除。
+        restart = bool(payload.get("restart"))
+        restart_note = ""
+        if restart:
+            try:
+                snap = snapshot_version(book, None, status="manual")
+                restart_note = (f"[webui] 已把现存正本快照为版本 {snap['file_name']}"
+                                if snap else "")
+            except OSError as exc:
+                restart_note = f"[webui] 正本快照失败（继续从头重译）：{exc}"
+            for stale in (bin_path_for(book),
+                          *book.parent.glob(book.stem + "_bilingual_temp.*")):
+                with contextlib.suppress(OSError):
+                    stale.unlink()
+
         if resume is None:
             resume = bin_path_for(book).exists() and read_bin_count(book)
         # 已生成成品时不再续译
         out = book.parent / f"{book.stem}_bilingual{book.suffix.lower()}"
         if resume and out.exists() and on_complete is None:
+            resume = False
+        if restart:
             resume = False
 
         preview_dir = None
@@ -385,6 +944,17 @@ class TaskManager:
             input_book = Path(preview_dir.name).resolve() / book.name
             shutil.copyfile(book, input_book)
             resume = False
+
+        # api_style 单一解析点（手动 / 调度器共用）：显式传参 > config.json 存储覆盖
+        # （云端）> 按 api_base 推导；本地模型恒 openai。解析结果同时驱动
+        # build_command 的 provider 路由与 runs 记录，两者永不脱节。
+        if (payload.get("model_source") or "cloud").strip().lower() == "local":
+            payload["api_style"] = "openai"
+        else:
+            payload["api_style"] = derive_api_style(
+                str(payload.get("api_base") or ""),
+                explicit=payload.get("api_style"),
+                stored=str(load_json(CONFIG_PATH, {}).get("api_style") or ""))
 
         cmd, _ = self.build_command({**payload, "book": str(input_book)}, resume)
 
@@ -412,11 +982,58 @@ class TaskManager:
         self.started_by_scheduler = on_complete is not None
         self.stop_requested = False
         self.state = "running"
+        self._secrets = [s for s in (payload.get("api_key") or "",) if s]
+
+        # 运行持久化：run_id + 本次运行的 task.log + runs.json 索引
+        self.error_summary = None
+        self.cause = None
+        self._close_run_log()
+        self.run_id = _new_run_id(book.stem)
+        run_dir = RUNS_DIR / self.run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        self._run_log_fh = open(run_dir / "task.log", "a", encoding="utf-8")
+        style = str(payload.get("api_style") or "").strip().lower()
+        self._run_entry_base = {
+            "run_id": self.run_id,
+            "book": str(book),
+            "book_name": book.name,
+            "start_payload": self._sanitize_start_payload(payload),
+            "model_source": str(payload.get("model_source") or "cloud"),
+            "model_name": str(payload.get("model_name") or ""),
+            # 上面的解析点已保证 openai/anthropic；此处仅兜底，记录实际使用的 style
+            "api_style": style if style in _API_STYLES else "openai",
+            "started_by_scheduler": self.started_by_scheduler,
+            "status": "running",
+            "started_at": now_str(),
+            "finished_at": None,
+            "exit_code": None,
+            "error_summary": None,
+            "cause": None,
+            "log_path": str(run_dir / "task.log"),
+            "outputs": [],
+        }
+        try:
+            upsert_run_entry(dict(self._run_entry_base))
+        except OSError as exc:
+            LOG.warning("run index write failed run_id=%s error=%s", self.run_id, exc)
+
+        LOG.info("task start book=%s resume=%s preview=%s scheduler=%s run_id=%s",
+                 book.name, bool(resume), preview_dir is not None,
+                 self.started_by_scheduler, self.run_id)
+        if restart:
+            self.push_log("[webui] 从头重译：已清理断点缓存，从原文开始")
+            if restart_note:
+                self.push_log(restart_note)
 
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
+        if api_base_is_loopback((payload.get("api_base") or "").strip()):
+            # 本机 API：合并（而非清空）NO_PROXY，防止继承的 http_proxy 劫持回环请求
+            existing = env.get("NO_PROXY") or env.get("no_proxy") or ""
+            merged = ",".join([s for s in (existing, "127.0.0.1", "localhost", "::1") if s])
+            env["NO_PROXY"] = env["no_proxy"] = merged
 
         kwargs: dict[str, Any] = dict(
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -431,15 +1048,77 @@ class TaskManager:
             "<KEY>" if a == payload.get("api_key") else a for a in cmd))
         try:
             self.proc = subprocess.Popen(cmd, **kwargs)
-        except OSError:
+        except OSError as exc:
             self.state = "failed"
             self.finished_at = time.time()
+            self.error_summary = f"启动翻译进程失败：{exc}"
+            self.cause = "crash"
+            self._finish_run_record("failed", None)
             raise
         self.pid = self.proc.pid
+        LOG.info("task process started pid=%s book=%s", self.proc.pid, book.name)
         self._reader_task = asyncio.get_running_loop().create_task(self._reader(on_complete, input_book, book, preview_dir))
-        save_json(LAST_TASK_PATH, {k: v for k, v in payload.items() if k != "api_key"})
+        save_json(LAST_TASK_PATH, _scrub_payload_urls(
+            {k: v for k, v in payload.items() if k != "api_key"}))
         self.emit("status", **self.status())
         return self.status()
+
+    # ---- 运行持久化 ----
+    @staticmethod
+    def _sanitize_start_payload(payload: dict) -> dict:
+        """runs.json 的参数快照：剔除 api_key；api_base 过 safe_api_base（去凭据/敏感
+        query/fragment）；proxy 等其余 URL 字段过 scrub_url_credentials（去 userinfo）。"""
+        clean = {k: v for k, v in payload.items() if k != "api_key"}
+        if "api_base" in clean:
+            clean["api_base"] = safe_api_base(str(clean.get("api_base") or ""))
+        return _scrub_payload_urls(clean)
+
+    def _close_run_log(self) -> None:
+        if self._run_log_fh is not None:
+            with contextlib.suppress(OSError):
+                self._run_log_fh.close()
+            self._run_log_fh = None
+
+    def _collect_run_outputs(self) -> list[dict]:
+        """本次运行这本书在书库里的成品清单（正本/试译；不含 _bilingual_temp 中间文件）。"""
+        if not self.book:
+            return []
+        book = Path(self.book)
+        rows = []
+        for p in sorted(book.parent.glob(book.stem + "_bilingual*")):
+            if not p.is_file() or p.stem.endswith("_bilingual_temp"):
+                continue
+            rows.append({"file": p.name, "format": p.suffix.lower().lstrip("."),
+                         "size": p.stat().st_size})
+        return rows
+
+    def _finish_run_record(self, status: str, exit_code: Optional[int],
+                           lines: Optional[list[str]] = None) -> None:
+        """终态落盘：失败时归因；状态变化即重写该条。
+        同时清理含明文 api_key 的临时 task_config.json（子进程已结束，不再需要）。"""
+        self._close_run_log()
+        with contextlib.suppress(OSError):
+            (RUNS_DIR / "task_config.json").unlink(missing_ok=True)
+        if not self._run_entry_base:
+            return
+        if status == "failed" and self.error_summary is None:
+            self.cause, self.error_summary = classify_failure(list(lines or []), exit_code)
+        started_at = self.started_at or self.finished_at or time.time()
+        duration_ms = int(max(0, (self.finished_at or time.time()) - started_at) * 1000)
+        entry = dict(self._run_entry_base)
+        entry.update({
+            "status": status,
+            "finished_at": now_str(),
+            "exit_code": exit_code,
+            "error_summary": self.error_summary,
+            "cause": self.cause,
+            "outputs": self._collect_run_outputs(),
+            "duration_ms": duration_ms,
+        })
+        try:
+            upsert_run_entry(entry)
+        except OSError as exc:
+            LOG.warning("run index write failed run_id=%s error=%s", self.run_id, exc)
 
     async def _reader(
         self, on_complete: Optional[Callable[[], None]], input_book: Path,
@@ -467,6 +1146,10 @@ class TaskManager:
                     preview_dir.cleanup()
             self.exit_code = code
             self.finished_at = time.time()
+            duration = int((self.finished_at - (self.started_at or self.finished_at)))
+            LOG.info("task finish book=%s state=%s exit_code=%s duration_s=%s done=%s",
+                     book.name, self.state if not self.stop_requested else "idle",
+                     code, duration, self.done)
             done = read_bin_count(book) if preview_dir is None else None
             if done is not None:
                 self.done = done if self.stop_requested or code != 0 else max(self.done, done)
@@ -475,14 +1158,28 @@ class TaskManager:
                 self.state = "idle"
                 self.push_log("[webui] ■ 试译已停止" if preview_dir is not None
                               else f"[webui] ■ 已停止，已保存 {done or 0} 段进度")
+                self._finish_run_record("stopped", code)
             elif code == 0:
                 self.state = "completed"
                 self.push_log("[webui] ✓ 任务完成")
+                self._finish_run_record("completed", code)
+                if preview_dir is None:
+                    try:
+                        snapshot_version(book, self.run_id, status="completed")
+                    except (OSError, RuntimeError) as exc:
+                        self.push_log(f"[webui] 版本快照失败：{exc}")
                 if on_complete is not None:
                     on_complete()
             else:
                 self.state = "failed"
-                self.push_log(f"[webui] ✗ 任务异常退出 (code={code})")
+                # 失败文案给出人可读的下一步 + 日志路径（先归因再推送，
+                # _finish_run_record 里已有 error_summary 时不会重复归因）
+                if self.error_summary is None:
+                    self.cause, self.error_summary = classify_failure(list(self.logs), code)
+                summary = self.error_summary or f"任务异常退出 (code={code})"
+                log_hint = f"（日志：{RUNS_DIR / self.run_id / 'task.log'}）" if self.run_id else ""
+                self.push_log(f"[webui] ✗ 任务失败：{summary}{log_hint}")
+                self._finish_run_record("failed", code, list(self.logs))
             self._sample()
             self.emit("status", **self.status())
 
@@ -531,6 +1228,7 @@ class TaskManager:
             return self.status()
         self.state = "stopping"
         self.stop_requested = True
+        LOG.info("task stop requested book=%s pid=%s", self.book_name, self.pid)
         self.emit("status", **self.status())
         self.push_log("[webui] 正在停止：发送中断信号，进度将自动保存 (.bin)…")
         loop = asyncio.get_running_loop()
@@ -571,6 +1269,10 @@ class TaskManager:
             "rate": self.rate, "speed": self._speed(), "eta": self.eta,
             "exit_code": self.exit_code,
             "started_by_scheduler": self.started_by_scheduler,
+            "run_id": self.run_id,
+            "error_summary": self.error_summary,
+            "cause": self.cause,
+            "log_path": str(RUNS_DIR / self.run_id / "task.log") if self.run_id else None,
         }
 
 
@@ -606,6 +1308,7 @@ class ScheduleManager:
     def log(self, msg: str) -> None:
         line = f"{now_str()}  {msg}"
         self.events.append(line)
+        LOG.info("schedule %s", msg)
 
     # ---- 时间窗口 ----
     @staticmethod
@@ -680,14 +1383,24 @@ class ScheduleManager:
         self.log(f"进入运行窗口 {self.start_hm}-{self.end_hm}，自动启动任务")
         try:
             book = safe_book_path(self.task["book"])
-            config = load_json(CONFIG_PATH, {})
-            base = self.task.get("api_base", config.get("api_base", ""))
-            same_base = (base or "").rstrip("/") == (config.get("api_base") or "").rstrip("/")
-            payload = {
-                "model_name": config.get("model_name"),
-                **self.task, "api_base": base,
-                "api_key": config.get("api_key", "") if same_base else "",
-            }
+            source = (self.task.get("model_source") or "").strip().lower()
+            if source in ("cloud", "local"):
+                # 新档案：到点才按 model_source 解析接口与密钥——本地端口 / 云端 Key
+                # 始终用最新 profile，计划档案里永远没有 api_key。
+                # resolved 里的空值（如云端暂未配置）不覆盖任务存档值
+                resolved = resolve_model_profile(source)
+                payload = {**self.task,
+                           **{k: v for k, v in resolved.items() if v not in ("", None)}}
+            else:
+                # 旧档案（无 model_source）：沿用旧语义——存档 api_base 优先，
+                # Key 仅当与云端配置同源时携带
+                config = load_json(CONFIG_PATH, {})
+                base = self.task.get("api_base", config.get("api_base", ""))
+                same_base = (base or "").rstrip("/") == (config.get("api_base") or "").rstrip("/")
+                payload = {**self.task, "api_base": base,
+                           "model_name": self.task.get("model_name") or config.get("model_name"),
+                           "api_key": config.get("api_key", "") if same_base else "",
+                           "model_source": "cloud"}
             resume = self.auto_resume and read_bin_count(book)
             await TASK.start(payload, resume=bool(resume), on_complete=complete)
         except Exception as exc:
@@ -701,9 +1414,13 @@ class ScheduleManager:
             "auto_resume": self.auto_resume, "has_task": bool(self.task.get("book")),
             "completed": self.completed,
             "task_book": Path(self.task["book"]).name if self.task.get("book") else None,
+            "task_model_source": self.task.get("model_source") or "cloud",
+            "task_source_language": self.task.get("source_language") or "auto",
+            "task_language": self.task.get("language") or None,
             "in_window": self.in_window(),
             "next_action": action, "next_at": when.isoformat(timespec="seconds"),
             "countdown": countdown,
+            "timezone": server_timezone(),
             "events": list(self.events)[-50:],
         }
 
@@ -721,6 +1438,8 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 
 @app.on_event("startup")
 async def _startup() -> None:
+    LOG.info("server start host=%s port=%s books_dir=%s python=%s",
+             HOST, PORT, BOOKS_DIR, sys.version.split()[0])
     SCHEDULER._loop = asyncio.get_running_loop().create_task(SCHEDULER.run())
 
 
@@ -728,11 +1447,22 @@ async def _startup() -> None:
 
 @app.on_event("shutdown")
 async def _shutdown() -> None:
+    LOG.info("server shutdown")
     if SCHEDULER._loop is not None:
         SCHEDULER._loop.cancel()
     await TASK.stop()
     if TASK._reader_task is not None:
         await TASK._reader_task
+
+
+@app.exception_handler(Exception)
+async def _unhandled_exception(request: Request, exc: Exception) -> JSONResponse:
+    """兜底记录未处理异常：只记路径与脱敏后的异常摘要（SDK/代理报错偶尔回显
+    api_key 或代理 userinfo），绝不透传原始 exc_info/ body / query。"""
+    text = mask_secrets(scrub_url_credentials(f"{type(exc).__name__}: {exc}"), *TASK._secrets)
+    LOG.error("unhandled exception on %s %s: %s",
+              request.method, request.url.path, text[:400])
+    return JSONResponse(status_code=500, content={"detail": "服务器内部错误，详情见 WebUI 日志"})
 
 
 @app.get("/api/info")
@@ -742,6 +1472,9 @@ async def info() -> dict:
         "providers": PROVIDERS,
         "python": sys.version.split()[0],
         "time": now_str(),
+        "timezone": server_timezone(),
+        "local_open": local_open_state()["enabled"],
+        "calibre": dict(_calibre_probe()),
     }
 
 
@@ -754,6 +1487,18 @@ async def languages() -> list[dict]:
                              pinned.index(r["code"]) if r["code"] in pinned else 99,
                              r["code"]))
     return rows
+
+
+@app.get("/api/server/logs")
+async def server_logs(limit: int = 200) -> dict:
+    """返回持久化服务日志（webui/logs/server.log）的尾部，供运行时排错。
+    日志由服务端统一脱敏（密钥/代理凭据），此处不透传任何请求参数。"""
+    limit = max(1, min(int(limit), 1000))
+    try:
+        text = LOG_FILE.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {"file": str(LOG_FILE), "exists": False, "lines": []}
+    return {"file": str(LOG_FILE), "exists": True, "lines": text.splitlines()[-limit:]}
 
 
 # ---------------- 书库 ----------------
@@ -941,6 +1686,13 @@ async def delete_book_terms(name: str) -> dict:
 
 
 # ---------------- 配置 ----------------
+# 云端 profile（api_base/model_name/api_key）= config.json 平铺字段；
+# 本地 profile 只存在于 webui/local_model.json + BBM_ACTIVE_LOCAL_MODEL，
+# 「选择本地推理」仅保存 model_source，绝不动云端字段（根治旧版覆盖/清 Key 问题）。
+
+_CONFIG_STRUCTURED_KEYS = {"api_key", "api_key_set", "local", "cloud", "model_source", "local_model",
+                           "source_language", "api_style"}
+
 
 @app.get("/api/config")
 async def get_config() -> dict:
@@ -948,20 +1700,82 @@ async def get_config() -> dict:
     out = dict(cfg)
     out["api_key"] = mask_key(cfg.get("api_key", ""))
     out["api_key_set"] = bool(cfg.get("api_key"))
+    stored_style = _clean_api_style(cfg.get("api_style"))
+    out["api_style"] = derive_api_style(str(cfg.get("api_base") or ""), stored=stored_style)
+    out["cloud"] = {
+        "api_base": cfg.get("api_base", ""),
+        "model_name": cfg.get("model_name", ""),
+        "api_key": out["api_key"],
+        "api_key_set": out["api_key_set"],
+        "api_style": stored_style,  # "" = 未显式覆盖（按 api_base 自动推导）
+    }
+    out["local"] = local_model_state()
+    out["model_source"] = derive_model_source(cfg)
+    out.pop("local_model", None)  # 旧版字段不再返回（本地状态在 out["local"]，实时读取）
     return out
 
 
 @app.put("/api/config")
 async def put_config(cfg: dict) -> dict:
     cur = load_json(CONFIG_PATH, {})
-    key = cfg.get("api_key", "")
-    if key and not key.startswith("****"):
-        cur["api_key"] = key
-    elif key == "":
-        cur.pop("api_key", None)
-    # **** 开头的掩码值 → 保持原密钥不变
+    cloud = cfg.get("cloud") if isinstance(cfg.get("cloud"), dict) else None
+
+    # 云端 API Key：仅当请求显式携带时处理——新值保存；"" 删除；**** 掩码保持不变。
+    # 请求未提及密钥时绝不动已有密钥（部分更新不得误删）。
+    if cloud is not None and "api_key" in cloud:
+        key = cloud.get("api_key") or ""
+    elif cloud is None and "api_key" in cfg:
+        key = cfg.get("api_key") or ""
+    else:
+        key = None
+    if key is not None:
+        if key and not key.startswith("****"):
+            cur["api_key"] = key
+        elif key == "":
+            cur.pop("api_key", None)
+
+    # 云端接口字段：同上，只处理显式携带的字段
+    for k in ("api_base", "model_name"):
+        if cloud is not None and k in cloud:
+            v = cloud.get(k)
+        elif cloud is None and k in cfg:
+            v = cfg.get(k)
+        else:
+            continue
+        if v is None or str(v).strip() == "":
+            cur.pop(k, None)
+        else:
+            cur[k] = str(v).strip()
+
+    # 推理来源：只保存选择本身，不携带任何接口/密钥数据
+    ms = str(cfg.get("model_source") or "").strip().lower()
+    if ms in ("cloud", "local"):
+        cur["model_source"] = ms
+    elif ms == "":
+        cur.pop("model_source", None)
+    else:
+        raise HTTPException(400, "推理来源只支持 cloud / local")
+
+    # api_style（端点协议）：""/"auto" 删除存储键回到自动推导；openai/anthropic 显式存储；非法值 400
+    style_raw = None
+    if cloud is not None and "api_style" in cloud:
+        style_raw = cloud.get("api_style")
+    elif cloud is None and "api_style" in cfg:
+        style_raw = cfg.get("api_style")
+    if style_raw is not None:
+        style = validate_api_style_override(style_raw)
+        if style is None:
+            cur.pop("api_style", None)
+        else:
+            cur["api_style"] = style
+
+    # 源语言：空/None 归一为 auto；只接受 auto 或 LANGUAGES 代码，非法值 400 不落盘
+    if "source_language" in cfg:
+        cur["source_language"] = normalize_source_language(cfg["source_language"])
+
+    # 其余平铺设置沿用旧语义（None/"" 删除，其余写入）
     for k, v in cfg.items():
-        if k == "api_key":
+        if k in _CONFIG_STRUCTURED_KEYS:
             continue
         if v is None or v == "":
             cur.pop(k, None)
@@ -981,7 +1795,11 @@ class StartPayload(BaseModel):
     model_name: Optional[str] = ""
     api_key: Optional[str] = ""
     api_base: Optional[str] = ""
+    model_source: str = "cloud"          # cloud / local：任务按来源解析接口与密钥
+    api_style: Optional[str] = ""        # openai / anthropic；""=自动推导（api_base 含 /anthropic）
+    restart: bool = False                # 显式从头重译：先快照正本为版本、清 .bin/temp、不带 --resume
     language: str = "zh-hans"
+    source_language: str = "auto"        # auto = 模型自动判断，绝不当作目标语言
     temperature: Optional[float] = 1.0
     translation_profile: str = "standard"
     max_segment_chars: int = 320
@@ -1006,14 +1824,29 @@ class StartPayload(BaseModel):
 @app.post("/api/task/start")
 async def task_start(p: StartPayload) -> dict:
     if p.translation_profile not in {"standard", "hymt_fast", "hymt_literary"}:
-        raise HTTPException(400, "未知的翻译档位")
+        raise HTTPException(400, "未知的翻译策略")
     if not 0 <= p.max_segment_chars <= 5000:
         raise HTTPException(400, "智能分段长度应在 0 到 5000 之间")
     payload = p.model_dump()
     payload["provider"] = "chatgptapi"  # 忽略入参 provider，固定 OpenAI 兼容路线
-    # api_key 传掩码时回落到 config.json
-    if (payload["api_key"] or "").startswith("****"):
-        payload["api_key"] = load_json(CONFIG_PATH, {}).get("api_key", "")
+    payload["source_language"] = normalize_source_language(p.source_language)
+    resolved = resolve_model_profile(p.model_source)
+    if resolved["model_source"] == "local":
+        # 本地推理：接口 / 模型 / 密钥全部来自实时本地状态，不透传云端字段
+        payload.update(resolved)
+    else:
+        key = payload.get("api_key") or ""
+        if key.startswith("****") or not key:
+            # 掩码或空 Key → 回落云端 profile 存量 Key（旧 runs 重放的健壮性）；
+            # 两边都没有时才报错，别等上游 401
+            key = load_json(CONFIG_PATH, {}).get("api_key", "")
+        payload["api_base"] = payload["api_base"] or resolved["api_base"]
+        payload["model_name"] = payload["model_name"] or resolved["model_name"]
+        # 回环接口（Ollama / LM Studio 等）无需密钥
+        if not key and not api_base_is_loopback(payload["api_base"]):
+            raise HTTPException(400, "云端推理缺少 API Key，请先在「模型设置」保存云端接口配置")
+        payload["api_key"] = key
+    # api_style 在 TASK.start 的单一解析点落地（手动 / 调度器共用同一优先级）
     return await TASK.start(payload, resume=p.resume)
 
 
@@ -1060,6 +1893,41 @@ async def task_stream() -> Any:
         "Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+# ---------------- 任务运行历史（runs.json 持久化） ----------------
+
+@app.get("/api/task/runs")
+async def task_runs(limit: int = 50) -> dict:
+    """持久运行记录（新→旧）；前端重试时重放其中的 start_payload。"""
+    limit = max(1, min(int(limit), RUNS_INDEX_LIMIT))
+    return {"runs": load_runs_index()[:limit]}
+
+
+@app.get("/api/task/runs/{run_id}")
+async def task_run_detail(run_id: str) -> dict:
+    entry = find_run_entry(run_id)
+    if entry is None:
+        raise HTTPException(404, "运行记录不存在")
+    out = dict(entry)
+    out["log_tail"] = _read_log_tail(run_id, 100)
+    return out
+
+
+@app.get("/api/task/runs/{run_id}/log")
+async def task_run_log(run_id: str, download: int = 0):
+    """本次运行的完整日志（纯文本）；download=1 时带 Content-Disposition。"""
+    path = _run_log_path(run_id)
+    if not path.is_file():
+        raise HTTPException(404, "运行日志不存在")
+    if download:
+        return FileResponse(path, filename=f"{run_id}-task.log",
+                            media_type="text/plain; charset=utf-8")
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        raise HTTPException(404, "运行日志不存在")
+    return PlainTextResponse(text, media_type="text/plain; charset=utf-8")
+
+
 # ---------------- 定时计划 ----------------
 
 class SchedulePayload(BaseModel):
@@ -1098,6 +1966,8 @@ async def put_schedule(p: SchedulePayload) -> dict:
         task["book"] = book.name
         task.pop("api_key")
         task.pop("resume")
+        task.pop("restart")  # 定时计划只续译，绝不从头重译
+        task = _scrub_payload_urls(task)  # 计划档不落任何代理/URL 凭据
 
     SCHEDULER.start_hm = start
     SCHEDULER.end_hm = end
@@ -1119,6 +1989,311 @@ async def put_schedule(p: SchedulePayload) -> dict:
     return SCHEDULER.status()
 
 
+# ---------------- 模型验证（两阶段） ----------------
+
+VERIFY_SAMPLE_TEXT = "The weather is nice today."
+
+# URL userinfo（scheme://user:pass@）：host 前、不含 /?#空白的 user[:pass] 段。
+# 排除 ?/# 保证 query/fragment 里的 a@b 不会被误当成凭据；无 scheme:// 前缀的普通
+# 文字（如邮箱 a@b.com）永不命中。
+_CRED_IN_URL = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^\s/@?#]+(?::[^\s/@?#]+)?@")
+
+
+def scrub_url_credentials(text: str) -> str:
+    """任意文本里的 URL userinfo 统一脱敏，保留 scheme/host/port（含 path/query）：
+    socks5://user:pass@host:1080 → socks5://***@host:1080。"""
+    return _CRED_IN_URL.sub(lambda m: f"{m.group(1)}***@", text)
+
+
+def _scrub_error(exc: Exception, *secrets: str) -> str:
+    """错误信息不回显 API Key，也不回显代理 URL 里的用户名/密码
+    （OpenAI SDK / httpx 的报错偶尔会带配置回显）。"""
+    text = f"{type(exc).__name__}: {exc}"
+    text = scrub_url_credentials(text)
+    for s in secrets:
+        if s and len(s) >= 6 and s in text:
+            text = text.replace(s, "****")
+    return text[:400]
+
+
+_SENSITIVE_QUERY_KEY = re.compile(
+    r"key|token|secret|passw|credential|auth|signature", re.I)
+
+
+def safe_api_base(api_base: str) -> str:
+    """api_base 的只读展示版（/api/model/verify 回给 UI 用）：
+    清 userinfo、敏感 query 参数（key/token/…）和 fragment，保留 scheme/host/port、
+    path 与普通 query；真实请求永远使用原始 api_base。无法解析时整体打码，不回显。"""
+    raw = (api_base or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+        host = parts.hostname or ""
+        if parts.port:
+            host = f"{host}:{parts.port}"
+        kept = "&".join(
+            f"{k}={v}" for k, v in parse_qsl(parts.query, keep_blank_values=True)
+            if not _SENSITIVE_QUERY_KEY.search(k))
+        return urlunsplit((parts.scheme, host, parts.path, kept, ""))
+    except ValueError:
+        return "(地址格式无效，已隐藏)"
+
+
+def create_model_client(api_key: str, api_base: str):
+    """构建模型验证用 OpenAI 客户端，返回 (client, 代理降级告警)。
+    模块级 helper：openai/httpx 均延迟导入保持原状；测试整体替换本函数注入替身。"""
+    import httpx
+    from openai import OpenAI
+
+    kwargs, warnings = safe_httpx_kwargs(timeout=15, api_base=api_base)
+    transport = httpx.Client(**kwargs)
+    client = OpenAI(api_key=api_key or "local", base_url=api_base or None,
+                    timeout=15, max_retries=0, http_client=transport)
+    return client, warnings
+
+
+def create_anthropic_client(api_key: str, api_base: str):
+    """构建 Anthropic 兼容验证客户端（messages.create 用），返回 (client, 代理降级告警)。
+    与 create_model_client 同级的模块注入边界：测试整体替换本函数注入替身。
+    anthropic SDK 用 base_url + /v1/messages 路径，api_base 不应带 /v1 后缀。"""
+    import httpx
+    from anthropic import Anthropic
+
+    kwargs, warnings = safe_httpx_kwargs(timeout=15, api_base=api_base)
+    transport = httpx.Client(**kwargs)
+    client = Anthropic(api_key=api_key or "local", base_url=api_base or None,
+                       timeout=15, max_retries=0, http_client=transport)
+    return client, warnings
+
+
+ANTHROPIC_VERSION_HEADER = "2023-06-01"
+
+
+def _anthropic_models_url(api_base: str) -> str:
+    base = (api_base or "").strip().rstrip("/")
+    if base.endswith("/v1"):
+        return base + "/models"
+    return base + "/v1/models"
+
+
+def fetch_anthropic_model_ids(api_key: str, api_base: str) -> tuple[list[str], list[str]]:
+    """Anthropic 兼容端点的模型列表：GET {base}/v1/models，x-api-key + anthropic-version 头。
+    纯列表类 GET（配额纪律：不发 completion）。模块级 helper：测试可整体替换。"""
+    import httpx
+    kwargs, warnings = safe_httpx_kwargs(timeout=15, api_base=api_base)
+    headers = {"x-api-key": api_key or "", "anthropic-version": ANTHROPIC_VERSION_HEADER}
+    with httpx.Client(**kwargs) as client:
+        resp = client.get(_anthropic_models_url(api_base), headers=headers, timeout=15)
+        resp.raise_for_status()
+        payload = resp.json()
+    rows = None
+    if isinstance(payload, dict):
+        rows = payload.get("data") if isinstance(payload.get("data"), list) else payload.get("models")
+    ids = []
+    if isinstance(rows, list):
+        ids = sorted({str(r.get("id")) for r in rows
+                      if isinstance(r, dict) and r.get("id")})
+    return ids, warnings
+
+
+def create_verify_translator(api_key: str, lang_name: str, api_base: Optional[str],
+                             translation_profile: str, source_language: Optional[str]):
+    """试译阶段翻译器工厂：与 create_model_client 同级的模块注入边界。
+    book_maker 延迟导入保持原状；测试整体替换本函数后，executor 线程内
+    不再触发 book_maker/litellm 真实导入链——试译全程纯 Python 替身，
+    worker 线程不可能被重导入/网络拖过 wait_for 超时（超时会令
+    asyncio.run 的 shutdown_default_executor 永久 join 线程，挂死测试）。"""
+    from book_maker.translator import ChatGPTAPI
+    return ChatGPTAPI(api_key, lang_name, api_base=api_base or None,
+                      translation_profile=translation_profile,
+                      source_language=source_language)
+
+
+class VerifyModelPayload(BaseModel):
+    model_config = {"protected_namespaces": ()}
+
+    api_key: str = ""
+    api_base: Optional[str] = ""
+    model_name: Optional[str] = ""
+    model_source: str = "cloud"        # cloud / local：本地验证实时解析端口与模型名
+    api_style: Optional[str] = ""      # openai / anthropic；""=自动推导
+    language: str = "zh-hans"
+    source_language: str = "auto"
+    translation_profile: str = "standard"
+    sample_text: Optional[str] = ""
+    provider: Optional[str] = None  # 已弃用，仅兼容旧数据
+
+
+@app.post("/api/model/verify")
+async def verify_model(p: VerifyModelPayload) -> dict:
+    """两阶段验证模型：① 探测 {api_base}/models 列表；② 用当前模型短试译。
+    列表失败不阻断试译（手填模型也应能验证）。Key 只在服务端使用，
+    不出现在任何返回值里；旧接口 /api/test_connection 保持不变。
+    掩码 Key 只按云端 profile 回落；本地来源实时解析端口/模型名。
+    代理不兼容时降级直连并给出可读告警（warnings），全过程结构化落盘日志。"""
+    api_key = p.api_key
+    if (p.model_source or "cloud").strip().lower() == "local":
+        local = local_model_state()
+        if not local["available"]:
+            raise HTTPException(400, "本地模型不可用：请先用启动器 --setup-local 安装并启动本地模型")
+        api_base, model_name, api_key = local["api_base"], local["model_name"], "local"
+        api_style = "openai"
+    else:
+        if api_key.startswith("****"):
+            api_key = load_json(CONFIG_PATH, {}).get("api_key", "")
+        api_base = (p.api_base or "").strip()
+        model_name = (p.model_name or "").strip()
+        # 端点协议：显式传参 > config.json 存储的覆盖 > 按 api_base 自动推导
+        api_style = derive_api_style(
+            api_base, explicit=p.api_style,
+            stored=str(load_json(CONFIG_PATH, {}).get("api_style") or ""))
+    source_text = (p.sample_text or "").strip() or VERIFY_SAMPLE_TEXT
+    lang_name = LANGUAGES.get(p.language, p.language)
+    src_code = normalize_source_language(p.source_language)
+    src_name = None if src_code == "auto" else LANGUAGES.get(src_code, src_code)
+    loop = asyncio.get_running_loop()
+    is_loopback = api_base_is_loopback(api_base)
+    try:
+        host = urlsplit(api_base).hostname if api_base else None
+    except ValueError:
+        host = None
+    proxy_warnings: list[str] = []
+    started = time.time()
+
+    LOG.info("model.verify start api_base=%s model=%s lang=%s loopback=%s style=%s",
+             safe_proxy_desc(api_base) or "(官方默认)", model_name or "-",
+             p.language, is_loopback, api_style)
+
+    def note_warnings(stage: str, warnings: list[str]) -> None:
+        for w in warnings:
+            if w not in proxy_warnings:
+                proxy_warnings.append(w)
+            LOG.warning("model.verify.%s proxy_fallback %s", stage, w)
+
+    def make_client():
+        client, warnings = create_model_client(api_key, api_base)
+        note_warnings("client", warnings)
+        return client
+
+    def make_anthropic_client():
+        client, warnings = create_anthropic_client(api_key, api_base)
+        note_warnings("client", warnings)
+        return client
+
+    async def stage_models() -> dict:
+        t0 = time.time()
+
+        def run() -> list[str]:
+            if api_style == "anthropic":
+                # Anthropic 兼容：列表类 GET {base}/v1/models（x-api-key + anthropic-version）
+                ids, warnings = fetch_anthropic_model_ids(api_key, api_base)
+                note_warnings("client", warnings)
+                return ids
+            with make_client() as client:
+                return sorted(m.id for m in client.models.list())
+
+        try:
+            models = await asyncio.wait_for(loop.run_in_executor(None, run), 20)
+        except Exception as exc:  # noqa: BLE001 - 阶段失败原样带出，不阻断下一阶段
+            error = _scrub_error(exc, api_key)
+            LOG.warning("model.verify.stage stage=models ok=False ms=%d error=%s",
+                        int((time.time() - t0) * 1000), error)
+            return {"ok": False, "ms": int((time.time() - t0) * 1000), "count": None,
+                    "models": [], "error": error}
+        ms = int((time.time() - t0) * 1000)
+        LOG.info("model.verify.stage stage=models ok=True ms=%d count=%d", ms, len(models))
+        return {"ok": True, "ms": ms,
+                "count": len(models), "models": models, "error": None}
+
+    async def stage_translate() -> dict:
+        t0 = time.time()
+
+        def run() -> str:
+            if api_style == "anthropic":
+                # Anthropic 兼容：messages.create 短试译（唯一允许的 completion，样本极小）
+                prompt = (f"Help me translate the text within triple backticks into {lang_name} "
+                          f"and provide only the translated result.\n```\n{source_text}\n```")
+                with make_anthropic_client() as client:
+                    result = client.messages.create(
+                        model=model_name,
+                        max_tokens=128,
+                        messages=[{"role": "user", "content": prompt}],
+                    )
+                blocks = getattr(result, "content", None) or []
+                text = "".join(getattr(b, "text", "") for b in blocks).strip()
+            else:
+                t = create_verify_translator(api_key or "test", lang_name, api_base,
+                                             p.translation_profile, src_name)
+                with t.openai_client:
+                    messages = t.create_messages(source_text)
+                options = {}
+                if host == "api.deepseek.com":
+                    options["extra_body"] = {"thinking": {"type": "disabled"}}
+                with make_client() as client:
+                    result = client.chat.completions.create(
+                        model=model_name,
+                        messages=messages,
+                        max_tokens=128,
+                        **options,
+                    )
+                choices = result.choices
+                text = (choices[0].message.content or "").strip() if choices else ""
+            if not text:
+                raise RuntimeError("模型没有返回可用译文")
+            return text
+
+        try:
+            text = await asyncio.wait_for(loop.run_in_executor(None, run), 20)
+        except Exception as exc:  # noqa: BLE001
+            error = _scrub_error(exc, api_key)
+            LOG.warning("model.verify.stage stage=translate ok=False ms=%d error=%s",
+                        int((time.time() - t0) * 1000), error)
+            return {"ok": False, "ms": int((time.time() - t0) * 1000),
+                    "text": None, "error": error}
+        ms = int((time.time() - t0) * 1000)
+        LOG.info("model.verify.stage stage=translate ok=True ms=%d model=%s",
+                 ms, model_name)
+        return {"ok": True, "ms": ms,
+                "text": (text or "")[:400], "error": None}
+
+    models_stage = await stage_models()
+    if not model_name and models_stage["count"] == 1:
+        model_name = models_stage["models"][0]
+    translate_stage = await stage_translate() if model_name else {
+        "ok": False, "ms": 0, "text": None, "error": "请选择或填写模型名称",
+    }
+    if proxy_warnings:
+        # 代理降级告警并入 stage 错误文案：前端现有 v-alert 直接可见
+        hint = "提示：代理已降级直连（" + "；".join(proxy_warnings) + "）"
+        if not models_stage["ok"]:
+            models_stage["error"] = f"{models_stage['error'] or ''}（{hint}）".strip()
+        if not translate_stage["ok"]:
+            translate_stage["error"] = f"{translate_stage['error'] or ''}（{hint}）".strip()
+
+    ok = bool(translate_stage["ok"])
+    LOG.info("model.verify done ok=%s total_ms=%d",
+             ok, int((time.time() - started) * 1000))
+    return {
+        "ok": ok,
+        "model_list_ok": bool(models_stage["ok"]),
+        "translate_ok": bool(translate_stage["ok"]),
+        "model_source": "local" if (p.model_source or "cloud").strip().lower() == "local" else "cloud",
+        "api_style": api_style,
+        "model_name": model_name or "(默认)",
+        "api_base": safe_api_base(api_base) or "(官方默认)",
+        "language": lang_name,
+        "language_code": p.language,
+        "source_language": src_name or "自动识别",
+        "source_language_code": src_code,
+        "source_text": source_text,
+        "result_text": translate_stage.get("text"),
+        "ms": models_stage["ms"] + translate_stage["ms"],
+        "warnings": list(proxy_warnings),
+        "stages": {"models": models_stage, "translate": translate_stage},
+    }
+
+
 # ---------------- 连接测试 ----------------
 
 class TestConnPayload(BaseModel):
@@ -1127,38 +2302,64 @@ class TestConnPayload(BaseModel):
     api_key: str = ""
     api_base: Optional[str] = ""
     model_name: Optional[str] = ""
+    model_source: str = "cloud"
+    api_style: Optional[str] = ""      # openai / anthropic；""=自动推导
     language: str = "zh-hans"
+    source_language: str = "auto"
     translation_profile: str = "standard"
     provider: Optional[str] = None  # 已弃用，仅兼容旧数据
 
 
 @app.post("/api/test_connection")
 async def test_connection(p: TestConnPayload) -> dict:
-    """走 OpenAI 兼容路线（ChatGPTAPI 翻译器）试译一句话。"""
-    if p.api_key.startswith("****"):
-        p.api_key = load_json(CONFIG_PATH, {}).get("api_key", "")
+    """两种风格都只发列表类 GET（契约 §1.4，绝不发 completion）：
+    openai 风格 GET {api_base}/models（OpenAI 客户端）；anthropic 风格
+    GET {base}/v1/models（x-api-key + anthropic-version 头）。
+    真正的试译验证交给 /api/model/verify。掩码 Key 只按云端 profile 回落；
+    本地来源实时解析端口/模型名。"""
+    api_key, api_base, model_name = p.api_key, (p.api_base or "").strip(), (p.model_name or "").strip()
+    if (p.model_source or "cloud").strip().lower() == "local":
+        local = local_model_state()
+        if not local["available"]:
+            raise HTTPException(400, "本地模型不可用：请先用启动器 --setup-local 安装并启动本地模型")
+        api_base, model_name, api_key = local["api_base"], local["model_name"], "local"
+        api_style = "openai"
+    else:
+        if api_key.startswith("****"):
+            api_key = load_json(CONFIG_PATH, {}).get("api_key", "")
+        api_style = derive_api_style(
+            api_base, explicit=p.api_style,
+            stored=str(load_json(CONFIG_PATH, {}).get("api_style") or ""))
     lang = LANGUAGES.get(p.language, p.language)
+    src_code = normalize_source_language(p.source_language)
+    LOG.info("test_connection start api_base=%s model=%s lang=%s source=%s src_lang=%s style=%s",
+             safe_proxy_desc(api_base) or "(官方默认)",
+             model_name or "-", p.language, p.model_source, src_code, api_style)
 
-    def run() -> str:
-        from book_maker.translator import ChatGPTAPI
-        t = ChatGPTAPI(
-            p.api_key or "test",
-            lang,
-            api_base=p.api_base or None,
-            translation_profile=p.translation_profile,
-        )
-        if p.model_name:
-            t.set_gpt35_models(ollama_model=p.model_name)
-        return t.translate("Hello, this is a connection test. Reply briefly.")
+    if api_style == "anthropic":
+        def run() -> str:
+            ids, _ = fetch_anthropic_model_ids(api_key, api_base)
+            return f"Anthropic 兼容接口连接成功，发现 {len(ids)} 个模型"
+    else:
+        def run() -> str:
+            client, _ = create_model_client(api_key or "test", api_base)
+            with client:
+                ids = [m.id for m in client.models.list()]
+            return f"OpenAI 兼容接口连接成功，发现 {len(ids)} 个模型"
 
     t0 = time.time()
     try:
         text = await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(None, run), 45)
+        LOG.info("test_connection ok ms=%d", int((time.time() - t0) * 1000))
         return {"ok": True, "text": (text or "")[:200], "ms": int((time.time() - t0) * 1000)}
     except asyncio.TimeoutError:
+        LOG.warning("test_connection timeout ms=%d", int((time.time() - t0) * 1000))
         return {"ok": False, "error": "请求超时 (45s)，请检查网络 / 代理 / API Base"}
     except Exception as exc:
-        return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
+        error = _scrub_error(exc, api_key)
+        LOG.warning("test_connection fail ms=%d error=%s",
+                    int((time.time() - t0) * 1000), error)
+        return {"ok": False, "error": error}
 
 
 class FetchModelsPayload(BaseModel):
@@ -1166,45 +2367,244 @@ class FetchModelsPayload(BaseModel):
 
     api_base: str = ""
     api_key: str = ""
+    api_style: Optional[str] = ""      # openai / anthropic；""=自动推导
 
 
 @app.post("/api/models/fetch")
 async def fetch_models(p: FetchModelsPayload) -> dict:
-    """拉取 OpenAI 兼容接口的模型列表（GET {api_base}/models），供前端下拉选择。"""
+    """拉取模型列表供前端下拉选择：openai 风格 GET {api_base}/models（OpenAI 客户端）；
+    anthropic 风格 GET {api_base}/v1/models（x-api-key + anthropic-version 头）。
+    全部是列表类 GET，绝不发 completion。"""
     key = p.api_key
     if key.startswith("****"):
         key = load_json(CONFIG_PATH, {}).get("api_key", "")
+    api_base = p.api_base.strip()
+    api_style = derive_api_style(api_base, explicit=p.api_style,
+                                 stored=str(load_json(CONFIG_PATH, {}).get("api_style") or ""))
+    LOG.info("models.fetch start api_base=%s style=%s",
+             safe_proxy_desc(api_base) or "(官方默认)", api_style)
 
-    def run() -> list[str]:
+    def run() -> tuple[list[str], list[str]]:
+        if api_style == "anthropic":
+            return fetch_anthropic_model_ids(key, api_base)
+        import httpx
         from openai import OpenAI
-        client = OpenAI(api_key=key or "empty", base_url=p.api_base.strip() or None,
-                        timeout=15, max_retries=0)
-        resp = client.models.list()
-        return sorted(m.id for m in resp.data)
+        kwargs, warnings = safe_httpx_kwargs(timeout=15, api_base=api_base)
+        for w in warnings:
+            LOG.warning("models.fetch proxy_fallback %s", w)
+        transport = httpx.Client(**kwargs)
+        with OpenAI(api_key=key or "empty", base_url=api_base or None,
+                    timeout=15, max_retries=0, http_client=transport) as client:
+            resp = client.models.list()
+            return sorted(m.id for m in resp.data), warnings
 
+    t0 = time.time()
     try:
-        models = await asyncio.wait_for(
+        models, warnings = await asyncio.wait_for(
             asyncio.get_running_loop().run_in_executor(None, run), 20)
-        return {"ok": True, "models": models}
+        LOG.info("models.fetch ok ms=%d count=%d",
+                 int((time.time() - t0) * 1000), len(models))
+        return {"ok": True, "models": models, **({"warnings": warnings} if warnings else {})}
     except asyncio.TimeoutError:
+        LOG.warning("models.fetch timeout ms=%d", int((time.time() - t0) * 1000))
         return {"ok": False, "error": "请求超时 (20s)，请检查 API Base 与网络/代理"}
     except Exception as exc:
-        return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+        error = _scrub_error(exc, key)
+        if any(w in error.lower() for w in ("proxy", "invalidurl", "invalid port")):
+            error += ("（代理地址无效或不可用：请检查系统代理环境变量 "
+                      "http_proxy/https_proxy/all_proxy/no_proxy 是否为合法 URL）")
+        LOG.warning("models.fetch fail ms=%d error=%s",
+                    int((time.time() - t0) * 1000), error)
+        return {"ok": False, "error": error}
 
 
-# ---------------- 成品下载 ----------------
+# ---------------- 成品 / 导出 / 版本 ----------------
+
+_BILINGUAL_TAIL = re.compile(r"_bilingual(_temp|_preview)?$")
+
+
+def _runs_output_map() -> dict[str, str]:
+    """文件名 → 最近一次产出它的 run_id（runs.json 新→旧，先到先得）。"""
+    mapping: dict[str, str] = {}
+    for row in load_runs_index():
+        for out in row.get("outputs") or []:
+            name = str(out.get("file") or "")
+            if name and name not in mapping:
+                mapping[name] = row.get("run_id")
+    return mapping
+
 
 @app.get("/api/outputs")
 async def outputs() -> list[dict]:
+    run_map = _runs_output_map()
     rows = []
     for p in BOOKS_DIR.iterdir():
         if p.is_file() and p.stem.endswith(("_bilingual", "_bilingual_temp", "_bilingual_preview")):
+            temp = p.stem.endswith("_bilingual_temp")
+            preview = p.stem.endswith("_bilingual_preview")
+            src_stem = _BILINGUAL_TAIL.sub("", p.stem)
+            # 源书显示名：书库里存在的同 stem 源文件优先（epub/txt/srt 任一）；
+            # 源书已删除时按输出扩展名回落。转换产物（如 *_bilingual.pdf）据此归到 epub 源书。
+            src_name, src_ext = None, p.suffix.lower()
+            for ext in SUPPORTED_EXT:
+                cand = BOOKS_DIR / f"{src_stem}.{ext}"
+                if cand.is_file():
+                    src_name, src_ext = cand.name, f".{ext}"
+                    break
+            if src_name is None:
+                src_name = f"{src_stem}{src_ext}"
+            canonical = (not temp and not preview and p.stem.endswith("_bilingual")
+                         and p.suffix.lower() == src_ext)
             rows.append({"name": p.name, "size": p.stat().st_size,
                          "mtime": p.stat().st_mtime,
-                         "temp": p.stem.endswith("_bilingual_temp"),
-                         "preview": p.stem.endswith("_bilingual_preview")})
+                         "temp": temp,
+                         "preview": preview,
+                         "book": src_name,
+                         "format": p.suffix.lower().lstrip("."),
+                         "canonical": canonical,
+                         "run_id": run_map.get(p.name)})
     rows.sort(key=lambda r: -r["mtime"])
     return rows
+
+
+# ---------------- 导出（ebook-convert 转换，绝不改正本） ----------------
+
+EXPORT_FORMATS = ("pdf", "mobi", "azw3", "epub", "txt")
+
+
+class ExportPayload(BaseModel):
+    name: str
+    format: str
+
+
+def _export_fail(error: str, cause: str, status: int = 200,
+                 log_hint: str = "") -> JSONResponse:
+    """契约形状：{ok:false, error, cause, log_hint}；客户端错误 400/404，
+    环境与转换结果 200（前端统一按 cause 渲染徽标）。"""
+    return JSONResponse(status_code=status, content={
+        "ok": False, "error": error, "cause": cause, "log_hint": log_hint})
+
+
+@app.post("/api/outputs/export")
+async def outputs_export(p: ExportPayload) -> JSONResponse:
+    """把双语正本用 ebook-convert 转出旁支文件（<stem>_bilingual.<fmt>，放书库目录）。
+    绝不修改/删除/覆盖正本；temp/preview 拒绝转换（400）；全程结构化错误。"""
+    fmt = (p.format or "").strip().lower().lstrip(".")
+    if fmt not in EXPORT_FORMATS:
+        return _export_fail(f"导出格式仅支持 {'/'.join(EXPORT_FORMATS)}",
+                            "unsupported_conversion", 400)
+    src = safe_book_path(p.name)
+    if not src.is_file():
+        return _export_fail("成品文件不存在", "unsupported_conversion", 404)
+    if not src.stem.endswith("_bilingual"):
+        return _export_fail("只支持导出双语正本（*_bilingual.*）；temp/preview 文件不可转换",
+                            "unsupported_conversion", 400)
+    src_fmt = src.suffix.lower().lstrip(".")
+    if fmt == src_fmt:
+        return _export_fail(f"正本本身就是 {fmt} 格式，无需导出",
+                            "unsupported_conversion", 400)
+    exe = shutil.which("ebook-convert")
+    if exe is None:
+        return _export_fail("未检测到 Calibre（ebook-convert）：请安装 Calibre 后重试",
+                            "calibre_missing")
+    target = src.with_suffix("." + fmt)
+    exports_dir = RUNS_DIR / "exports"
+    exports_dir.mkdir(parents=True, exist_ok=True)
+    log_path = exports_dir / f"{src.stem}.{fmt}.log"
+    started = time.time()
+    try:
+        proc = subprocess.run([exe, str(src), str(target)], capture_output=True,
+                              text=True, timeout=120, check=False)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            target.unlink(missing_ok=True)  # 清理半成品，正本不受影响
+        return _export_fail("转换超时（120s）：请重试或换一个格式", "conversion_failed",
+                            log_hint=str(log_path))
+    except OSError as exc:
+        return _export_fail(f"启动 ebook-convert 失败：{exc}", "conversion_failed",
+                            log_hint=str(log_path))
+    output = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+    try:
+        log_path.write_text(scrub_url_credentials(output)[-20000:], encoding="utf-8")
+    except OSError:
+        pass
+    if proc.returncode != 0 or not target.is_file():
+        with contextlib.suppress(OSError):
+            target.unlink(missing_ok=True)  # 清理半成品，正本不受影响
+        tail = scrub_url_credentials(output).strip().splitlines()
+        reason = (tail[-1] if tail else "").strip()[:200] or f"exit={proc.returncode}"
+        return _export_fail(f"转换失败：{reason}", "conversion_failed", log_hint=str(log_path))
+    return JSONResponse(status_code=200, content={
+        "ok": True, "name": target.name, "format": fmt,
+        "size": target.stat().st_size,
+        "duration_ms": int((time.time() - started) * 1000)})
+
+
+# ---------------- 版本快照 ----------------
+
+@app.get("/api/versions")
+async def versions(book: str = "") -> dict:
+    """版本快照列表（新→旧）；book=源书文件名时只看该书。"""
+    rows = load_versions_index()
+    name = Path(str(book or "")).name
+    if name:
+        key = version_key_for(Path(name).stem)
+        rows = [r for r in rows if r.get("book") == name or r.get("book_key") == key]
+    return {"versions": rows}
+
+
+@app.get("/api/versions/{version_id}/download")
+async def version_download(version_id: str) -> FileResponse:
+    """按索引解析可信路径下载版本副本；不接受任何用户提供的文件路径。"""
+    if "/" in version_id or "\\" in version_id or ".." in version_id or not version_id:
+        raise HTTPException(400, "非法的 version_id")
+    entry = next((r for r in load_versions_index()
+                  if r.get("version_id") == version_id), None)
+    if entry is None:
+        raise HTTPException(404, "版本不存在")
+    root = _versions_root().resolve()
+    path = (root / str(entry.get("book_key") or "") / str(entry.get("file_name") or "")).resolve()
+    if not path.is_relative_to(root) or not path.is_file():
+        raise HTTPException(404, "版本文件已不存在")
+    return FileResponse(path, filename=str(entry.get("file_name") or path.name))
+
+
+# ---------------- 成品位置（复制目录 / 本机打开） ----------------
+
+class RevealPayload(BaseModel):
+    kind: str = "translation"  # translation | doc
+    name: Optional[str] = None       # kind=translation：成品文件名
+    doc_id: Optional[str] = None     # kind=doc
+    fmt: Optional[str] = None        # kind=doc：epub / azw3 / mobi / txt
+
+
+@app.get("/api/outputs/location")
+async def outputs_location(kind: str = "translation", name: Optional[str] = None,
+                           doc_id: Optional[str] = None, fmt: Optional[str] = None) -> dict:
+    """按已知成品 ID（翻译：成品文件名；文档：doc_id + format）解析可信输出路径。
+    只返回目录供前端复制；是否允许“本机打开”由 local_open 策略给出。"""
+    resolved_kind, path = _resolve_output(kind, name, doc_id, fmt)
+    state = local_open_state()
+    return {
+        "ok": True, "kind": resolved_kind,
+        "name": path.name, "path": str(path), "dir": str(path.parent),
+        "local_open": state["enabled"], "local_open_reason": state["reason"],
+    }
+
+
+@app.post("/api/outputs/reveal")
+async def outputs_reveal(p: RevealPayload, request: Request) -> dict:
+    """在服务器本机打开成品所在文件夹（远程 / 容器部署禁用）。"""
+    _, path = _resolve_output(p.kind, p.name, p.doc_id, p.fmt)
+    state = local_open_state()
+    if not state["enabled"]:
+        raise HTTPException(403, state["reason"] or "本机打开已禁用")
+    if (request.client is None or request.client.host not in LOOPBACK_HOSTS
+            or request.url.hostname not in LOOPBACK_HOSTS
+            or request.headers.get("origin") not in (None, str(request.base_url).rstrip("/"))):
+        raise HTTPException(403, "只能从本机 WebUI 打开成品目录")
+    _open_folder(path)
+    return {"ok": True, "dir": str(path.parent), "path": str(path)}
 
 
 # ---------------- 缓存清理 ----------------
@@ -1303,8 +2703,10 @@ async def _doc_startup() -> None:
         info = await asyncio.get_running_loop().run_in_executor(None, DOCTASK.recover)
         if info.get("scanned"):
             print(f"[webui] 文档任务启动清扫：{info}")
+            LOG.info("doc startup recover %s", info)
     except Exception as exc:  # noqa: BLE001 - 清扫失败不能挡住服务启动
         print(f"[webui] 文档任务启动清扫失败：{exc}")
+        LOG.error("doc startup recover failed: %s", exc)
 
 
 # ---------------- 前端静态托管 ----------------
@@ -1332,5 +2734,28 @@ if __name__ == "__main__":
 ║   译书坊 · Bilingual Book Maker WebUI                ║
 ║   http://{HOST}:{PORT}                              ║
 ║   书库目录: {str(BOOKS_DIR)[:40]:<40} ║
+║   服务日志: {str(LOG_FILE)[:40]:<40} ║
 ╚══════════════════════════════════════════════════════╝""")
-    uvicorn.run(app, host=HOST, port=PORT, log_level="warning")
+    LOG.info("webui launching http://%s:%s log=%s", HOST, PORT, LOG_FILE)
+    uvicorn.run(app, host=HOST, port=PORT, log_level="warning", log_config={
+        "version": 1,
+        "disable_existing_loggers": False,
+        "formatters": {
+            "default": {"()": "uvicorn.logging.DefaultFormatter",
+                        "fmt": "%(asctime)s %(levelprefix)s %(message)s",
+                        "datefmt": "%Y-%m-%d %H:%M:%S"},
+        },
+        "handlers": {
+            "console": {"class": "logging.StreamHandler",
+                        "formatter": "default", "level": "WARNING"},
+            "file": {"class": "logging.handlers.RotatingFileHandler",
+                     "formatter": "default", "level": "INFO",
+                     "filename": str(LOG_FILE), "maxBytes": 1_000_000,
+                     "backupCount": 5, "encoding": "utf-8"},
+        },
+        "loggers": {
+            "uvicorn": {"handlers": ["console", "file"], "level": "WARNING",
+                        "propagate": False},
+            "uvicorn.error": {"level": "INFO"},
+        },
+    })

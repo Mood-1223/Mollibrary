@@ -35,7 +35,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 try:
-    from . import analyzer, correction, models, review_store, storage
+    from . import analyzer, correction, models, page_parsers, review_store, storage
     from .config import DocConfig, ProofreadConfig
     from .job_manager import DOCTASK, normalize_outputs
 except ImportError:  # 直接以脚本方式运行（python document_processing/api.py）
@@ -43,6 +43,7 @@ except ImportError:  # 直接以脚本方式运行（python document_processing/
     import config as dp_config  # type: ignore[no-redef]
     import correction  # type: ignore[no-redef]
     import models  # type: ignore[no-redef]
+    import page_parsers  # type: ignore[no-redef]
     import review_store  # type: ignore[no-redef]
     import storage  # type: ignore[no-redef]
     from config import DocConfig, ProofreadConfig  # type: ignore[no-redef]
@@ -71,6 +72,8 @@ _START_FIELDS = (
     "ocr_dpi", "chapters", "chapter_split_chars", "mode", "resume", "stage",
     "stitch_paragraphs", "remove_headers", "join_lines", "sample_chars",
     "min_header_footer_ratio", "proxy", "ebook_convert_cmd", "doc_root",
+    # ★ 解析器路由（additive；缺省即 DocConfig 默认值，旧客户端不传完全兼容）
+    "processing_profile", "parser_backend", "visual_mode",
 )
 
 
@@ -256,6 +259,10 @@ class DocStartPayload(BaseModel):
     join_lines: Optional[bool] = None
     sample_chars: Optional[int] = None
     min_header_footer_ratio: Optional[float] = None
+    # ★ 解析器路由（可选；auto/auto/ignore = 缺省，与旧行为兼容）
+    processing_profile: Optional[str] = None   # auto | text | layout | scan
+    parser_backend: Optional[str] = None       # auto | pymupdf4llm | docling | legacy
+    visual_mode: Optional[str] = None          # ignore | images | structured
     proofread: Optional[ProofreadPayload] = None
     proxy: Optional[str] = None
     ebook_convert_cmd: Optional[str] = None
@@ -335,6 +342,13 @@ async def doc_info() -> dict:
         api_base = dp_proofread.OLLAMA_DEFAULT_API_BASE
     except Exception:  # noqa: BLE001 - 层没交付也不能挡住 /info
         api_base = OLLAMA_API_BASE
+    # ★ 解析器路由能力（additive；find_spec 级探测，不 import 重包，/info 仍 <1s）
+    parsers = await _loop().run_in_executor(None, page_parsers.availability, cfg)
+    primary = (
+        "pymupdf4llm"
+        if parsers["pymupdf4llm"]["available"] and cfg.parser_backend in ("auto", "pymupdf4llm")
+        else "legacy"
+    )
     return {
         "ok": True,
         "version": caps.get("version"),
@@ -362,6 +376,40 @@ async def doc_info() -> dict:
         "ocr_langs": list(RAPIDOCR_LANGS),
         "tesseract_langs": list(TESSERACT_LANGS),
         "max_upload_mb": int(cfg.max_upload_mb),
+        # -- 解析器路由（新增，additive；上面既有键一律不动） -------------------
+        # 前端契约（DocumentProcessing.vue metaItems）：profiles/visual_modes 是
+        # 字符串数组即可；parsers 必须是**对象数组**（value/available/reason）。
+        "profiles": list(models.PROCESSING_PROFILES),
+        "processing_profiles": list(models.PROCESSING_PROFILES),
+        "parser_backends": list(models.PARSER_BACKENDS),
+        "visual_modes": list(models.VISUAL_MODES),
+        "parser_defaults": {
+            "processing_profile": DocConfig().processing_profile,
+            "parser_backend": DocConfig().parser_backend,
+            "visual_mode": DocConfig().visual_mode,
+        },
+        # ★ ocr 是 OCR 阶段的引擎能力，不是 parser_backend 选项 —— 绝不进
+        #   parsers 列表（可选值只认 models.PARSER_BACKENDS，前端下拉同口径）。
+        "parsers": [
+            {"value": name, **info}
+            for name, info in parsers.items()
+            if name in models.PARSER_BACKENDS
+        ],
+        "effective_routing": {
+            "processing_profile": cfg.processing_profile,
+            "parser_backend": cfg.parser_backend,
+            "visual_mode": cfg.visual_mode,
+            "primary_text_parser": primary,
+            "docling_fallback": bool(
+                parsers["docling"]["available"]
+                and (cfg.parser_backend == "docling"
+                     or (cfg.parser_backend == "auto"
+                         and (cfg.processing_profile in ("auto", "layout")
+                              or cfg.visual_mode == "structured")))),
+            "ocr_scope": ("all_no_text_pages" if cfg.processing_profile == "scan"
+                          else "text_layer_only" if cfg.processing_profile == "text"
+                          else "scanned_and_mixed"),
+        },
         "proofread": {
             "backends": list(getattr(dp_config, "_PROOFREAD_BACKENDS", ("ollama", "api"))),
             "default_backend": pcfg.backend,
@@ -369,6 +417,48 @@ async def doc_info() -> dict:
             "default_model": default_model,
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# GET /api/doc/parse_info —— extract 阶段解析器路由报告（additive）
+# ---------------------------------------------------------------------------
+
+def _parse_info_sync(doc_id: str) -> dict:
+    """从 ``run.jsonl`` 里找**最近一次**解析器路由报告（extract 阶段产出，
+    以附加键 ``parse`` 挂在 result 事件上）。没有历史时 ``report=None``（200）。"""
+    cfg = DocConfig()
+    cfg.doc_id = doc_id
+    path = cfg.run_log_path()
+    if not path.is_file():
+        return {"doc_id": doc_id, "report": None,
+                "message": "该文档尚无解析记录（未运行过 extract 阶段）"}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            raw = fh.read().splitlines()
+    except OSError as exc:
+        raise HTTPException(500, f"解析记录读取失败：{exc}")
+    for line in reversed(raw):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            d = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(d, dict):
+            continue
+        if isinstance(d.get("parse"), dict):      # result 事件的附加键
+            return {"doc_id": doc_id, "report": d["parse"]}
+        if d.get("event") == "parse":             # 预留：未来独立事件名
+            return {"doc_id": doc_id, "report": d}
+    return {"doc_id": doc_id, "report": None,
+            "message": "运行记录中没有解析报告（旧版本运行或未到 extract 阶段）"}
+
+
+@router.get("/api/doc/parse_info")
+async def doc_parse_info(id: Optional[str] = None) -> dict:  # noqa: A002 - 契约用 id
+    doc_id = _resolve_id(id)
+    return await _loop().run_in_executor(None, _parse_info_sync, doc_id)
 
 
 # ---------------------------------------------------------------------------
@@ -660,7 +750,8 @@ def _cfg_for_resume(conn, doc_id: str) -> tuple[DocConfig, Optional[str]]:
     for key in ("formats", "ocr", "ocr_lang", "tesseract_lang", "ocr_dpi", "chapters",
                 "chapter_split_chars", "mode", "sample_chars", "min_header_footer_ratio",
                 "stitch_paragraphs", "remove_headers", "join_lines", "proxy",
-                "ebook_convert_cmd", "title", "author", "language"):
+                "ebook_convert_cmd", "title", "author", "language",
+                "processing_profile", "parser_backend", "visual_mode"):
         if merged.get(key) is not None:
             setattr(cfg, key, merged[key])
     pr = dict(dataclasses.asdict(ProofreadConfig()))
@@ -733,16 +824,57 @@ async def build_document(p: BuildPayload) -> dict:
 # 状态 / 停止 / 日志 / SSE
 # ---------------------------------------------------------------------------
 
+def _parser_status_fields(doc_id: str) -> dict:
+    """状态路由的**附加键**（前端 DocumentProcessing.vue 的解析条消费）：
+    ``processing_profile`` / ``parser_route`` / ``text_coverage`` / ``exceptions``。
+    数据源 = 该文档最近一次 parse 解析报告（run.jsonl）；没有历史就不加键 ——
+    前端对缺键整段隐藏（「旧后端不返回时整段隐藏」的双向兼容）。
+    注意：这是**路由层**合并，``job_manager.status()`` 的固定形状不动。"""
+    try:
+        info = _parse_info_sync(doc_id)
+    except HTTPException:
+        return {}
+    report = info.get("report")
+    if not isinstance(report, dict):
+        return {}
+    counts = report.get("counts") or {}
+    text_backends = [b for b in ("pymupdf4llm", "docling", "legacy") if counts.get(b)]
+    out: dict[str, Any] = {}
+    if report.get("processing_profile"):
+        out["processing_profile"] = report["processing_profile"]
+    if text_backends:
+        out["parser_route"] = max(text_backends, key=lambda b: counts[b])
+    cov = report.get("coverage")
+    if isinstance(cov, (int, float)) and 0.0 <= float(cov) <= 1.0:
+        out["text_coverage"] = cov
+    anomalies = report.get("anomalies") or []
+    if anomalies:
+        out["exceptions"] = anomalies
+    return out
+
+
 @router.get("/api/doc/status")
 async def doc_status(id: Optional[str] = None) -> dict:  # noqa: A002 - 契约用 id
-    """当前活动任务；带 ``id`` 时内存优先、无历史则用 DB 行合成。"""
+    """当前活动任务；带 ``id`` 时内存优先、无历史则用 DB 行合成。
+
+    ★ additive：响应在固定形状之上**追加**解析路由字段（见
+    :func:`_parser_status_fields`）——``job_manager.status()`` 本身不变。
+    """
     if not id:
-        return DOCTASK.status()
-    doc_id = _safe_doc_id(id)
-    snap = DOCTASK.snapshot_for(doc_id)
-    if snap is not None:
-        return snap
-    return await _loop().run_in_executor(None, DOCTASK.status_for, doc_id)
+        payload = DOCTASK.status()
+        doc_id = DOCTASK.doc_id
+    else:
+        doc_id = _safe_doc_id(id)
+        snap = DOCTASK.snapshot_for(doc_id)
+        if snap is not None:
+            payload = snap
+        else:
+            payload = await _loop().run_in_executor(None, DOCTASK.status_for, doc_id)
+    if doc_id and isinstance(payload, dict):
+        extra = await _loop().run_in_executor(None, _parser_status_fields, str(doc_id))
+        if extra:
+            payload = {**payload, **extra}
+    return payload
 
 
 @router.post("/api/doc/stop")

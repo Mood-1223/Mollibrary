@@ -24,6 +24,7 @@ class TXTBookLoader(BaseBookLoader):
         translation_first=False,
         translation_profile="standard",
         max_segment_chars=320,
+        source_language=None,
     ) -> None:
         self.txt_name = txt_name
         self.translate_model = model(
@@ -32,6 +33,7 @@ class TXTBookLoader(BaseBookLoader):
             api_base=model_api_base,
             temperature=temperature,
             translation_profile=translation_profile,
+            source_language=source_language,
             **prompt_config_to_kwargs(prompt_config),
         )
         self.is_test = is_test

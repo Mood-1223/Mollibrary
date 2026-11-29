@@ -40,7 +40,8 @@ from typing import Any, Iterator, Optional
 
 try:
     from . import (analyzer, cover, ebook_builder, extractor, header_footer,
-                   layout_analyzer, models, reading_order, storage)
+                   layout_analyzer, models, page_parsers, parser_router,
+                   reading_order, storage)
     from .config import DocConfig
 except ImportError:  # 直接以脚本方式运行（python document_processing/pipeline.py）
     import analyzer  # type: ignore[no-redef]
@@ -50,6 +51,8 @@ except ImportError:  # 直接以脚本方式运行（python document_processing/
     import header_footer  # type: ignore[no-redef]
     import layout_analyzer  # type: ignore[no-redef]
     import models  # type: ignore[no-redef]
+    import page_parsers  # type: ignore[no-redef]
+    import parser_router  # type: ignore[no-redef]
     import reading_order  # type: ignore[no-redef]
     import storage  # type: ignore[no-redef]
     from config import DocConfig  # type: ignore[no-redef]
@@ -133,9 +136,12 @@ def lazy_layer(name: str) -> Optional[Any]:
 #: 否则那一轮「不用做/做不了」的 skip 会永久毒化后续运行。
 _SCOPE_KEYS: dict[str, tuple[str, ...]] = {
     "analyze": ("sample_chars",),
-    "extract": ("sample_chars",),
+    # ★ 解析器路由改变了 extract/ocr 的产物与目标集合：profile/backend/visual 变了
+    #   必须重跑对应阶段，否则旧路由的「跳过」会永久毒化后续运行。
+    "extract": ("sample_chars", "processing_profile", "parser_backend", "visual_mode"),
     "layout": (),
-    "ocr": ("ocr", "ocr_dpi", "ocr_lang", "tesseract_lang", "tesseract_cmd"),
+    "ocr": ("ocr", "ocr_dpi", "ocr_lang", "tesseract_lang", "tesseract_cmd",
+            "processing_profile"),
     # ★ R17 让 order 阶段的产物也依赖 cfg.ocr：force 时要把文字层块标成 superseded。
     #   不把 "ocr" 纳进指纹，`--ocr off` 首轮落的 order.done 会让之后 `--ocr force`
     #   永久跳过打标 → 文字层与 OCR 两套正文同时进 EPUB（成对重复）。
@@ -265,6 +271,8 @@ class _Runner:
         # 内存缓存：analyze 的 PageInfo、layout 的 LayoutInfo（都不落库，很便宜）
         self.page_infos: dict[int, models.PageInfo] = {}
         self.layouts: dict[int, Any] = {}
+        #: extract 阶段的解析器路由报告（parse 事件；run.jsonl / parse_info API 消费）
+        self.parse_report: Optional[dict] = None
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -576,7 +584,9 @@ class _Runner:
         if cfg.from_review and stage not in ("epub", "convert", "qc"):
             return "--from-review 只用库中已分析/已校正的数据建书"
         if stage == "ocr":
-            if cfg.ocr == "off":
+            if cfg.processing_profile == "text":
+                return "processing_profile=text（只取文字层，OCR 阶段不适用）"
+            if cfg.ocr == "off" and cfg.processing_profile != "scan":
                 return "--ocr off"
             return None
         if stage == "proofread" and not cfg.proofread.enabled:
@@ -605,7 +615,9 @@ class _Runner:
         if stage == "ocr":
             if self.cfg.ocr == "force":
                 return len(pages)
-            return sum(1 for p in pages if p.page_kind in ("scanned", "mixed"))
+            targets, _ = parser_router.ParserRouter(self.cfg).route_ocr_targets(
+                pages, self.cfg.ocr)
+            return len(targets)
         if stage in ("layout", "order"):
             return len(pages)
         return None
@@ -660,10 +672,25 @@ class _Runner:
     # -- stage: extract -----------------------------------------------------
 
     def _st_extract(self) -> None:
+        """文字层提取 —— 现在带**页级解析器路由**（parser_router）。
+
+        * 路由只吃 analyzer 信号（page_kind/has_images/历史 order_confidence）。
+        * pymupdf4llm 是可靠文字层页的**选中后端**：与原生文字层做双向覆盖率
+          校验，clean ⇒ 给规范化原生块打溯源/置信度标注（逐字符 = 文件文字层，
+          几何/阅读顺序不变 —— 既有契约测试钉死了这个等价性）；不干净 ⇒ 原生块
+          不打标 + anomaly。显式 parser_backend=pymupdf4llm/docling 才整体采用
+          解析器块（同样要先过覆盖率校验）。
+        * docling 缺席 → 降级 + anomaly，绝不因此失败（任务口径）。
+        * 降级只产生警告，**永不**置 awaiting_review / 暂停（auto 档口径）。
+        """
         pdf = self._source_pdf()
         pages = self._pages()
+        cfg = self.cfg
         targets = [p for p in pages if p.page_kind in ("text", "mixed")]
         skipped = 0
+        resumed = 0
+        ocr_routed = 0
+        profile_anomalies: list[dict] = []
         for p in pages:
             if p.page_kind in ("text", "mixed"):
                 continue
@@ -671,10 +698,172 @@ class _Runner:
             storage.upsert_page_state(self.conn, self.doc_id, p.page_number,
                                       extract_state="skipped")
             skipped += 1
+            if p.page_kind == "scanned":
+                if cfg.processing_profile == "text":
+                    profile_anomalies.append(page_parsers.make_anomaly(
+                        p.page_number, "profile_text_omits_scanned_page",
+                        severity="warning", chosen_backend="none",
+                        suggested_action="该页是扫描页，processing_profile=text 不做 OCR；"
+                                         "如需识别请改用 auto/scan 档"))
+                else:
+                    ocr_routed += 1    # scanned 页交给现有 OCR 阶段
+            elif (p.page_kind == "empty" and p.has_images
+                  and cfg.processing_profile == "scan"):
+                ocr_routed += 1        # scan 档：带图空页也纳入 OCR 目标
+
+        # ★ 页级断点：extract_state=done 的页**不重复提取**。文字层块按
+        #   INSERT OR IGNORE 落库、块 id 与解析器产物一一对应 —— 换解析器重跑
+        #   时强行重插会得到「两套块并存」（新 id 不冲突、旧 id 不重算 → 正文翻倍）。
+        #   已提取过的页视作完成，与 OCR 阶段的页级断点同一口径。
+        pending: list[models.PageInfo] = []
+        for p in targets:
+            state = storage.get_page_state(self.conn, self.doc_id, p.page_number) or {}
+            if state.get("extract_state") == "done":
+                resumed += 1
+                models.emit_page(p.page_number, "extract_skipped",
+                                 blocks=int(state.get("block_count") or 0),
+                                 chars=int(state.get("char_count") or 0))
+                continue
+            pending.append(p)
+
+        router = parser_router.ParserRouter(cfg, page_parsers.availability(cfg))
+        decisions = {p.page_number: router.route_extract_page(p) for p in pending}
+        primary = [p.page_number for p in pending
+                   if decisions[p.page_number].backend == "pymupdf4llm"]
+        docling_pages = [p for p in pending
+                         if decisions[p.page_number].backend == "docling"]
+        if docling_pages:
+            models.emit_log(
+                f"{len(docling_pages)} 页路由到 docling（本地结构化解析，逐页执行）", "info")
+
+        native_cache: dict[int, list] = {}
+
+        def _native_blocks(pn: int) -> list:
+            got = native_cache.get(pn)
+            if got is None:
+                got = extractor.extract_page_blocks(pdf, pn)
+                native_cache[pn] = got
+            return got
+
+        parser_pages: dict[int, Any] = {}
+        if primary:
+            with analyzer.document(pdf) as doc:
+                native_texts = {}
+                for pn in primary:
+                    try:
+                        native_texts[pn] = doc[pn].get_text("text") or ""
+                    except Exception as exc:  # noqa: BLE001 - 坏页基准为空 → 必然回退
+                        models.emit_log(f"第 {pn + 1} 页原生文字层读取失败：{exc}", "warn")
+                        native_texts[pn] = ""
+            parser_pages = page_parsers.parse_pages_with_pymupdf4llm(pdf, primary, native_texts)
+
+        counts: dict[str, int] = {}
+        fallbacks: list[dict] = []
+        anomalies: list[dict] = list(profile_anomalies)
+        report_warnings: list[str] = []
+        visual_pages: dict[int, int] = {}
+        coverage_samples: list[float] = []   # 每页文字覆盖（原生路径 = 1.0，精确）
+        record_visual = cfg.visual_mode in ("images", "structured")
+
         total = len(targets)
+        pending_set = {p.page_number for p in pending}
         added = 0
         for i, p in enumerate(targets, start=1):
-            blocks = extractor.extract_page_blocks(pdf, p.page_number)
+            if p.page_number not in pending_set:
+                models.emit_progress("extract", i, total, msg=f"第 {p.page_number + 1} 页（已完成）")
+                continue
+            decision = decisions[p.page_number]
+            used = decision.backend
+            confidence = 1.0
+            blocks: list = []
+            try:
+                if decision.backend == "pymupdf4llm":
+                    native = _native_blocks(p.page_number)
+                    pp = parser_pages.get(p.page_number)
+                    if pp is not None and pp.clean:
+                        # ★ auto 档：规范化产物仍是**原生文字层块**（逐字符 = 文件里的
+                        #   文字层，几何/阅读顺序不变），pymupdf4llm 以「选中后端」身份
+                        #   提供路由判定 + 校验 + 溯源/置信度标注。只有**显式**
+                        #   parser_backend=pymupdf4llm 才整体采用解析器块。
+                        if cfg.parser_backend == "pymupdf4llm":
+                            blocks = pp.blocks
+                        else:
+                            blocks = native
+                            for b in blocks:
+                                b.parser = "pymupdf4llm"
+                                b.parser_confidence = pp.confidence
+                        used = "pymupdf4llm"
+                        confidence = float(pp.confidence or 1.0)
+                        if pp.coverage is not None:
+                            coverage_samples.append(float(pp.coverage))
+                    else:  # 映射不干净/解析失败 → 整页保留原生块（不打溯源标）
+                        blocks = native
+                        used = "legacy"
+                        reason = (pp.warnings[0] if pp and pp.warnings
+                                  else "pymupdf4llm 不可用")
+                        fallbacks.append({"page": p.page_number, "from": "pymupdf4llm",
+                                          "to": "legacy", "reason": reason})
+                        anomalies.append(page_parsers.make_anomaly(
+                            p.page_number,
+                            "pymupdf4llm_mapping_unclean"
+                            if pp is not None and pp.coverage is not None and pp.blocks
+                            else "pymupdf4llm_failed",
+                            chosen_backend="legacy",
+                            confidence=(pp.coverage if pp is not None else None),
+                            suggested_action="已整页回退原生文字层块（几何/阅读顺序保留）；"
+                                             "原文与阅读顺序不受影响"))
+                elif decision.backend == "docling":
+                    native = _native_blocks(p.page_number)
+                    pp = page_parsers.parse_page_with_docling(
+                        pdf, p.page_number, page_height_hint=float(p.height or 0.0))
+                    if pp.clean:
+                        if cfg.parser_backend == "docling":
+                            blocks = pp.blocks        # 显式点名：整体采用结构化块
+                        else:                          # auto/layout/structured：标注原生块
+                            blocks = native
+                            for b in blocks:
+                                b.parser = "docling"
+                                b.parser_confidence = pp.confidence
+                        used = "docling"
+                        confidence = float(pp.confidence or 1.0)
+                        if pp.coverage is not None:
+                            coverage_samples.append(float(pp.coverage))
+                    else:
+                        blocks = native
+                        used = "legacy"
+                        fallbacks.append({"page": p.page_number, "from": "docling",
+                                          "to": "legacy",
+                                          "reason": pp.warnings[0] if pp.warnings else "docling 解析不干净"})
+                        anomalies.append(page_parsers.make_anomaly(
+                            p.page_number, "docling_parse_degraded",
+                            chosen_backend="legacy",
+                            confidence=(pp.coverage if pp is not None else None),
+                            suggested_action="docling 结果未通过文字保真校验，已回退原生块"))
+                else:
+                    blocks = _native_blocks(p.page_number)
+                if used == "legacy":
+                    coverage_samples.append(1.0)   # 原生文字层是精确基准
+                if decision.degraded:
+                    if decision.wanted_backend == "docling":
+                        anomalies.append(page_parsers.make_anomaly(
+                            p.page_number, "docling_unavailable_degrade",
+                            chosen_backend=used,
+                            suggested_action=router.docling_unavailable_reason()))
+                    else:  # auto 档 pymupdf4llm 缺席 → 原生路径是正常基线，info 即可
+                        anomalies.append(page_parsers.make_anomaly(
+                            p.page_number, "pymupdf4llm_unavailable_native_used",
+                            severity="info", chosen_backend="legacy",
+                            suggested_action="安装 pymupdf4llm（pip install -r requirements-pdf.txt）"
+                                             "后 auto 档将优先使用它解析可靠文字层页"))
+            except Exception as exc:  # noqa: BLE001 - 单页失败不拖垮整本书
+                blocks = []
+                used = "legacy"
+                anomalies.append(page_parsers.make_anomaly(
+                    p.page_number, "extract_failed", severity="error",
+                    chosen_backend="none",
+                    suggested_action=f"该页提取异常已跳过：{exc}；可用校正/重跑补齐"))
+                models.emit_log(f"第 {p.page_number + 1} 页提取失败（保留其余页面）：{exc}", "warn")
+            counts[used] = counts.get(used, 0) + 1
             added += storage.insert_blocks(self.conn, blocks, self.doc_id)
             # char_count 的定义全书统一为「库里这一页块文本长度之和」——OCR 页只有
             # 这个口径，混用两种口径会让 QC 的每页字符数统计失真（见交付说明 CCR）
@@ -686,8 +875,56 @@ class _Runner:
                 block_count=len(blocks))
             models.emit_progress("extract", i, total, msg=f"第 {p.page_number + 1} 页")
             models.emit_page(p.page_number, "extracted", blocks=len(blocks),
-                             confidence=1.0, chars=chars)
-        models.emit_log(f"文字层提取完成：{total} 页（新增 {added} 块，跳过 {skipped} 页）", "info")
+                             confidence=round(float(confidence), 4), chars=chars)
+            native_cache.pop(p.page_number, None)  # 已落库，释放内存
+
+        # ★ 解析报告：一次运行一个 parse 事件（run.jsonl + /api/doc/parse_info）
+        if record_visual:
+            # visual_mode=images/structured：只**如实登记**图像区域数量
+            # （pipeline 支持的披露面）；不造任何视觉文本块（truthful 口径）
+            try:
+                with analyzer.document(pdf) as doc:
+                    for p in targets:
+                        try:
+                            rects = extractor.page_image_rects(doc[p.page_number])
+                        except Exception:  # noqa: BLE001 - 披露是尽力而为
+                            continue
+                        if rects:
+                            visual_pages[p.page_number] = len(rects)
+            except Exception as exc:  # noqa: BLE001
+                models.emit_log(f"visual_mode 图像登记失败（不影响正文）：{exc}", "warn")
+        counts["ocr_routed"] = ocr_routed
+        counts["skipped_no_text"] = skipped
+        counts["resumed"] = resumed
+        coverage_avg = (round(sum(coverage_samples) / len(coverage_samples), 4)
+                        if coverage_samples else None)
+        report: dict[str, Any] = {
+            "processing_profile": cfg.processing_profile,
+            "parser_backend": cfg.parser_backend,
+            "visual_mode": cfg.visual_mode,
+            "coverage": coverage_avg,
+            "counts": counts,
+            "fallbacks": fallbacks[:100],
+            "warnings": report_warnings[:100],
+            "anomalies": anomalies[:500],
+        }
+        if record_visual:
+            report["visual"] = {
+                "mode": cfg.visual_mode,
+                "pages_with_images": len(visual_pages),
+                "image_regions": int(sum(visual_pages.values())),
+            }
+        self.parse_report = report
+        # ★ 协议纪律：事件名集合是冻结契约（现有测试/消费者按白名单解析），
+        #   解析报告以**附加键**挂到 result 事件上（job_manager 只读 outputs，不冲突）。
+        routed_summary = {k: v for k, v in sorted(counts.items()) if v}
+        models.emit_log(f"文字层提取完成：{total} 页（新增 {added} 块，断点续用 {resumed} 页，"
+                        f"跳过 {skipped} 页，OCR 路由 {ocr_routed} 页）"
+                        f"——解析器用量 {json.dumps(routed_summary, ensure_ascii=False)}",
+                        "info")
+        if fallbacks:
+            self._warn(f"{len(fallbacks)} 页解析降级回退原生文字层块"
+                       f"（映射不干净或解析器不可用；原文完整保留）")
 
     # -- stage: layout ------------------------------------------------------
 
@@ -715,8 +952,16 @@ class _Runner:
                             "有文字层的页面不受影响", "warn")
             return DEFERRED
         pdf = self._source_pdf()
+        engine_cfg = cfg
+        if cfg.processing_profile == "scan" and cfg.ocr == "off":
+            # scan 档口径：「这是扫描件，要走现有 OCR」——显式覆盖 --ocr off
+            # （只改引擎选择，不改任何缓存/断点键；用户可见的警告必须给出）
+            models.emit_log("processing_profile=scan：忽略 --ocr off，"
+                            "按 auto 引擎识别无文字层页面", "warn")
+            engine_cfg = type("_EngineCfgShim", (), {
+                "ocr": "auto", "tesseract_cmd": cfg.tesseract_cmd})()
         try:
-            engine = ocr_engine.get_engine(cfg)
+            engine = ocr_engine.get_engine(engine_cfg)
         except (ImportError, RuntimeError, AttributeError) as exc:
             models.emit_log(f"OCR 引擎不可用，已跳过 OCR 阶段：{exc}", "warn")
             return DEFERRED
@@ -738,7 +983,10 @@ class _Runner:
         if cfg.ocr == "force":
             targets = pages
         else:
-            targets = [p for p in pages if p.page_kind in ("scanned", "mixed")]
+            # 页级路由（parser_router）：auto 档 OCR 只用于 scanned/no-text 页；
+            # scan 档把带图空页也纳入目标。
+            targets, _target_reason = parser_router.ParserRouter(cfg).route_ocr_targets(
+                pages, cfg.ocr)
         total = len(targets)
         name = str(getattr(engine, "name", "") or "")
         # rapidocr 用「chinese+english」这类语言名；tesseract 与 fitz 的
@@ -1056,6 +1304,13 @@ class _Runner:
 
     # -- halting / finishing ------------------------------------------------
 
+    def _emit_result_event(self) -> None:
+        """result 事件（解析报告存在时作为附加键 ``parse`` 挂载）。"""
+        if self.parse_report is not None:
+            models.emit_result(self._outputs_payload(), parse=self.parse_report)
+        else:
+            models.emit_result(self._outputs_payload())
+
     def _halt_for_review(self) -> int:
         flagged = storage.list_page_states(self.conn, self.doc_id,
                                            filter="needs_review", limit=None)
@@ -1064,7 +1319,7 @@ class _Runner:
             "（或 WebUI 的「导出」按钮）", pages_flagged=len(flagged))
         storage.set_document_state(self.conn, self.doc_id, "awaiting_review",
                                    stage="chapters")
-        models.emit_result(self._outputs_payload())
+        self._emit_result_event()
         self._close_job(0, "awaiting_review")
         return 0
 
@@ -1086,7 +1341,7 @@ class _Runner:
         state = "completed_with_warnings" if self.warnings else "completed"
         storage.set_document_state(self.conn, self.doc_id, state,
                                    stage=cfg.stage if cfg.stage else "qc")
-        models.emit_result(outputs)
+        self._emit_result_event()
         if not outputs:
             models.emit_log("本次运行没有产出任何文件", "error")
             self._close_job(2, state)

@@ -29,6 +29,7 @@ class SRTBookLoader(BaseBookLoader):
         translation_first=False,
         translation_profile="standard",
         max_segment_chars=320,
+        source_language=None,
     ) -> None:
         self.srt_name = srt_name
         self.translate_model = model(
@@ -37,6 +38,7 @@ class SRTBookLoader(BaseBookLoader):
             api_base=model_api_base,
             temperature=temperature,
             translation_profile=translation_profile,
+            source_language=source_language,
             **prompt_config_to_kwargs(
                 {
                     "system": "You are a srt subtitle file translator.",

@@ -6,6 +6,30 @@ from copy import copy
 logging.basicConfig(level=logging.WARNING)
 logger = logging.getLogger(__name__)
 
+BILINGUAL_SOURCE_CLASS = "bilingual-source"
+BILINGUAL_TRANSLATION_CLASS = "bilingual-translation"
+BILINGUAL_CSS_FILE_NAME = "style/bilingual.css"
+
+BILINGUAL_CSS = """\
+.bilingual-source {
+  display: block;
+  margin: 0.8em 0 0.2em;
+}
+.bilingual-translation {
+  display: block;
+  color: #555;
+  font-size: 0.75em;
+  font-style: italic;
+  margin: 0 0 1em;
+}
+.bilingual-source > p,
+.bilingual-translation > p {
+  margin: 0;
+  padding: 0;
+  text-indent: 0;
+}
+"""
+
 
 class EPUBBookLoaderHelper:
     def __init__(
@@ -22,6 +46,15 @@ class EPUBBookLoaderHelper:
         self.context_flag = context_flag
         self.translation_first = translation_first
 
+    @staticmethod
+    def _make_wrapper(p, class_name):
+        """A display-block container div carrying the named layout class."""
+        wrapper = copy(p)
+        wrapper.name = "div"
+        wrapper.attrs = {"class": [class_name]}
+        wrapper.clear()
+        return wrapper
+
     def insert_trans(self, p, text, translation_style="", single_translate=False):
         if text is None:
             text = ""
@@ -33,15 +66,29 @@ class EPUBBookLoaderHelper:
         new_p = copy(p)
         new_p.string = text
         if translation_style != "":
+            # legacy --translation_style mode: inline style marker, no wrapper
             new_p["style"] = translation_style
-        # translation_first puts the translation before the original;
-        # single_translate extracts the original anyway, so order is moot there
-        if self.translation_first and not single_translate:
-            p.insert_before(new_p)
-        else:
-            p.insert_after(new_p)
+            if self.translation_first and not single_translate:
+                p.insert_before(new_p)
+            else:
+                p.insert_after(new_p)
+            if single_translate:
+                p.extract()
+            return
         if single_translate:
+            # the translation IS the whole book: keep it plain, no bilingual wrapper
+            p.insert_before(new_p)
             p.extract()
+            return
+        translation_box = self._make_wrapper(p, BILINGUAL_TRANSLATION_CLASS)
+        translation_box.append(new_p)
+        source_box = self._make_wrapper(p, BILINGUAL_SOURCE_CLASS)
+        p.replace_with(source_box)
+        source_box.append(p)
+        if self.translation_first:
+            source_box.insert_before(translation_box)
+        else:
+            source_box.insert_after(translation_box)
 
     def insert_segment_pairs(
         self,
@@ -63,15 +110,30 @@ class EPUBBookLoaderHelper:
             translated_p.string = translated
             if translation_style:
                 translated_p["style"] = translation_style
+                if single_translate:
+                    p.insert_before(translated_p)
+                elif self.translation_first:
+                    p.insert_before(translated_p)
+                    translated_p.insert_after(source_p)
+                else:
+                    p.insert_before(source_p)
+                    source_p.insert_after(translated_p)
+                continue
 
             if single_translate:
                 p.insert_before(translated_p)
-            elif self.translation_first:
-                p.insert_before(translated_p)
-                translated_p.insert_after(source_p)
+                continue
+
+            source_box = self._make_wrapper(p, BILINGUAL_SOURCE_CLASS)
+            source_box.append(source_p)
+            translation_box = self._make_wrapper(p, BILINGUAL_TRANSLATION_CLASS)
+            translation_box.append(translated_p)
+            if self.translation_first:
+                p.insert_before(translation_box)
+                translation_box.insert_after(source_box)
             else:
-                p.insert_before(source_p)
-                source_p.insert_after(translated_p)
+                p.insert_before(source_box)
+                source_box.insert_after(translation_box)
         p.extract()
 
     @backoff.on_exception(
