@@ -10,8 +10,22 @@ async function req(path, opts = {}) {
   })
   if (!res.ok) {
     let msg = `${res.status} ${res.statusText}`
-    try { msg = (await res.json()).detail || msg } catch { /* noop */ }
-    throw new Error(msg)
+    const err = new Error(msg)
+    try {
+      const body = await res.json()
+      if (typeof body?.detail === 'string') {
+        // FastAPI HTTPException 风格：{detail: "..."}
+        msg = body.detail
+      } else if (body?.error) {
+        // 平铺错误体：{ok:false, error, cause, log_hint}（如 /api/outputs/export）
+        msg = body.error
+        err.ok = false
+        if (body.cause != null) err.cause = body.cause
+        if (body.log_hint != null) err.log_hint = body.log_hint
+      }
+    } catch { /* 非 JSON 错误体，维持状态码文案 */ }
+    err.message = msg
+    throw err
   }
   return res.headers.get('content-type')?.includes('json') ? res.json() : res.text()
 }
@@ -49,13 +63,44 @@ export const api = {
   taskLogs: (limit = 400) => req(`/task/logs?limit=${limit}`),
   taskHistory: () => req('/task/history'),
 
+  // ---- 任务运行记录（run_id 体系）：列表 / 详情 / 运行日志 ----
+  taskRuns: (limit = 50) => req(`/task/runs?limit=${limit}`),
+  taskRun: (runId) => req(`/task/runs/${encodeURIComponent(runId)}`),
+  // 运行日志：download=0 返回纯文本；download=1 由浏览器触发下载（Content-Disposition）
+  taskRunLog: (runId) => req(`/task/runs/${encodeURIComponent(runId)}/log?download=0`),
+  taskRunLogUrl: (runId, download = false) =>
+    `${BASE}/task/runs/${encodeURIComponent(runId)}/log?download=${download ? 1 : 0}`,
+
+  // ---- 版本快照（每成功一次运行归档一份正本） ----
+  versions: (book) => req(`/versions?book=${encodeURIComponent(book)}`),
+  versionDownloadUrl: (versionId) => `${BASE}/versions/${encodeURIComponent(versionId)}/download`,
+
   schedule: () => req('/schedule'),
   saveSchedule: (s) => req('/schedule', { method: 'PUT', body: s }),
 
   testConnection: (p) => req('/test_connection', { method: 'POST', body: p }),
-  fetchModels: (api_base, api_key) => req('/models/fetch', { method: 'POST', body: { api_base, api_key } }),
+  verifyModel: (p) => req('/model/verify', { method: 'POST', body: p }),
+  // api_style：openai / anthropic —— anthropic 兼容端点也能拉模型列表
+  fetchModels: (api_base, api_key, api_style) => req('/models/fetch', {
+    method: 'POST',
+    body: { api_base, api_key, ...(api_style && api_style !== 'auto' ? { api_style } : {}) },
+  }),
   outputs: () => req('/outputs'),
   downloadUrl: (name) => `${BASE}/download?name=${encodeURIComponent(name)}`,
+
+  // ---- 成品转换导出（ebook-convert；只生成旁支文件，绝不动双语正本） ----
+  exportOutput: (name, format) => req('/outputs/export', { method: 'POST', body: { name, format } }),
+
+  // 成品位置：复制目录 / 本机打开所在文件夹（后端只按已知成品 ID 解析可信路径）
+  outputLocation: (params) => {
+    const q = new URLSearchParams()
+    if (params.kind) q.set('kind', params.kind)
+    if (params.name) q.set('name', params.name)
+    if (params.doc_id) q.set('doc_id', params.doc_id)
+    if (params.fmt) q.set('fmt', params.fmt)
+    return req(`/outputs/location?${q.toString()}`)
+  },
+  revealOutput: (params) => req('/outputs/reveal', { method: 'POST', body: params }),
 
   cache: () => req('/cache'),
   clearCache: (params) => req(

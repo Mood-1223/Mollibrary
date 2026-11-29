@@ -5,23 +5,35 @@
   1. 探测合适的 Python 解释器（3.10 / 3.11 / 3.12）
   2. 创建项目内虚拟环境 .venv
   3. 安装主依赖（requirements.txt）+ WebUI 依赖（webui/requirements-webui.txt）
-  4. 预检端口，然后拉起 webui/server.py
+  4. 可选：配置并拉起本地翻译模型（webui/local_llm/，llama.cpp + Hy-MT2-1.8B）
+  5. 预检端口，然后拉起 webui/server.py
 
 仅依赖 Python 标准库，自身可在任意 Python（含 3.13）上运行。
 供 webui/start_webui.sh 与 webui/start_webui.bat 调用。
 
 用法：
   python bootstrap.py                 正常启动（自动配置环境）
-  python bootstrap.py --check         只诊断，不做修改
+  python bootstrap.py --check         只诊断，不做任何修改
   python bootstrap.py --reinstall     强制重装依赖
   python bootstrap.py --recreate-venv 重建 .venv
   python bootstrap.py --python <path> 指定解释器
+  python bootstrap.py --configure-local      交互式重新配置本地模型
+  python bootstrap.py --local auto|cpu|gpu:N|skip   非交互指定本地模型模式
+  python bootstrap.py --stop-local           停止本启动器拉起的 llama-server
+
+本地模型阶段：交互终端首次运行时询问是否配置；非交互环境不阻塞、直接跳过。
+配置/启动失败只告警，WebUI 照常使用此前外部 API 设置，绝不静默回退。
 
 环境变量：
   BBM_PYTHON       指定解释器（等价 --python）
   BBM_PIP_INDEX     pip 镜像源（如 https://pypi.tuna.tsinghua.edu.cn/simple）
   BBM_WEBUI_HOST    服务地址（默认 127.0.0.1），透传给 server.py
   BBM_WEBUI_PORT    服务端口（默认 8723），透传给 server.py
+  BBM_LLM_CACHE     本地模型缓存目录（默认 webui/.llm-cache）
+  BBM_LLM_PORT      本地服务端口偏好（默认 8724，被占自动换新端口）
+  BBM_LLM_NGL       GPU 卸载层数（默认 16，保守值）
+  BBM_HF_MIRROR     HuggingFace 镜像（如 https://hf-mirror.com）
+  BBM_GH_PROXY      GitHub 下载代理前缀
 
 注意：server.py 用 sys.executable 派生翻译子进程，因此主依赖与 WebUI 依赖
 必须装在同一个 venv 中——本脚本正是把两者一起装进 .venv。
@@ -40,6 +52,7 @@ from collections import deque
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / "webui"))  # local_llm 包所在目录
 VENV = ROOT / ".venv"
 STAMP = VENV / ".bbm-deps.sha256"
 REQS = [ROOT / "requirements.txt", ROOT / "webui" / "requirements-webui.txt"]
@@ -370,6 +383,38 @@ def install_deps(vpy, reinstall):
     info("依赖安装完成。")
 
 
+# ---------------------------------------------------------------- 本地模型阶段
+
+
+def import_local_llm():
+    try:
+        import local_llm  # noqa: PLC0415 - 惰性导入，包缺失时仅影响本地模型功能
+    except Exception as e:  # noqa: BLE001
+        warn("无法加载本地模型模块（webui/local_llm）：%s" % e)
+        return None
+    return local_llm
+
+
+def run_local_stage(args):
+    """本地模型：配置/复用/拉起。任何失败都只告警，不阻断 WebUI。"""
+    llm = import_local_llm()
+    if llm is None:
+        return
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    os.environ.pop("BBM_ACTIVE_LOCAL_MODEL", None)
+    try:
+        ready = llm.stage(ROOT, configure=args.configure_local,
+                  local_mode=args.local, interactive=interactive)
+        if ready and llm.runtime.running_healthy(ROOT):
+            cfg = llm.store.load(ROOT)
+            if cfg and cfg.get("enabled"):
+                os.environ["BBM_ACTIVE_LOCAL_MODEL"] = cfg["api_base"]
+    except KeyboardInterrupt:
+        warn("本地模型配置被中断，跳过；WebUI 将使用外部 API 设置。")
+    except Exception as e:  # noqa: BLE001 - 本地模型任何问题都不应挡住 WebUI
+        warn("本地模型不可用（WebUI 继续使用此前外部 API 设置）：%s" % e)
+
+
 # ---------------------------------------------------------------- 端口与启动
 
 
@@ -416,6 +461,12 @@ def run_check(args):
     info("诊断模式（--check）：只报告，不做任何修改。")
     info("平台: %s" % ("Windows" if IS_WINDOWS else sys.platform))
     info("项目根: %s" % ROOT)
+    llm = import_local_llm()
+    if llm is not None:
+        try:
+            llm.check(ROOT)
+        except Exception as e:  # noqa: BLE001 - 诊断本身不能失败
+            warn("本地模型诊断出错：%s" % e)
     if VENV.exists():
         state = "存在且健康，可复用" if venv_health_ok() else "存在但不完整/损坏，启动时将重建"
         info(".venv: %s" % state)
@@ -448,6 +499,12 @@ def parse_args(argv):
     p.add_argument("--recreate-venv", action="store_true", help="删除并重建 .venv 虚拟环境")
     p.add_argument("--python", default=None, help="指定用于创建虚拟环境的 Python 解释器")
     p.add_argument("--check", action="store_true", help="只做诊断，不做任何修改")
+    p.add_argument("--configure-local", "--setup-local", action="store_true",
+                   help="重新配置本地翻译模型（交互式选择设备）")
+    p.add_argument("--local", default=None, metavar="MODE",
+                   help="非交互指定本地模型：auto / cpu / gpu:<序号> / skip")
+    p.add_argument("--stop-local", action="store_true",
+                   help="停止本启动器此前拉起的本地 llama-server")
     return p.parse_args(argv)
 
 
@@ -457,6 +514,25 @@ def main(argv=None):
     info("Mollibrary WebUI 启动器（bootstrap）")
     if args.check:
         return run_check(args)
+    if args.stop_local:
+        llm = import_local_llm()
+        if llm is None:
+            return 1
+        try:
+            result = llm.runtime.stop_managed(ROOT)
+        except Exception as e:  # noqa: BLE001
+            die("停止本地模型服务失败：%s" % e)
+        if result == "stopped":
+            info("已停止本地 llama-server。")
+            return 0
+        if result == "foreign":
+            warn("PID 已被其他程序复用，未触碰；进程记录已清除。")
+            return 0
+        if result == "stale":
+            info("记录的进程已退出，清理了过期记录。")
+            return 0
+        info("没有本地 llama-server 在运行。")
+        return 0
     if args.recreate_venv:
         if VENV.exists():
             info("--recreate-venv：重建虚拟环境")
@@ -472,6 +548,7 @@ def main(argv=None):
         vpy = create_with_detected(args)
     install_deps(vpy, args.reinstall)
     host, port = check_port()
+    run_local_stage(args)
     launch(vpy, host, port)
     return 0
 

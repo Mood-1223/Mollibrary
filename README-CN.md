@@ -3,182 +3,327 @@
 # 📚 Mollibrary · 莫莉的译书房
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
-[![Python](https://img.shields.io/badge/Python-3.9+-blue.svg)](https://www.python.org)
-[![WebUI](https://img.shields.io/badge/WebUI-Vue%203%20%2B%20FastAPI-brightgreen.svg)](./webui)
+[![Python](https://img.shields.io/badge/Python-3.10--3.12-blue.svg)](https://www.python.org)
+[![WebUI](https://img.shields.io/badge/WebUI-Vue%203%20%2B%20FastAPI-brightgreen.svg)](./webui/README.md)
 
-**Mollibrary** 是一个 AI 双语图书翻译工具，在优秀的 [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker) 基础上改造而来。它完整保留了原项目的命令行能力，并额外提供了一套**开箱即用的 WebUI 控制台**——在浏览器里选书、配模型、排定翻译时间窗、实时查看进度，不用再背任何命令行参数。
+Mollibrary 是一个 AI 双语图书翻译工具，基于 [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker)（MIT）改造而来。它完整保留原项目的命令行能力，并新增一套开箱即用的 **WebUI 控制台**（FastAPI + Vue 3）：书库、翻译任务、定时计划、模型设置、文档处理，全部在浏览器里完成。
 
-支持格式：`epub` / `txt` / `srt`。可对接任意 **OpenAI 兼容接口**（OpenAI、DeepSeek、阿里百炼、Ollama、one-api 中转等），以及 Claude、Gemini、DeepL、Groq、xAI 等更多后端。
+翻译支持 `epub` / `txt` / `srt` 输入，可对接任意 **OpenAI 兼容接口**（OpenAI、DeepSeek、Ollama、one-api 中转等），以及 Claude、Gemini、DeepL、Groq、腾讯交互翻译、彩云小译、xAI 等后端；也可以一键配置**本地翻译模型**（llama.cpp + 腾讯 Hy-MT2-1.8B，支持 CPU / Vulkan GPU / Apple Metal）。
 
-此外附带一套**完全独立**的文档处理能力：**PDF（含扫描版）→ EPUB / AZW3 / MOBI / TXT**，
-带 OCR、断点续处理、人工校正页与质量报告，命令行与 WebUI 都能用 —— 详见 [📄 文档处理](#-文档处理--pdf-转-azw3)。
+仓库另附带一套**与翻译系统完全隔离**的文档处理子系统：**PDF（含扫描版）→ 可重排 EPUB**，再送入翻译、最后经 Calibre 产出 **AZW3**，详见 [PDF → 可重排 EPUB → 翻译 → AZW3](#8-pdf--可重排-epub--翻译--azw3)。
 
-> ❤️ **致谢原作**：本项目基于 [Yihong0618](https://github.com/Yihong0618) 的 [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker)（[MIT 许可证](./LICENSE)）修改而来——**没有原作就没有 Mollibrary，强烈建议去给原项目点个 ⭐**。
+> ⚠️ 本工具仅用于**公共领域作品**或已获授权的内容。使用前请阅读[免责声明](./disclaimer.md)。
 
-> ⚠️ 本工具**仅用于公共领域作品**。使用前请阅读 [disclaimer.md](./disclaimer.md)。
+## 目录
 
----
+1. [核心功能](#1-核心功能)
+2. [工作流](#2-工作流)
+3. [系统要求](#3-系统要求)
+4. [安装与一键启动](#4-安装与一键启动)
+5. [快速开始](#5-快速开始)
+6. [模型设置](#6-模型设置)
+7. [运行模式与设备选择](#7-运行模式与设备选择)
+8. [PDF → 可重排 EPUB → 翻译 → AZW3](#8-pdf--可重排-epub--翻译--azw3)
+9. [任务历史、版本、下载与日志](#9-任务历史版本下载与日志)
+10. [命令行（CLI）](#10-命令行cli)
+11. [测试](#11-测试)
+12. [常见问题与限制](#12-常见问题与限制)
+13. [安全与隐私](#13-安全与隐私)
+14. [参与贡献](#14-参与贡献)
+15. [许可证与致谢](#15-许可证与致谢)
+16. [参考项目](#参考项目)
 
-## ✨ 亮点
+## 1. 核心功能
 
-- **🖥️ WebUI 控制台** —— 书库、翻译任务、定时计划、模型设置一应俱全，无需记忆命令行参数
-- **📖 Kindle 双语排版** —— 长段按句智能拆分为相邻原文—译文对，支持 Hy-MT2 本地快速/文学翻译与异常译文自动修复
-- **⏰ 定时翻译窗口** —— 例如每晚 `23:00 → 07:00`（支持跨天），到点自动开工、收工，跨天自动从断点续译，直到全书完成
-- **📊 实时进度** —— 百分比进度条、翻译速度、ETA，以及 SSE 实时日志流
-- **💾 断点续译** —— 每 20 段自动存档；停止、崩溃或定时暂停后，都能从上次位置精确继续
-- **📖 目录解析** —— 自动生成 epub 目录树与各章段落统计，可按章节只译选中部分
-- **🔐 密钥安全** —— API Key 经临时配置文件传递给翻译进程，绝不出现在命令行参数里
-- **⌨️ CLI 完整保留** —— 原项目所有命令行用法照常可用，详见 [docs/](./docs/)
-- **📄 文档处理（独立子系统）** —— PDF → EPUB/AZW3：十阶段流水线、只对扫描页 OCR、页面级缓存、
-  随时中断随时续跑、逐页人工校正（原文永不覆盖）、可选 LLM 校对（默认关、可一键回退）、质量报告
+- **网页控制台**：书库（上传 / 目录树 / 按章节勾选）、翻译任务、定时计划、模型设置、文档处理五个页面，无需记忆命令行参数
+- **定时翻译窗口**：设置每日运行窗口（如 `23:00 → 07:00`，支持跨天），到点自动开工、收工，跨天自动从断点续译直到全书完成
+- **实时进度**：百分比进度条、翻译速度、ETA、SSE 实时日志流
+- **断点续译**：每 20 段自动保存进度；停止、崩溃或定时暂停后都能精确继续
+- **试译**：先译少量段落单独保存，确认效果后再正式翻译；正式译本与断点互不影响
+- **智能分段**：长段落按句切分为相邻的原文—译文对（默认约 320 字符），便于阅读器对照；含链接/强调样式的复杂段落保留原结构
+- **输出顺序**：原文在前 / 译文在前 / 仅译文三种方式可选
+- **术语库**：翻译前可先 AI 预扫描生成全书术语库，保证译名一致，任务页可直接编辑
+- **本地翻译模型**：内置 llama.cpp + 腾讯 Hy-MT2-1.8B 一键启动器，按设备自动下载、校验、拉起服务
+- **文档处理（独立子系统）**：PDF → EPUB/AZW3/MOBI/TXT，十阶段流水线、按需 OCR、页面级缓存、随时中断续跑、质量报告
+- **CLI 完整保留**：原项目全部命令行用法照常可用
 
-## 🚀 快速开始
+## 2. 工作流
 
-### 方式一：一键启动 WebUI（推荐，免配环境）
+```
+                ┌────────────────────────────────────────────┐
+  EPUB/TXT/SRT ──▶ 书库 ──▶ 翻译任务（或定时计划）──▶ *_bilingual.epub ──▶ Kindle / 阅读器
+                │                                            │
+  PDF ──▶ 文档处理（十阶段流水线）──▶ 可重排 EPUB ──┘
+                │                    └─▶ AZW3 / MOBI / TXT（需 Calibre 出 AZW3/MOBI）
+                └──────── 两个子系统互不阻塞，唯一交汇点：EPUB「送到翻译书库」
+```
 
-克隆后运行启动脚本即可，**无需手动配置 Python 环境**：
+- 常规翻译输入支持 **EPUB / TXT / SRT**；PDF/AZW3/MOBI 不会直接送翻译——PDF 先经文档处理转成 EPUB，再由「送到翻译书库」桥接（桥接只发送 EPUB）。
+- PDF → EPUB → 翻译 → AZW3 的完整链路见第 8 节。
+
+## 3. 系统要求
+
+| 项目 | 要求 |
+| --- | --- |
+| 操作系统 | Windows 10/11、Linux、macOS |
+| Python | **3.10 / 3.11 / 3.12**（启动器自动探测；3.13 暂不支持，原因见 FAQ） |
+| 网络 | 云端模型需能访问对应 API；本地模型首次配置需下载约 1.1 GB 模型 |
+| GPU（可选） | 仅本地模型需要：Windows/Linux 走 Vulkan 构建（AMD/Intel/NVIDIA 显卡均经 Vulkan 驱动），macOS Apple Silicon 走 Metal；不用本地模型则无 GPU 要求 |
+| Calibre（可选） | 需要 AZW3 / MOBI 产物时安装；EPUB/TXT 不依赖它 |
+| PDF 依赖（可选） | `requirements-pdf.txt`，使用文档处理子系统时安装；不装不影响翻译 |
+
+## 4. 安装与一键启动
+
+### Windows
+
+1. 安装 Python 3.10–3.12：`winget install Python.Python.3.12`，或从 [python.org](https://www.python.org/downloads/) 下载，**务必勾选 "Add python.exe to PATH"**。
+2. 双击 `webui\start_webui.bat`。
+
+启动器会优先使用 py 启动器，并自动跳过 Microsoft Store 的假 python 别名。
+
+### Linux / macOS
 
 ```bash
 git clone https://github.com/Mood-1223/Mollibrary.git
 cd Mollibrary
-
-# Linux / macOS
 bash webui/start_webui.sh
 ```
 
-Windows 用户直接双击 `webui\start_webui.bat`。
+Debian/Ubuntu 若缺 Python：`sudo apt install python3.12 python3.12-venv`；Fedora/RHEL：`sudo dnf install python3.12`；macOS：`brew install python@3.12`。
 
-首次运行时，脚本会自动：探测一个合适的 Python（**3.10 / 3.11 / 3.12**）→ 在项目内创建虚拟环境 `.venv` → 安装核心 + WebUI 依赖（约 2–5 分钟）→ 启动服务。之后再运行就是**秒开**（依赖无变化时自动跳过安装）。
+### 启动器做了什么（bootstrap.py）
 
-浏览器打开 **http://127.0.0.1:8723**，然后：
+首次运行自动完成：探测 Python 3.10–3.12 → 在项目内创建 `.venv` → 安装 `requirements.txt` 与 `webui/requirements-webui.txt`（约 2–5 分钟）→ 预检端口 → 启动服务。之后运行秒开（依赖无变化则跳过安装）。前端已构建在 `webui/frontend/dist`，无需 Node 环境。
 
-1. **书库** —— 上传或选择一本书，目录会自动生成
-2. **任务** —— 填入 API Base / API Key / 模型名（模型列表可自动拉取），选好目标语言，点 *开始*
-3. 泡杯茶，看着进度条自己跑 ☕
+启动器参数与环境变量：
 
-首次使用：把 `config.example.json` 复制为 `config.json` 并填入你的密钥（真实的 `config.json` 已被 gitignore，永远不会被提交）。
-
-> 💡 **为什么要求 Python 3.10–3.12？** `requirements.txt` 由 PDM 全版本锁定，其中 `pydantic-core` / `tiktoken` / `tokenizers` 等尚无 Python 3.13 的预编译 wheel，启动脚本会自动避开不合适的版本。若你只有 3.13，请另装一个 3.10–3.12，或用 `BBM_PYTHON` 指定。
-
-**启动脚本支持的环境变量与参数：**
-
-| 变量 / 参数 | 作用 |
+| 参数 / 变量 | 作用 |
 | --- | --- |
-| `BBM_PYTHON` | 指定用于建虚拟环境的 Python 解释器（路径或命令名） |
-| `BBM_PIP_INDEX` | pip 镜像源，如 `https://pypi.tuna.tsinghua.edu.cn/simple`（国内加速） |
-| `BBM_WEBUI_HOST` / `BBM_WEBUI_PORT` | 服务地址 / 端口（默认 `127.0.0.1:8723`） |
 | `--check` | 只诊断环境，不做任何修改 |
-| `--reinstall` | 强制重新安装依赖 |
+| `--reinstall` | 忽略缓存标记，强制重装依赖 |
 | `--recreate-venv` | 删除并重建 `.venv` |
+| `--python <路径>` / `BBM_PYTHON` | 指定解释器 |
+| `--configure-local` / `--setup-local` | 交互式重新配置本地翻译模型 |
+| `--local auto\|cpu\|gpu:N\|skip` | 非交互指定本地模型模式 |
+| `--stop-local` | 停止启动器拉起的本地 llama-server |
+| `BBM_PIP_INDEX` | pip 镜像源（如 `https://pypi.tuna.tsinghua.edu.cn/simple`） |
+| `BBM_WEBUI_HOST` / `BBM_WEBUI_PORT` | 服务地址 / 端口（默认 `127.0.0.1:8723`） |
+| `BBM_LLM_CACHE` / `BBM_LLM_PORT` / `BBM_LLM_NGL` | 本地模型缓存目录 / 端口偏好（默认 8724）/ GPU 卸载层数（默认 16） |
+| `BBM_HF_MIRROR` / `BBM_GH_PROXY` | HuggingFace 镜像 / GitHub 下载代理前缀 |
 
-### 方式二：手动安装（已有 Python 环境）
+手动安装（已有 Python 环境）：
 
 ```bash
-pip install -r requirements.txt              # 核心翻译依赖
-pip install -r webui/requirements-webui.txt  # WebUI 依赖（fastapi / uvicorn / python-multipart）
+pip install -r requirements.txt -r webui/requirements-webui.txt
 python webui/server.py
 ```
 
-### 方式三：命令行
+Docker（可选）：仓库提供 `Dockerfile`（CLI，入口 `make_book.py`）与 `Dockerfile.webui`（WebUI，监听 8723）：
 
 ```bash
-# 有了 config.json，一条命令就够了
-python make_book.py --book_name test_books/animal_farm.epub --language zh-hans
-
-# 从中断处续译
-python make_book.py --book_name test_books/animal_farm.epub --resume
-
-# 或者全部显式传参
-python make_book.py --book_name test_books/animal_farm.epub \
-  --openai_key sk-xxxx --api_base https://api.openai.com/v1 --language zh-hans
+docker build -f Dockerfile.webui -t mollibrary-webui .
+docker run -p 8723:8723 mollibrary-webui
 ```
 
-译本会输出为 `${book_name}_bilingual.epub`。全部命令行选项见 [docs/cmd.md](./docs/cmd.md)。
+## 5. 快速开始
 
-## 🖥️ WebUI 概览
+1. 启动 WebUI 后打开 **http://127.0.0.1:8723**。
+2. 在「模型设置」里配置模型：本地模型按向导选择设备，或填写云端 OpenAI 兼容 API Base、模型名与 API Key（可一键测试连接、自动拉取模型列表）。配置会写入 `config.json`，CLI 同样生效。
+3. 在「书库」上传你**有权使用**的 EPUB（仓库不随附样书）。PDF 请先在「文档处理」转成 EPUB 再送入书库。
+4. 在「翻译任务」选择源语言与目标语言（源语言默认 auto 由模型自动识别），可先勾选「试译」验证效果，再开始正式翻译；也可只勾选部分章节。
+5. 翻译完成后在书库在线阅读或下载 `*_bilingual.epub`，经 [Send to Kindle](https://www.amazon.co.jp/sendtokindle) 等方式导入 Kindle。
 
-| 模块 | 能力 |
-| --- | --- |
-| 📚 书库 | 书籍列表 / 拖拽上传 / 删除；epub 目录树与章节段落统计；按章节勾选 |
-| ⚡ 任务 | 模型名 / API Key / API Base、目标语言、temperature、仅译文、上下文记忆、自定义 prompt、测试模式；实时进度 + 日志终端 |
-| ⏰ 计划 | 每日运行窗口（支持跨天），自动开工 / 收工 / 续译；倒计时与调度日志 |
-| ⚙️ 设置 | 默认配置管理（写入 `config.json`，CLI 同样生效）；一键测试连接；深浅主题切换 |
-| 📄 文档处理 | PDF 上传 / 处理任务 / 十阶段进度 / 逐页人工校正 / EPUB·AZW3 下载（与翻译任务互不阻塞） |
+首次使用也可以从命令行开始：
 
-更多细节见 [webui/README.md](./webui/README.md)。
+```bash
+python make_book.py --book_name your_book.epub --language zh-hans
+```
 
-## 📄 文档处理 / PDF 转 AZW3
+## 6. 模型设置
 
-一条**与翻译系统完全隔离**的流水线，把 PDF 变成能上架、也能直接丢进翻译书库的电子书：
+「模型设置」页负责保存默认配置（写入仓库根目录的 `config.json`，模板见 [config.example.json](./config.example.json)），供 WebUI 与 CLI 共用。**源语言与目标语言在「翻译任务」页按任务选择**，不属于模型设置。
+
+### 本地模型（离线，不依赖云端）
+
+内置启动器会自动完成 llama.cpp 与模型文件的下载（强制 sha256 校验）、服务拉起与健康检查：
+
+- 模型：腾讯 **Hy-MT2-1.8B**（`Hy-MT2-1.8B-Q4_K_M.gguf`，约 1.1 GB），翻译档位提供「Hy-MT2 快速」「Hy-MT2 文学」两种本地质量档位
+- 首次交互启动时询问：**自动检测 GPU（推荐）/ 手动选 GPU / 仅 CPU / 暂不（用外部 API）**
+- 本地服务**仅监听 127.0.0.1**（端口偏好 8724，被占用自动换新端口），与外部 API 设置互不影响；任何配置失败都明确告警并继续用外部 API，绝不静默回退
+- 重新配置：`--configure-local`（交互）或 `--local auto|cpu|gpu:N|skip`（非交互）；`--stop-local` 停止服务
+- 相关环境变量：`BBM_LLM_CACHE`（缓存目录，默认 `webui/.llm-cache`）、`BBM_LLM_PORT`、`BBM_LLM_NGL`、`BBM_HF_MIRROR`、`BBM_GH_PROXY`
+
+### 云端模型（API Key 由用户自行提供）
+
+- 统一走 **OpenAI 兼容**路线：填 API Base、模型名、API Key；「模型设置」页可从 `{api_base}/models` 自动拉取模型列表，并一键测试连接（试译一句话）
+- 定时计划只保存模型来源与源语言，**不保存密钥**
+- 也支持 Claude、Gemini、DeepL、Groq、xAI、彩云小译、腾讯交互翻译等专用后端（CLI 通过对应 `--xxx_key` 参数或环境变量配置，见 [docs/env_settings.md](./docs/env_settings.md)）
+- 密钥只保存在你本机的 `config.json`（已被 gitignore），请自行妥善保管
+
+## 7. 运行模式与设备选择
+
+「运行模式」只涉及**本地翻译模型**的推理设备；云端模型与文档处理的 OCR 与此无关（OCR 引擎在文档处理任务里单独选择，全程 CPU/本机运行）。
+
+| 模式 | 平台 | 说明 |
+| --- | --- | --- |
+| Vulkan GPU | Windows / Linux x64 | 通用 GPU 路线，AMD / Intel / NVIDIA 显卡均经 Vulkan 驱动（不使用 CUDA 专用构建）。`auto` 自动检测 GPU；`gpu:N` 手动指定序号（设备列表来自 llama-server / `vulkaninfo` 的真实枚举） |
+| CPU | 全平台 | 显式选择仅 CPU 时使用官方 CPU 构建，不涉及 GPU 卸载 |
+| Metal | macOS Apple Silicon | 官方唯一 GPU 路线 |
+
+运行参数刻意保守：仅本机监听、单并发、小上下文、GPU 卸载层数默认 16（`BBM_LLM_NGL` 可调），避免独占显存。首次拉起后会做 GPU 卸载验证与短试译，验证通过才写入配置 `webui/local_model.json`。下载的 llama.cpp 构建与模型文件均经 sha256 校验，不匹配即删除重下。
+
+CLI 翻译进程本身是普通 Python 子进程，不需要 GPU；模型推理发生在你连接的服务（本地 llama-server 或云端 API）上。
+
+## 8. PDF → 可重排 EPUB → 翻译 → AZW3
+
+文档处理是一个**与翻译系统完全隔离**的子系统（独立进程、独立 SQLite、独立 `/api/doc/*` 路由；PDF 不会漏进翻译书库）。新建文档处理任务**固定走全自动流水线**，不提供人工校正或 LLM 校对选项：
 
 ```
 PDF → analyze → extract → layout → ocr → order → chapters → (proofread) → epub → convert → qc
+      页数/分类   文字层     分栏检测   仅扫页   阅读顺序  分章       LLM校对(仅向后兼容，新任务跳过)  EPUB/TXT  AZW3/MOBI  质量报告
 ```
+
+流水线中的 `proofread` 阶段**仅为向后兼容保留**：新建 WebUI 文档处理任务一律禁用并直接跳过该阶段，只有旧任务或手工配置显式启用时才会执行。
+
+- **解析器路由**：有文字层的页面首选 **PyMuPDF4LLM** 提取（未安装时自动回退原生提取）；复杂/低置信版面可选回退到 **Docling** 结构化解析——Docling 未安装时自动降级并告警，流水线绝不因此中断。
+- **按需 OCR**：有文字层的页走原生提取，纯扫描页才渲染识别（RapidOCR 首选，tesseract 兜底），图文混排页只补识别空白区域；OCR 全程本机完成，没有云 OCR。
+- **断点续跑**：每阶段落 checkpoint + 页面级 OCR 缓存；中断、停止、服务重启后点「恢复」都从断点继续，已完成的页不重算。
+- **产出可重排 EPUB**：CSS 全相对单位、段落带稳定 ID、目录最多两层；可选 `visual_mode` 在页界嵌入渲染图（不承诺对图片内容的语义理解）。
+- **AZW3 / MOBI 由 Calibre 的 `ebook-convert` 生成**：未装 Calibre 时 EPUB 照常产出（任务标记 `completed_with_warnings`），装好后对同一文档点「恢复」即补出 AZW3；EPUB 始终保留。
+- **翻译桥接**：文档详情页一键「送到翻译书库」，把 EPUB 灌进翻译系统；翻译侧按段落 ID 与原文对齐。红线：**桥接只发送 EPUB**——PDF/AZW3/MOBI 不会被直接送去翻译。
+
+命令行等价用法：
 
 ```bash
-pip install -r requirements-pdf.txt          # 可选依赖；不装不影响翻译
+pip install -r requirements-pdf.txt        # 可选依赖；不装不影响翻译
 
-python make_ebook.py --pdf mybook.pdf --formats epub,azw3            # 一路到底
-python make_ebook.py --pdf scan.pdf --ocr auto --ocr-dpi 300         # 扫描版
-python make_ebook.py --pdf scan.pdf --mode review                    # 先识别，停下等人工校正
-python make_ebook.py --doc-id <ID> --from-review --formats epub,azw3 # 校正完再建书
-python make_ebook.py --info                                         # 能力自检（OCR/Calibre 是否可用）
+python make_ebook.py --pdf mybook.pdf --formats epub,azw3      # 文字层 PDF 一路到 EPUB+AZW3
+python make_ebook.py --pdf scan.pdf --ocr auto --ocr-dpi 300   # 扫描版，提高识别分辨率
+python make_ebook.py --doc-id <ID> --resume                    # 中断后续跑
+python make_ebook.py --info                                    # 能力自检（OCR / Calibre）
 ```
 
-或者在 WebUI 侧边栏点 **「文档处理」**：拖拽上传 PDF → 选参数 → 看十阶段进度 →
-（可选）逐页校正 → 下载 EPUB/AZW3 → 一键「送到翻译书库」接着翻译。
+WebUI 用法：侧边栏「文档处理」→ 拖入 PDF（按 SHA-256 查重）→ 建任务 → 看十阶段进度与实时日志 → 下载 EPUB/AZW3 → （可选）「送到翻译书库」。
 
-要点：
+完整细节（依赖冲突注意事项、环境变量、数据目录、故障排查、API 一览）见 [docs/document_processing.md](./docs/document_processing.md)。
 
-- **只 OCR 需要的页**：有文字层的页走原生提取，纯扫描页才渲染识别，图文混排只补识别空白区域。
-- **随时可中断**：阶段 checkpoint + 页面级 OCR 缓存，`--resume` / 页面「恢复」从断点继续，不重算已完成的页。
-- **原文永不被覆盖**：识别结果与人工校正分表存放，校正只做 `COALESCE`；UI 上原文与校正结果同屏可见。
-- **LLM 校对默认关闭**：开启后写入独立标记（`corrected_by='llm'`），可单页或全书一键回退，人工校正不受影响。
-- **没装 Calibre 也能用**：只是拿不到 AZW3/MOBI —— EPUB 照常产出（状态记为「完成（有警告）」），
-  之后装上 Calibre 再点 **「恢复」** 就会补出 AZW3，不用重跑整本书。
-- **与翻译互不干扰**：独立的进程、独立的 SQLite、独立的路由前缀 `/api/doc/*`；`pdf` **没有**被加进翻译书库的格式白名单。
-- **隐私**：OCR 全程本机（RapidOCR / tesseract），无云端 OCR，PDF 不出机器。
+## 9. 任务历史、版本、下载与日志
 
-完整说明（依赖冲突警告、环境变量、数据目录、快捷键、故障排查、API 一览）见
-[docs/document_processing.md](./docs/document_processing.md)。
+- **任务历史**：每次翻译运行落盘 `webui/runs/<run_id>/`（含 task.log），`runs.json` 索引全部运行，任务页可回看
+- **版本归档**：完成/停止的译本归档到 `webui/runs/versions/`，试译与正式译本分别独立保存，互不覆盖，可随时下载
+- **下载**：书库与任务页均可下载译本（`*_bilingual.epub` 等）；文档处理的产物 EPUB/AZW3/MOBI/TXT 在文档详情页下载（下载路径严格限定在数据目录内）
+- **日志**：翻译任务有 SSE 实时日志流（`/api/task/stream`）与按运行回放（`/api/task/runs/{run_id}/log`）；文档处理有独立 SSE 流与 `run.jsonl` 事件回放
+- **断点**：翻译进度每 20 段自动保存；停止任务会触发进度保存，随时续译
 
-## ⚙️ 配置
+## 10. 命令行（CLI）
 
-`config.json`（参考 `config.example.json`）：
+翻译（原 bilingual_book_maker 用法完整保留）：
 
-| 字段 | 说明 |
+```bash
+# 使用 config.json（由「模型设置」写入或手动从 config.example.json 复制修改）
+python make_book.py --book_name test_books/test_small.epub --language zh-hans
+
+# 全部显式指定
+python make_book.py --book_name book.epub \
+  --openai_key <你的API Key> --api_base https://api.openai.com/v1 \
+  --model gpt4o --language zh-hans --source_language auto
+
+# 试译前 10 段 / 续译
+python make_book.py --book_name book.epub --test
+python make_book.py --book_name book.epub --resume
+```
+
+| 常用参数 | 说明 |
 | --- | --- |
-| `model` | 翻译后端：`chatgptapi` / `claude` / `gemini` / `deepl` / `groq` / `xai` / `litellm` … |
-| `api_key` | 对应后端的 API 密钥 |
-| `api_base` | OpenAI 兼容接口地址（使用官方 OpenAI 时可省略） |
-| `model_name` | 模型 id，例如 `gpt-4o-mini` |
-| `language` | 目标语言代码，例如 `zh-hans`（简体中文）、`ja`（日语） |
+| `--book_name` | 输入文件，支持 `epub` / `txt` / `srt` |
+| `--config` | JSON 配置文件（默认读仓库根目录 `config.json`） |
+| `-m` / `--model` | `chatgptapi`（OpenAI 兼容通用路线）、`claude`、`gemini`、`deepl`、`groq`、`xai`、`google`、`caiyun`、`tencentransmart`、`customapi` 等；Ollama 用 `--ollama_model` |
+| `--language` / `--source_language` | 目标语言（如 `zh-hans`、`ja`，全集见 [docs/model_lang.md](./docs/model_lang.md)）/ 源语言（默认 `auto` 模型自动识别） |
+| `--translation-profile` | `standard`（通用）/ `hymt_fast`（Hy-MT2 快速）/ `hymt_literary`（Hy-MT2 文学） |
+| `--test` / `--test_num` | 只译前 N 段用于验证 |
+| `--resume` | 从断点续译 |
+| `--glossary` | 启用术语库 |
 
-## 🗂️ 项目结构
+产出为 `*_bilingual.epub`（输出顺序、术语、分段长度等亦可在配置中控制）。全部参数见 [docs/cmd.md](./docs/cmd.md)，提示词自定义见 [docs/prompt.md](./docs/prompt.md)。
 
-```
-Mollibrary/
-├── make_book.py            # 命令行入口
-├── book_maker/             # 翻译核心（loader + translator）
-├── webui/                  # 🆕 WebUI 控制台（FastAPI + Vue 3）
-│   ├── server.py           #    后端：任务管理 / SSE / 定时调度
-│   └── frontend/           #    前端源码（构建产物在 frontend/dist）
-├── make_ebook.py           # 🆕 文档处理命令行入口（与翻译入口 make_book.py 并列、互不影响）
-├── document_processing/    # 🆕 PDF → EPUB/AZW3 独立子系统（含 DESIGN.md / CONTRACT.md）
-├── doc_library/            # 🆕 文档处理的数据目录（SQLite + 源 PDF + 任务产物，已 gitignore）
-├── extract_progress.py     # 🆕 从临时书提取续译进度
-├── recover_progress.py     # 🆕 进度恢复辅助工具
-├── config.example.json     # 🆕 配置模板
-├── test_books/             # 示例书籍
-└── docs/                   # 命令行文档
+文档处理 CLI（`make_ebook.py`）的完整参数见第 8 节与 [docs/document_processing.md](./docs/document_processing.md)。
+
+## 11. 测试
+
+```bash
+# Linux/macOS
+.venv/bin/python -m pytest tests/ -q
+
+# Windows
+.venv\Scripts\python.exe -m pytest tests/ -q
 ```
 
-## ⚖️ 许可证与致谢
+- 文档处理子系统的用例可离线运行；需要 OCR 引擎或 Calibre 的用例按 pytest 标记（`ocr` / `slow` / `calibre`）在环境缺失时自动跳过
+- `tests/fixtures/` 下的样书是**可生成的离线夹具**，干净克隆中可能不存在，可用 [tests/gen_test_pdfs.py](./tests/gen_test_pdfs.py) 重新生成
+- 翻译侧旧在线集成用例（`tests/test_integration.py`）依赖可用的外部翻译服务与密钥，可选使用未跟踪的 `test_books/` 目录下的样书文件；这些文件缺失时相关用例会**明确跳过**，不会报错
 
-本项目是 [Yihong0618](https://github.com/Yihong0618) 的 [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker) 的修改版本，遵循 [MIT 许可证](./LICENSE)——**没有原作就没有 Mollibrary，强烈建议去给原项目点个 ⭐**。WebUI 在开发过程中学习借鉴了 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 的一些设计理念，在此一并致谢。
+## 12. 常见问题与限制
 
-本分支的改动：WebUI 控制台（FastAPI + Vue 3，含定时调度）、`config.json` 配置加载、断点提取 / 恢复辅助工具，以及翻译稳定性与超时方面的改进。
+**Q：为什么要求 Python 3.10–3.12？**
+`requirements.txt` 由 PDM 全量锁定，其中 `pydantic-core` / `tiktoken` / `tokenizers` 等还没有 3.13 的预编译 wheel，因此启动器会跳过 3.13。可用 `BBM_PYTHON` 指向一个 3.10–3.12 解释器。
 
-## ⚠️ 免责声明
+**Q：端口 8723 被占用？**
+`BBM_WEBUI_PORT=8724 bash webui/start_webui.sh`（Windows 先 `set BBM_WEBUI_PORT=8724`）。查占用：`lsof -i :8723`（Windows：`netstat -ano | findstr 8723`）。
 
-仅用于学习目的与**公共领域**作品。完整条款见 [disclaimer.md](./disclaimer.md)。
+**Q：pip 下载失败/超时？**
+国内设镜像：`BBM_PIP_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple`；公司/校园网配 `HTTP_PROXY` / `HTTPS_PROXY`。
+
+**Q：AZW3 一直出不来？**
+AZW3/MOBI 需要 Calibre 的 `ebook-convert`。装好后对同一文档点「恢复」即可补出，EPUB 不受影响。
+
+**Q：装了 PDF 依赖后 Google 模型翻译报错？**
+protobuf 版本被顶掉了。执行 `pip install "protobuf>=4.25.8,<5"` 后 `pip check`。不要放宽 `requirements-pdf.txt` 里的上界。
+
+**Q：翻译效果不理想？**
+先用 `--test` 或「试译」小范围验证；更换模型；调整提示词（[docs/prompt.md](./docs/prompt.md)）；本地 Hy-MT2-1.8B 是小参数模型，定位是快速草译，质量不及前沿云端模型。
+
+**限制（如实说明）**：
+
+- 文档处理的主要目标是**纯文本 PDF**；扫描书依赖 OCR 还原文字。**不承诺**：图片内容语义理解（插图仅可按 `visual_mode` 嵌入渲染图）、代码块、复杂数学公式、复杂表格的结构化还原。
+- OCR 质量受扫描质量与分辨率影响，识别结果请自行核对。
+- 文档处理→翻译的桥接只发送 EPUB，PDF/AZW3/MOBI 不直接送翻译；常规翻译输入为 EPUB/TXT/SRT。EPUB 目录导航最多两层（更深层级保留在正文中）。
+- 定时计划当前一次绑定一本书；窗口外自动暂停、下个窗口续译。
+- 云端 API 的费用、限额与可用性由你的服务商决定。
+
+更多故障排查见 [webui/README.md](./webui/README.md) 与 [docs/document_processing.md](./docs/document_processing.md)。
+
+## 13. 安全与隐私
+
+- **密钥卫生**：API Key 由用户自行提供，只保存在本机 `config.json`（gitignore，不会提交）；WebUI 启动翻译子进程时密钥经临时配置文件传递，**绝不出现在命令行参数**；配置读取接口对密钥掩码返回；定时计划不落盘密钥；文档处理任务的运行配置快照对密钥脱敏。
+- **本地优先**：OCR（RapidOCR / tesseract）全程本机执行，**不存在云 OCR**，PDF 与识别结果不离开你的机器；本地翻译模型服务固定只监听 `127.0.0.1`。
+- **出网点**：仅在你使用云端模型、或显式启用 LLM 校对（默认关闭）且指向远端接口时发生；该校对仅适用于旧任务或手工配置（CLI / 旧配置显式启用），**不是新建任务 UI 的选项**（新建 WebUI 任务一律跳过）；指向本地 Ollama 的校对不出网。
+- **下载路径限制**：文档产物下载接口的路径严格限定在数据目录内，运行标识参数经过合法性校验。
+- **默认只监听本机**：WebUI 默认绑定 `127.0.0.1`；如改为 `0.0.0.0` 对外暴露，请自行做好访问控制与密钥管理。
+
+## 14. 参与贡献
+
+欢迎 Issue 与 PR：
+
+- 前端开发：`cd webui/frontend && npm install && npm run dev`（自动代理 `/api` 到 127.0.0.1:8723）；构建产物输出到 `frontend/dist`（已提交进 git，由后端直接托管），改动后需 `npm run build`
+- Python 侧：用启动器维护的 `.venv` 安装依赖，跑第 11 节的测试
+- 提交请保持改动聚焦，附复现步骤；文档处理子系统的设计规格见 [document_processing/DESIGN.md](./document_processing/DESIGN.md) 与 [document_processing/CONTRACT.md](./document_processing/CONTRACT.md)
+
+## 15. 许可证与致谢
+
+本项目基于 [Yihong0618](https://github.com/Yihong0618) 的 [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker) 修改而来，按 [MIT 许可证](./LICENSE)开源（许可证保留原作版权声明）——**没有原作就没有 Mollibrary，欢迎给上游项目点个 ⭐**。
+
+相对上游的主要改动：WebUI 控制台（FastAPI + Vue 3，含定时计划与任务历史）、`config.json` 配置加载、本地翻译模型启动器、翻译档位与断点提取/恢复辅助工具，以及独立的 PDF→EPUB 文档处理子系统。
+
+使用前请阅读[免责声明](./disclaimer.md)：本项目仅供学习与处理公共领域或已授权内容。
+
+## 参考项目
+
+以下项目是 Mollibrary 的基础或组成部分，仅说明借鉴点，不代表任何背书：
+
+- [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker) — 本项目的上游，翻译核心（加载器/翻译器/CLI）沿用其结构
+- [PyMuPDF4LLM](https://github.com/pymupdf/pymupdf4llm) — 文档处理文字层页面的首选解析器
+- [Docling](https://github.com/DS4SD/docling) — 复杂/低置信版面的可选结构化回退解析器
+- [Calibre](https://calibre-ebook.com/) — 其 `ebook-convert` 负责 EPUB → AZW3/MOBI 转换
+- [EbookLib](https://github.com/aerkalov/ebooklib) — 翻译与成书两层的 EPUB 读写库
+- [RapidOCR](https://github.com/RapidAI/RapidOCR) — 扫描页的本地 OCR 引擎
+- [AstrBot](https://github.com/AstrBotDevs/AstrBot) — WebUI 控制台的界面设计理念有所借鉴

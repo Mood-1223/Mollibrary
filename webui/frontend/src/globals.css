@@ -1,41 +1,181 @@
-/* 全局补充样式（主题与组件样式全部由 Vuetify 提供） */
+/* ============================================================
+   「纸上译坊」全局设计令牌与共享样式
+   主题色板 / 组件质感由 Vuetify 提供，这里统一纸面质感与排版
+   ============================================================ */
 
 body {
   font-family: Roboto, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif !important;
 }
 
-/* 日志终端：两种主题下都用深色底，保证可读性 */
+/* ---- 设计令牌（浅色 = 暖纸，深色 = 灯下书房） ---- */
+:root { --font-display: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "SimSun", serif; }
+
+.v-theme--light {
+  --paper: #f4efe6;
+  --paper-card: #fdfaf3;
+  --paper-sunken: #ece4d4;
+  --ink: #2e2921;
+  --ink-soft: #6f6353;
+  --line: rgba(72, 60, 44, 0.16);
+  --line-strong: rgba(72, 60, 44, 0.28);
+  --accent: #b04a2c;
+  --accent-ink: #9d3b22;
+  --accent-soft: rgba(176, 74, 44, 0.09);
+  --shadow-soft: 0 14px 34px -22px rgba(72, 48, 24, 0.38);
+}
+
+.v-theme--dark {
+  --paper: #181310;
+  --paper-card: #221c17;
+  --paper-sunken: #191411;
+  --ink: #f0e7d8;
+  --ink-soft: #b3a68f;
+  --line: rgba(240, 230, 210, 0.14);
+  --line-strong: rgba(240, 230, 210, 0.26);
+  --accent: #d78a5e;
+  --accent-ink: #e5a276;
+  --accent-soft: rgba(215, 138, 94, 0.13);
+  --shadow-soft: 0 14px 34px -20px rgba(0, 0, 0, 0.6);
+}
+
+/* ---- 布局护栏：任何宽度下都不允许横向溢出 ---- */
+.v-application__wrap, .v-main, .v-main__wrap { min-width: 0; }
+.v-container { min-width: 0; }
+.v-row { min-width: 0; }
+.v-col { min-width: 0; overflow-wrap: break-word; }
+.v-card { min-width: 0; }
+.v-card-title, .v-card-subtitle, .v-card-text { min-width: 0; overflow-wrap: break-word; }
+.v-card-title { line-height: 1.4; }
+.v-toolbar-title { min-width: 0; overflow: hidden; }
+.v-table__wrapper { overflow-x: auto; }
+.v-table td, .v-table th { overflow-wrap: break-word; }
+
+/* ---- 纸面卡片：细线框 + 极轻投影，替代灰色暗卡 ---- */
+.v-card {
+  border: 1px solid var(--line);
+  background: var(--paper-card);
+  box-shadow: var(--shadow-soft);
+}
+.v-card-title {
+  font-size: 15px !important;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  padding-top: 18px;
+}
+.v-card-text { color: var(--ink); }
+.v-card-subtitle { color: var(--ink-soft) !important; }
+
+/* 描边按钮与纸面上的输入框：边线略加强，保证可读 */
+.v-btn--variant-outlined { border-color: var(--line-strong) !important; }
+.v-btn--variant-outlined:hover { border-color: var(--accent) !important; }
+.v-field { border-radius: 10px; }
+
+/* ---- 编辑部落页眉（每页顶部：眉题 / 衬线大标题 / 导语） ---- */
+.page-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  min-width: 0;
+  padding: 10px 2px 18px;
+  margin-bottom: 22px;
+  border-bottom: 1px solid var(--line);
+}
+.page-head .eyebrow {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.32em;
+  text-transform: uppercase;
+  color: var(--accent-ink);
+  margin-bottom: 8px;
+}
+.page-head .page-title {
+  font-family: var(--font-display);
+  font-size: 30px;
+  font-weight: 900;
+  line-height: 1.15;
+  letter-spacing: 0.01em;
+  margin: 0;
+  color: var(--ink);
+}
+.page-head .page-lede {
+  margin: 9px 0 0;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--ink-soft);
+}
+@media (max-width: 700px) {
+  .page-head .page-title { font-size: 24px; }
+}
+
+/* 卡片小节标题统一为衬线，制造书卷气 */
+.v-card-title { font-family: Roboto, "Noto Sans SC", sans-serif; }
+.sec-serif { font-family: var(--font-display) !important; }
+
+/* ---- 书籍卡片（书架 / 文档库共用） ---- */
+.book-card {
+  position: relative;
+  overflow: hidden;
+  transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
+  cursor: pointer;
+}
+.book-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--line-strong);
+  box-shadow: 0 16px 30px -20px rgba(60, 40, 20, 0.45);
+}
+.book-card .spine {
+  position: absolute;
+  left: 0;
+  top: 14px;
+  bottom: 14px;
+  width: 5px;
+  border-radius: 0 4px 4px 0;
+  background: var(--spine, var(--accent));
+  opacity: 0.9;
+}
+.book-card.is-selected {
+  border-color: var(--accent);
+  background: linear-gradient(0deg, var(--accent-soft), var(--accent-soft)), var(--paper-card);
+  box-shadow: 0 0 0 1.5px var(--accent), var(--shadow-soft);
+}
+
+/* ---- 日志终端：灯下暖炭底，两种主题都保持可读 ---- */
 .log-terminal {
-  background: #0d1117;
-  color: #9fb6a8;
+  background: #1d1611;
+  color: #d9cbb8;
   font-family: "Roboto Mono", ui-monospace, Consolas, monospace;
   font-size: 12.5px;
   line-height: 1.75;
   padding: 14px 16px;
   overflow-y: auto;
+  overflow-x: hidden;
+  min-width: 0;
   height: 100%;
-  border-radius: 0 0 12px 12px;
+  border-radius: 0 0 14px 14px;
 }
 .log-terminal .tl { white-space: pre-wrap; word-break: break-all; animation: tline 0.25s ease-out; }
-.log-terminal .tl.t-webui { color: #f0b429; }
-.log-terminal .tl.t-progress { color: #52c41a; font-weight: 600; }
-.log-terminal .tl.t-terms { color: #79c0ff; }
-.log-terminal .tl.t-error { color: #ff7875; }
-.log-terminal .tl.t-skip { color: #6e7681; }
+.log-terminal .tl.t-webui { color: #e8b04b; }
+.log-terminal .tl.t-progress { color: #a8d977; font-weight: 600; }
+.log-terminal .tl.t-terms { color: #85b8d9; }
+.log-terminal .tl.t-error { color: #f0917f; }
+.log-terminal .tl.t-skip { color: #82725f; }
 .log-terminal .cursor {
   display: inline-block; width: 7px; height: 13px;
-  background: #52c41a; animation: blink 1s steps(2) infinite; vertical-align: -2px;
+  background: #a8d977; animation: blink 1s steps(2) infinite; vertical-align: -2px;
 }
 @keyframes blink { 50% { opacity: 0; } }
 @keyframes tline { from { opacity: 0; transform: translateY(4px); } }
 
-/* sparkline */
-.spark path.line { fill: none; stroke: #52c41a; stroke-width: 1.6; }
-.spark path.area { fill: rgba(82, 196, 26, 0.14); stroke: none; }
+/* sparkline（速度曲线）：松绿墨线 */
+.spark path.line { fill: none; stroke: #57813d; stroke-width: 1.6; }
+.v-theme--dark .spark path.line { stroke: #9fc371; }
+.spark path.area { fill: rgba(87, 129, 61, 0.14); stroke: none; }
 
-/* 大百分比数字 */
+/* 大百分比数字（衬线数字更有印刷感） */
 .big-pct {
-  font-family: Roboto, "Noto Sans SC", sans-serif;
+  font-family: var(--font-display);
   font-weight: 700;
   font-size: 72px;
   line-height: 1;
@@ -55,6 +195,23 @@ body {
 .view-enter-active { animation: viewin 0.3s cubic-bezier(0.22, 1, 0.36, 1); }
 @keyframes viewin { from { opacity: 0; transform: translateY(10px); } }
 
-/* 书籍卡片悬浮 */
-.book-card { transition: transform 0.18s ease, box-shadow 0.18s ease; cursor: pointer; }
-.book-card:hover { transform: translateY(-3px); }
+/* 等宽数字 / 路径 / ID 的通用工具类 */
+.mono { font-family: "Roboto Mono", ui-monospace, Consolas, monospace; }
+
+/* 状态徽标统一小圆点 */
+.pulse-dot { animation: pdot 1.4s ease-in-out infinite; }
+@keyframes pdot { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+
+/* ---- 滚动条：细、暖 ---- */
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
+  border-radius: 6px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover { background-color: var(--accent); }
+::-webkit-scrollbar-track { background: transparent; }
+
+/* 纸面上的选中文本 */
+::selection { background: rgba(176, 74, 44, 0.22); }

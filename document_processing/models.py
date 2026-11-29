@@ -41,6 +41,20 @@ DOC_STATES = (
 OUTPUT_FORMATS = ("epub", "azw3", "mobi", "txt")
 OCR_ENGINES = ("auto", "rapidocr", "pymupdf", "tesseract", "off", "force")
 CHAPTER_MODES = ("auto", "bookmarks", "heuristics", "llm", "none")
+# ★ 解析器路由（新增，全部可选；缺省值 == 旧版行为兼容）：
+#   processing_profile —— 页面级路由立场：auto=按 analyzer 信号；
+#     text=只取文字层（OCR 阶段整体不适用）；layout=复杂版面优先 Docling 回退；
+#     scan=按扫描件处理（可强制走现有 OCR）。
+#   parser_backend —— 文字层解析器：auto=可靠文字页用 pymupdf4llm（装了才用），
+#     复杂/低置信页回退 docling（装了才用），映射不干净/依赖缺失一律退 legacy 原生块。
+#   visual_mode —— 图像信息如实披露级别：ignore=完全不记录（旧默认）；
+#     images=只登记图像区域元数据（不造任何文本）；structured=优先 Docling 结构化，
+#     缺席时降级并告警。三档都绝不虚构 pipeline 不支持的视觉内容。
+PROCESSING_PROFILES = ("auto", "text", "layout", "scan")
+PARSER_BACKENDS = ("auto", "pymupdf4llm", "docling", "legacy")
+VISUAL_MODES = ("ignore", "images", "structured")
+# 解析异常严重级别（parse 事件 anomalies[].severity 的取值域）
+ANOMALY_SEVERITIES = ("info", "warning", "error")
 # Fixed pipeline order — checkpoints/resume rely on this exact sequence.
 STAGES = (
     "analyze", "extract", "layout", "ocr", "order", "chapters",
@@ -71,6 +85,10 @@ class TextBlock:
     block_kind: str = "body"              # BLOCK_KINDS
     order_index: int = 0
     lang_hint: Optional[str] = None       # "zh" | "en" | "zh-tw" | None
+    # ★ 可选解析器溯源（只存在于内存对象，**不入库**——to_row 列序契约不变，
+    #   无需 DB 迁移；缺省 None 与旧数据/旧构造完全兼容）：
+    parser: Optional[str] = None          # PARSER_BACKENDS 的实际产出者（"pymupdf4llm"/"docling"）；None=legacy 原生
+    parser_confidence: Optional[float] = None  # 解析器自评 0..1（pymupdf4llm=与原生文字层的字符覆盖率）
 
     @staticmethod
     def make_block_id(page_number: int, idx: int) -> str:
@@ -240,8 +258,10 @@ def emit_qc(report: QcReport) -> None:
     emit_event("qc", report=asdict(report))
 
 
-def emit_result(outputs: list[dict]) -> None:
-    emit_event("result", outputs=list(outputs))
+def emit_result(outputs: list[dict], **extra: Any) -> None:
+    """``result`` 事件。``extra`` 只允许**附加**键（如 ``parse`` 解析器路由报告），
+    ``outputs`` 的形状永不改变 —— job_manager/前端只认 ``outputs``。"""
+    emit_event("result", outputs=list(outputs), **extra)
 
 
 def emit_await_review(msg: str, pages_flagged: int = 0) -> None:
@@ -335,6 +355,13 @@ def is_page_number_line(text: str) -> bool:
 if __name__ == "__main__":
     print("# models.py self-test", file=sys.stderr)
     print(f"# STAGES = {len(STAGES)} stages: {', '.join(STAGES)}", file=sys.stderr)
+    print(f"# PARSER_BACKENDS = {PARSER_BACKENDS}; PROCESSING_PROFILES = {PROCESSING_PROFILES}; "
+          f"VISUAL_MODES = {VISUAL_MODES}", file=sys.stderr)
+    tb_prov = TextBlock(page_number=0, block_id="p0000b000", original_text="x",
+                        parser="pymupdf4llm", parser_confidence=0.99)
+    assert tb_prov.to_row("d")[3] == "x" and len(tb_prov.to_row("d")) == 12
+    assert TextBlock(page_number=0, block_id="b", original_text="y").parser is None
+    print("# TextBlock 溯源字段缺省 None、to_row 列数不变 ✓", file=sys.stderr)
     samples = ["12", "- 12 -", "— 12 —", "第12页", "第 12 页", "Page 12", "P.12", "-12-",
                "第三章 启程", "hello world"]
     for s in samples:

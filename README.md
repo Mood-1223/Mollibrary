@@ -1,190 +1,328 @@
-[中文](./README-CN.md) | **English**
+**English** | [中文](./README-CN.md)
 
 # 📚 Mollibrary
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
-[![Python](https://img.shields.io/badge/Python-3.9+-blue.svg)](https://www.python.org)
-[![WebUI](https://img.shields.io/badge/WebUI-Vue%203%20%2B%20FastAPI-brightgreen.svg)](./webui)
+[![Python](https://img.shields.io/badge/Python-3.10--3.12-blue.svg)](https://www.python.org)
+[![WebUI](https://img.shields.io/badge/WebUI-Vue%203%20%2B%20FastAPI-brightgreen.svg)](./webui/README.md)
 
-**Mollibrary** is an AI bilingual book translation tool built on top of the excellent [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker). It keeps the full power of the original CLI and adds a **ready-to-use WebUI console** — pick books, configure models, schedule translation windows, and watch live progress, all from your browser.
+Mollibrary is an AI bilingual book translation tool, built as a modified fork of [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker) (MIT). It keeps the full command-line power of the original and adds a ready-to-use **WebUI console** (FastAPI + Vue 3): book library, translation tasks, scheduled run windows, model settings, and document processing — all from your browser.
 
-Supported formats: `epub` / `txt` / `srt`. Works with any **OpenAI-compatible endpoint** (OpenAI, DeepSeek, Ollama, one-api relays, …) as well as Claude, Gemini, DeepL, Groq, xAI and more.
+Translation accepts `epub` / `txt` / `srt` input and works with any **OpenAI-compatible endpoint** (OpenAI, DeepSeek, Ollama, one-api relays, …), plus Claude, Gemini, DeepL, Groq, Tencent TranSmart, Caiyun, xAI and more. It can also set up a **local translation model** (llama.cpp + Tencent Hy-MT2-1.8B) on CPU, Vulkan GPU, or Apple Metal with one command.
 
-It also ships a **completely independent** document-processing pipeline: **PDF (including scans) → EPUB / AZW3 / MOBI / TXT**,
-with OCR, resumable checkpoints, a per-page human correction screen and a quality report — from the CLI or the WebUI. See [📄 Document processing](#-document-processing--pdf-to-azw3).
+The repository also ships a document-processing subsystem that is **fully isolated** from the translation system: **PDF (including scans) → reflowable EPUB**, which can then be translated and converted to **AZW3** via Calibre. See [PDF → reflowable EPUB → translate → AZW3](#8-pdf--reflowable-epub--translate--azw3).
 
-> ❤️ **Credits to the original**: This project is a modified version of [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker) by [Yihong0618](https://github.com/Yihong0618) ([MIT License](./LICENSE)) — **without the original there would be no Mollibrary. Please go give the upstream project a ⭐**.
+> ⚠️ This tool is intended for **public-domain works** or content you have the rights to. Read the [disclaimer](./disclaimer.md) before use.
 
-> ⚠️ This tool is intended **only for public-domain works**. Please read the [disclaimer](./disclaimer.md) before use.
+## Table of contents
 
----
+1. [Features](#1-features)
+2. [Workflow](#2-workflow)
+3. [Requirements](#3-requirements)
+4. [Installation & one-click launch](#4-installation--one-click-launch)
+5. [Quick start](#5-quick-start)
+6. [Model settings](#6-model-settings)
+7. [Run modes & device selection](#7-run-modes--device-selection)
+8. [PDF → reflowable EPUB → translate → AZW3](#8-pdf--reflowable-epub--translate--azw3)
+9. [Task history, versions, downloads & logs](#9-task-history-versions-downloads--logs)
+10. [Command line (CLI)](#10-command-line-cli)
+11. [Testing](#11-testing)
+12. [FAQ & limitations](#12-faq--limitations)
+13. [Security & privacy](#13-security--privacy)
+14. [Contributing](#14-contributing)
+15. [License & acknowledgment](#15-license--acknowledgment)
+16. [References](#references)
 
-## ✨ Highlights
+## 1. Features
 
-- **🖥️ WebUI console** — book library, translation tasks, scheduling, and model settings; no need to memorize CLI flags
-- **⏰ Scheduled translation windows** — e.g. run nightly `23:00 → 07:00` (overnight windows supported); auto-start, auto-pause, and auto-resume from checkpoint each day until the whole book is done
-- **📊 Live progress** — percentage bar, translation speed, ETA, and an SSE real-time log stream
-- **💾 Resumable** — checkpoints every 20 paragraphs; stop, crash, or scheduled pause and pick up exactly where you left off
-- **📖 TOC parsing** — auto-generated epub table of contents with per-chapter paragraph counts; translate only selected chapters
-- **🔐 Key hygiene** — API keys are passed to the translation process via a temp config file, never in command-line arguments
-- **⌨️ CLI fully preserved** — all original command-line usage still works, see [docs/](./docs/)
-- **📄 Document processing (independent subsystem)** — PDF → EPUB/AZW3: a 10-stage pipeline, OCR only where needed,
-  page-level caching, interrupt/resume at any point, per-page human correction (originals are never overwritten),
-  optional LLM proofreading (off by default, one-click revert) and a quality report
+- **Web console**: five pages — Library (upload / TOC tree / per-chapter selection), Task, Schedule, Settings, Documents — no CLI flags to memorize
+- **Scheduled translation windows**: a daily window (e.g. `23:00 → 07:00`, overnight supported) starts and stops automatically; across days it resumes from checkpoint until the whole book is done
+- **Live progress**: percentage bar, translation speed, ETA, and an SSE real-time log stream
+- **Resumable**: progress is saved every 20 paragraphs; stop, crash, or scheduled pause — pick up exactly where you left off
+- **Trial translation**: translate a few paragraphs first, saved separately from the formal run; formal output and checkpoints are untouched
+- **Smart segmentation**: long paragraphs are split by sentence into adjacent source/target pairs (about 320 characters by default) for side-by-side reading; paragraphs with links or emphasis keep their structure
+- **Output order**: source-first / translation-first / translation-only — pick one per task
+- **Glossary**: optional AI pre-scan builds a book-wide glossary for consistent naming, editable on the Task page
+- **Local translation model**: a built-in launcher for llama.cpp + Tencent Hy-MT2-1.8B — download, checksum, and service start are automated per device
+- **Document processing (independent subsystem)**: PDF → EPUB/AZW3/MOBI/TXT via a ten-stage pipeline with on-demand OCR, page-level caching, interrupt/resume anywhere, and a quality report
+- **CLI fully preserved**: every original command-line usage still works
 
-## 🚀 Quick start
+## 2. Workflow
 
-### Option 1: One-click WebUI launch (recommended, zero setup)
+```
+                ┌──────────────────────────────────────────────────┐
+  EPUB/TXT/SRT ──▶ Library ──▶ Task (or Schedule) ──▶ *_bilingual.epub ──▶ Kindle / e-reader
+                │                                                  │
+  PDF ──▶ Documents (10-stage pipeline) ──▶ reflowable EPUB ──┘
+                │                       └─▶ AZW3 / MOBI / TXT (Calibre needed for AZW3/MOBI)
+                └────── the two subsystems never block each other; their only
+                        junction: "send EPUB to the translation library"
+```
 
-Clone and run the launcher script — **no manual Python setup needed**:
+- Regular translation input is **EPUB / TXT / SRT**; PDF/AZW3/MOBI are never sent to translation directly — a PDF is first converted to EPUB by the document pipeline, then handed over via the bridge (the bridge sends EPUB only).
+- For the full PDF → EPUB → translate → AZW3 chain, see section 8.
+
+## 3. Requirements
+
+| Item | Requirement |
+| --- | --- |
+| OS | Windows 10/11, Linux, macOS |
+| Python | **3.10 / 3.11 / 3.12** (auto-detected by the launcher; 3.13 not supported — see FAQ) |
+| Network | Cloud models need access to their API; local-model setup downloads about 1.1 GB once |
+| GPU (optional) | Only for the local model: Windows/Linux use the Vulkan build (AMD/Intel/NVIDIA cards all go through Vulkan drivers), macOS Apple Silicon uses Metal. No GPU needed otherwise |
+| Calibre (optional) | Needed only for AZW3 / MOBI output; EPUB/TXT do not depend on it |
+| PDF deps (optional) | `requirements-pdf.txt`, needed for the document subsystem; translation works without it |
+
+## 4. Installation & one-click launch
+
+### Windows
+
+1. Install Python 3.10–3.12: `winget install Python.Python.3.12`, or download from [python.org](https://www.python.org/downloads/) and **check "Add python.exe to PATH"**.
+2. Double-click `webui\start_webui.bat`.
+
+The launcher prefers the `py` launcher and automatically skips the fake Microsoft Store python alias.
+
+### Linux / macOS
 
 ```bash
 git clone https://github.com/Mood-1223/Mollibrary.git
 cd Mollibrary
-
-# Linux / macOS
 bash webui/start_webui.sh
 ```
 
-On Windows, just double-click `webui\start_webui.bat`.
+Missing Python on Debian/Ubuntu: `sudo apt install python3.12 python3.12-venv`; Fedora/RHEL: `sudo dnf install python3.12`; macOS: `brew install python@3.12`.
 
-On first run the script automatically: finds a suitable Python (**3.10 / 3.11 / 3.12**) → creates a `.venv` inside the project → installs core + WebUI dependencies (~2–5 min) → starts the service. Subsequent runs start **instantly** (install is skipped when dependencies are unchanged).
+### What the launcher does (bootstrap.py)
 
-Open **http://127.0.0.1:8723**, then:
+On first run it automatically: finds a Python 3.10–3.12 → creates a project-local `.venv` → installs `requirements.txt` and `webui/requirements-webui.txt` (~2–5 min) → pre-checks the port → starts the service. Later runs start instantly (installation is skipped while dependencies are unchanged). The frontend is pre-built in `webui/frontend/dist`; no Node.js needed.
 
-1. **Library** — upload or pick a book; its table of contents is generated automatically
-2. **Task** — enter API Base / API Key / model name (the model list can be fetched automatically), choose a target language, hit *Start*
-3. Sip some tea and watch the progress bar do its thing ☕
+Launcher flags and environment variables:
 
-First-time setup: copy `config.example.json` to `config.json` and fill in your credentials (the real `config.json` is gitignored and will never be committed).
-
-> 💡 **Why Python 3.10–3.12?** `requirements.txt` is fully pinned by PDM, and several packages (`pydantic-core` / `tiktoken` / `tokenizers`) don't yet ship prebuilt wheels for Python 3.13, so the launcher skips unsuitable interpreters automatically. If you only have 3.13, install a 3.10–3.12 alongside it, or point `BBM_PYTHON` at one.
-
-**Environment variables & flags supported by the launcher:**
-
-| Variable / flag | Purpose |
+| Flag / variable | Purpose |
 | --- | --- |
-| `BBM_PYTHON` | Interpreter used to create the venv (path or command name) |
+| `--check` | Diagnose the environment without changing anything |
+| `--reinstall` | Ignore the cache stamp and force-reinstall dependencies |
+| `--recreate-venv` | Delete and recreate `.venv` |
+| `--python <path>` / `BBM_PYTHON` | Specify the interpreter |
+| `--configure-local` / `--setup-local` | Reconfigure the local translation model interactively |
+| `--local auto\|cpu\|gpu:N\|skip` | Non-interactive local-model mode |
+| `--stop-local` | Stop the llama-server started by this launcher |
 | `BBM_PIP_INDEX` | pip mirror, e.g. `https://pypi.tuna.tsinghua.edu.cn/simple` |
 | `BBM_WEBUI_HOST` / `BBM_WEBUI_PORT` | Service host / port (default `127.0.0.1:8723`) |
-| `--check` | Diagnose the environment without changing anything |
-| `--reinstall` | Force reinstall of dependencies |
-| `--recreate-venv` | Delete and recreate `.venv` |
+| `BBM_LLM_CACHE` / `BBM_LLM_PORT` / `BBM_LLM_NGL` | Local-model cache dir / port preference (default 8724) / GPU offload layers (default 16) |
+| `BBM_HF_MIRROR` / `BBM_GH_PROXY` | HuggingFace mirror / GitHub download proxy prefix |
 
-### Option 2: Manual install (if you already have a Python env)
+Manual install (if you already have a Python env):
 
 ```bash
-pip install -r requirements.txt              # core translation deps
-pip install -r webui/requirements-webui.txt  # WebUI deps (fastapi / uvicorn / python-multipart)
+pip install -r requirements.txt -r webui/requirements-webui.txt
 python webui/server.py
 ```
 
-### Option 3: CLI
+Docker (optional): the repo provides `Dockerfile` (CLI, entrypoint `make_book.py`) and `Dockerfile.webui` (WebUI, listening on 8723):
 
 ```bash
-# With a config.json in place, one command is enough
-python make_book.py --book_name test_books/animal_farm.epub --language zh-hans
-
-# Resume an interrupted translation
-python make_book.py --book_name test_books/animal_farm.epub --resume
-
-# Or pass everything explicitly
-python make_book.py --book_name test_books/animal_farm.epub \
-  --openai_key sk-xxxx --api_base https://api.openai.com/v1 --language zh-hans
+docker build -f Dockerfile.webui -t mollibrary-webui .
+docker run -p 8723:8723 mollibrary-webui
 ```
 
-The translated book is written to `${book_name}_bilingual.epub`. See [docs/cmd.md](./docs/cmd.md) for all CLI options.
+## 5. Quick start
 
-## 🖥️ WebUI overview
+1. Start the WebUI and open **http://127.0.0.1:8723**.
+2. Configure a model on the **Settings** page: follow the wizard for a local model, or enter an OpenAI-compatible API Base, model name, and API Key (model list can be fetched automatically; one-click connection test). Settings are written to `config.json` and shared with the CLI.
+3. Upload your own authorized EPUB on the **Library** page (no sample books are shipped with the repository). Convert PDFs to EPUB on the **Documents** page first.
+4. On the **Task** page pick source and target languages (source defaults to auto-detect by the model). Run a trial translation to check quality, translate selected chapters only, then start the full task.
+5. When done, read online in the Library or download `*_bilingual.epub` and import it to your Kindle via [Send to Kindle](https://www.amazon.co.jp/sendtokindle).
 
-| Module | What it does |
-| --- | --- |
-| 📚 Library | List / drag-and-drop upload / delete books; epub TOC tree and chapter stats; per-chapter selection |
-| ⚡ Task | Model name, API key/base, target language, temperature, translation-only mode, context memory, custom prompt, test mode; live progress + log terminal |
-| ⏰ Schedule | Daily run window (overnight supported) with auto start/stop/resume; countdown and scheduler log |
-| ⚙️ Settings | Default config management (writes `config.json`, also used by the CLI); one-click connection test; light/dark theme |
-| 📄 Documents | PDF upload / processing jobs / 10-stage progress / per-page human correction / EPUB·AZW3 downloads (never blocks translation) |
+You can also start from the command line:
 
-Details in [webui/README.md](./webui/README.md).
+```bash
+python make_book.py --book_name your_book.epub --language zh-hans
+```
 
-## 📄 Document processing / PDF to AZW3
+## 6. Model settings
 
-A pipeline that is **fully isolated from the translation system**, turning a PDF into an ebook you can read on a
-device — or feed straight back into the translation library:
+The Settings page stores the default configuration (written to `config.json` in the repo root; template in [config.example.json](./config.example.json)), shared by the WebUI and the CLI. **Source and target languages are chosen per task on the Task page**, not in Settings.
+
+### Local model (offline, no cloud needed)
+
+A built-in launcher downloads llama.cpp and the model file (sha256 verified), starts the service, and health-checks it:
+
+- Model: Tencent **Hy-MT2-1.8B** (`Hy-MT2-1.8B-Q4_K_M.gguf`, about 1.1 GB), with two local quality profiles: "Hy-MT2 fast" and "Hy-MT2 literary"
+- On first interactive launch it asks: **auto-detect GPU (recommended) / pick a GPU manually / CPU only / skip (use external API)**
+- The local service binds **127.0.0.1 only** (port preference 8724, auto-switches if taken) and never touches your external API settings; any failure warns clearly and keeps the external API — it never silently falls back
+- Reconfigure with `--configure-local` (interactive) or `--local auto|cpu|gpu:N|skip` (non-interactive); `--stop-local` stops the service
+- Related environment variables: `BBM_LLM_CACHE` (cache dir, default `webui/.llm-cache`), `BBM_LLM_PORT`, `BBM_LLM_NGL`, `BBM_HF_MIRROR`, `BBM_GH_PROXY`
+
+### Cloud models (you provide the API keys)
+
+- One unified **OpenAI-compatible** route: API Base, model name, API Key. Settings can fetch the model list from `{api_base}/models` and run a one-click connection test (translates one sentence)
+- Schedules persist only the model source and source language — **never keys**
+- Dedicated backends are also supported: Claude, Gemini, DeepL, Groq, xAI, Caiyun, Tencent TranSmart (CLI options like `--xxx_key`, or environment variables — see [docs/env_settings.md](./docs/env_settings.md))
+- Keys live only in your local `config.json` (gitignored); keep them safe
+
+## 7. Run modes & device selection
+
+"Run mode" concerns the **local translation model** inference device only. Cloud models are unaffected, and OCR in document processing is chosen separately per document task (it always runs locally on CPU).
+
+| Mode | Platform | Notes |
+| --- | --- | --- |
+| Vulkan GPU | Windows / Linux x64 | The general GPU route — AMD / Intel / NVIDIA cards all go through Vulkan drivers (no CUDA-specific build). `auto` detects a GPU; `gpu:N` selects one by index (device list comes from llama-server / `vulkaninfo` enumeration) |
+| CPU | All platforms | The official CPU build is used when you explicitly choose CPU-only; no GPU offload involved |
+| Metal | macOS Apple Silicon | The only GPU route on macOS |
+
+Runtime parameters are deliberately conservative: localhost-only binding, single concurrency, small context, and 16 GPU offload layers by default (tune with `BBM_LLM_NGL`) so it never monopolizes VRAM. After the first start, the launcher verifies GPU offload and runs a short test translation; only then is the contract saved to `webui/local_model.json`. Downloaded llama.cpp builds and model files are sha256-checked and deleted on mismatch.
+
+The CLI translation process itself is an ordinary Python subprocess and needs no GPU; inference happens in the service you connect to (local llama-server or a cloud API).
+
+## 8. PDF → reflowable EPUB → translate → AZW3
+
+Document processing is **fully isolated** from the translation system (separate process, separate SQLite database, separate `/api/doc/*` routes; PDFs never leak into the translation library). Creating a document-processing job runs the **fixed, fully automatic pipeline** — no human-correction or LLM-proofreading options are offered for new jobs. The backend proofread stage is retained for **backward compatibility only** and is skipped (disabled) for new WebUI jobs:
 
 ```
 PDF → analyze → extract → layout → ocr → order → chapters → (proofread) → epub → convert → qc
+      pages/kind  text layer   columns   scans only  order   chapters   LLM (legacy only, skipped for new jobs)  EPUB/TXT  AZW3/MOBI  report
 ```
+
+- **Parser routing**: pages with a text layer are extracted by **PyMuPDF4LLM** first (falls back to native extraction when it is not installed); complex/low-confidence layouts may optionally fall back to **Docling** structured parsing — when Docling is missing it degrades automatically with a warning and the pipeline never breaks.
+- **OCR only where needed**: text-layer pages use native extraction; only fully scanned pages get rendered and recognized (RapidOCR first, tesseract as fallback); on mixed pages only blank regions are recognized. OCR runs entirely on your machine — there is no cloud OCR.
+- **Resumable**: per-stage checkpoints plus page-level OCR cache; after an interruption, a stop, or a service restart, hit Resume and finished pages are never recomputed.
+- **Reflowable EPUB output**: relative CSS units only, stable paragraph IDs, two-level TOC navigation; an optional `visual_mode` embeds page renders at page boundaries (no promise of semantic understanding of images).
+- **AZW3 / MOBI are produced by Calibre's `ebook-convert`**: without Calibre the EPUB is still produced (document marked `completed_with_warnings`); install Calibre later and hit Resume on the same document to get the AZW3. The EPUB is always preserved.
+- **Translation bridge**: one click on "send to translation library" in the document details pushes the EPUB into the translation system, aligned by paragraph IDs. Hard rule: **the bridge sends EPUB only** — PDF/AZW3/MOBI are never handed to translation directly.
+
+Command-line equivalent:
 
 ```bash
-pip install -r requirements-pdf.txt          # optional deps; translation keeps working without them
+pip install -r requirements-pdf.txt        # optional; translation works without it
 
-python make_ebook.py --pdf mybook.pdf --formats epub,azw3            # end to end
-python make_ebook.py --pdf scan.pdf --ocr auto --ocr-dpi 300         # scanned book
-python make_ebook.py --pdf scan.pdf --mode review                    # stop for human correction
-python make_ebook.py --doc-id <ID> --from-review --formats epub,azw3 # build after correcting
-python make_ebook.py --info                                          # capability probe (OCR / Calibre)
+python make_ebook.py --pdf mybook.pdf --formats epub,azw3      # text-layer PDF, all the way
+python make_ebook.py --pdf scan.pdf --ocr auto --ocr-dpi 300   # scanned book, higher DPI
+python make_ebook.py --doc-id <ID> --resume                    # resume after an interruption
+python make_ebook.py --info                                    # capability probe (OCR / Calibre)
 ```
 
-Or click **「Documents」** in the WebUI sidebar: drag in a PDF → choose options → watch the 10 stages →
-(optionally) correct page by page → download EPUB/AZW3 → one click to send the EPUB to the translation library.
+In the WebUI: sidebar **Documents** → drag in a PDF (deduplicated by SHA-256) → create the job → watch the ten stages and live logs → download EPUB/AZW3 → optionally "send to translation library".
 
-Highlights:
+Full details (dependency-conflict warnings, environment variables, data layout, troubleshooting, API reference) in [docs/document_processing.md](./docs/document_processing.md).
 
-- **OCR only where it is needed** — pages with a text layer use native extraction, scans get rendered,
-  mixed pages are recognized only in the blank regions.
-- **Interrupt at any time** — per-stage checkpoints plus page-level OCR cache; `--resume` (or the *Resume* button)
-  continues from the breakpoint and never recomputes finished pages.
-- **Recognized text is never overwritten** — originals and corrections live in separate tables joined by a
-  `COALESCE` view; the correction UI shows both side by side.
-- **LLM proofreading is off by default** — when enabled it writes rows tagged `corrected_by='llm'` that can be
-  reverted per page or document-wide without touching human corrections.
-- **Calibre is optional** — without it you simply don't get AZW3/MOBI: the EPUB is still produced and the document
-  ends in `completed_with_warnings`. Install Calibre later and hit **Resume** — only the `convert` stage re-runs.
-- **Never interferes with translation** — separate process, separate SQLite database, separate `/api/doc/*` routes;
-  `pdf` was deliberately **not** added to the translation library's format whitelist.
-- **Private** — OCR runs entirely on your machine (RapidOCR / tesseract); there is no cloud OCR and no PDF leaves the box.
+## 9. Task history, versions, downloads & logs
 
-Full details (dependency-conflict warning, environment variables, data layout, keyboard shortcuts, troubleshooting,
-API reference) in [docs/document_processing.md](./docs/document_processing.md).
+- **Task history**: every translation run is persisted under `webui/runs/<run_id>/` (with its task.log), indexed in `runs.json` and browsable on the Task page
+- **Version archive**: finished or stopped outputs are archived under `webui/runs/versions/`; trial and formal translations are saved independently and never overwrite each other, ready to download at any time
+- **Downloads**: translations are downloadable from the Library and Task pages (`*_bilingual.epub` and more); document outputs EPUB/AZW3/MOBI/TXT are downloadable from the document details (paths are strictly confined to the data directory)
+- **Logs**: translation tasks have an SSE live stream (`/api/task/stream`) and per-run replay (`/api/task/runs/{run_id}/log`); document processing has its own SSE stream and `run.jsonl` event replay
+- **Checkpoints**: translation progress is saved every 20 paragraphs; stopping a task triggers a save, and you can resume anytime
 
-## ⚙️ Configuration
+## 10. Command line (CLI)
 
-`config.json` (see `config.example.json`):
+Translation (the original bilingual_book_maker usage is fully preserved):
 
-| Field | Description |
+```bash
+# Using config.json (written by the Settings page, or copied from config.example.json)
+python make_book.py --book_name your_book.epub --language zh-hans
+
+# Everything explicit
+python make_book.py --book_name book.epub \
+  --openai_key <your-api-key> --api_base https://api.openai.com/v1 \
+  --model gpt4o --language zh-hans --source_language auto
+
+# First 10 paragraphs only / resume
+python make_book.py --book_name book.epub --test
+python make_book.py --book_name book.epub --resume
+```
+
+| Common flags | Purpose |
 | --- | --- |
-| `model` | Translation backend: `chatgptapi` / `claude` / `gemini` / `deepl` / `groq` / `xai` / `litellm` … |
-| `api_key` | API key for that backend |
-| `api_base` | OpenAI-compatible endpoint URL (omit for official OpenAI) |
-| `model_name` | Model id, e.g. `gpt-4o-mini` |
-| `language` | Target language code, e.g. `zh-hans` (Simplified Chinese), `ja` (Japanese) |
+| `--book_name` | Input file: `epub` / `txt` / `srt` |
+| `--config` | JSON config file (defaults to `config.json` in the repo root) |
+| `-m` / `--model` | `chatgptapi` (general OpenAI-compatible route), `claude`, `gemini`, `deepl`, `groq`, `xai`, `google`, `caiyun`, `tencentransmart`, `customapi`, …; Ollama via `--ollama_model` |
+| `--language` / `--source_language` | Target language (e.g. `zh-hans`, `ja`; full list in [docs/model_lang.md](./docs/model_lang.md)) / source language (`auto` = model detects it) |
+| `--translation-profile` | `standard` / `hymt_fast` (Hy-MT2 fast) / `hymt_literary` (Hy-MT2 literary) |
+| `--test` / `--test_num` | Translate only the first N paragraphs for verification |
+| `--resume` | Resume from checkpoint |
+| `--glossary` | Enable the glossary |
 
-## 🗂️ Project structure
+Output is `*_bilingual.epub` (output order, glossary, and segmentation length are also configurable). All flags in [docs/cmd.md](./docs/cmd.md); custom prompts in [docs/prompt.md](./docs/prompt.md).
 
-```
-Mollibrary/
-├── make_book.py            # CLI entry point
-├── book_maker/             # Translation core (loaders + translators)
-├── webui/                  # 🆕 WebUI console (FastAPI + Vue 3)
-│   ├── server.py           #    Backend: task manager / SSE / scheduler
-│   └── frontend/           #    Frontend source (build output in frontend/dist)
-├── make_ebook.py           # 🆕 Document-processing CLI entry (sibling of make_book.py, no interference)
-├── document_processing/    # 🆕 PDF → EPUB/AZW3 subsystem (incl. DESIGN.md / CONTRACT.md)
-├── doc_library/            # 🆕 Data dir for documents (SQLite + source PDFs + outputs, gitignored)
-├── extract_progress.py     # 🆕 Extract resume progress from a temp book
-├── recover_progress.py     # 🆕 Progress recovery helper
-├── config.example.json     # 🆕 Config template
-├── test_books/             # Sample books
-└── docs/                   # CLI documentation
+For the document-processing CLI (`make_ebook.py`), see section 8 and [docs/document_processing.md](./docs/document_processing.md).
+
+## 11. Testing
+
+```bash
+# Linux/macOS
+.venv/bin/python -m pytest tests/ -q
+
+# Windows
+.venv\Scripts\python.exe -m pytest tests/ -q
 ```
 
-## ⚖️ License & Credits
+- Document-processing tests run offline; cases needing an OCR engine or Calibre carry pytest markers (`ocr` / `slow` / `calibre`) and skip automatically when the environment lacks them
+- Translation integration tests (`tests/test_integration.py`) need a working external translation service and keys
+- `tests/fixtures/` contains generated offline fixtures (regenerate them with [tests/gen_test_pdfs.py](./tests/gen_test_pdfs.py)); legacy online tests may optionally use untracked `test_books/` files and are explicitly skipped when those are absent
 
-This project is a modified version of [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker) by [Yihong0618](https://github.com/Yihong0618), released under the [MIT License](./LICENSE) — **without the original there would be no Mollibrary; please go give the upstream project a ⭐**. The WebUI also drew inspiration from some of the design ideas in [AstrBot](https://github.com/AstrBotDevs/AstrBot), which we gratefully acknowledge.
+## 12. FAQ & limitations
 
-Changes in this fork: a WebUI console (FastAPI + Vue 3 with scheduling), `config.json` loading, checkpoint extraction/recovery helpers, and translation resilience/timeout improvements.
+**Q: Why Python 3.10–3.12?**
+`requirements.txt` is fully pinned by PDM, and packages like `pydantic-core` / `tiktoken` / `tokenizers` have no prebuilt wheels for 3.13 yet, so the launcher skips 3.13. You can point `BBM_PYTHON` at a 3.10–3.12 interpreter.
 
-## ⚠️ Disclaimer
+**Q: Port 8723 is taken?**
+`BBM_WEBUI_PORT=8724 bash webui/start_webui.sh` (on Windows, `set BBM_WEBUI_PORT=8724` first). Find the occupant: `lsof -i :8723` (Windows: `netstat -ano | findstr 8723`).
 
-For learning purposes and **public-domain** works only. See [disclaimer.md](./disclaimer.md) for the full terms.
+**Q: pip downloads fail or time out?**
+Use a mirror: `BBM_PIP_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple`; on corporate/campus networks set `HTTP_PROXY` / `HTTPS_PROXY`.
+
+**Q: AZW3 never appears?**
+AZW3/MOBI need Calibre's `ebook-convert`. Install it, then hit Resume on the same document — the EPUB is unaffected.
+
+**Q: Google-model translation breaks after installing the PDF deps?**
+protobuf got upgraded. Run `pip install "protobuf>=4.25.8,<5"`, then `pip check`. Do not loosen the upper bound in `requirements-pdf.txt`.
+
+**Q: Translation quality is poor?**
+Validate on a small scope first (`--test` or trial translation); try another model; tune the prompt ([docs/prompt.md](./docs/prompt.md)); note that the local Hy-MT2-1.8B is a small model meant for fast drafts and does not match frontier cloud models.
+
+**Limitations (stated plainly)**:
+
+- The document pipeline targets **plain-text PDFs**; scanned books rely on OCR for text recovery. It makes **no promise** about: semantic understanding of images (illustrations can only be embedded as renders via `visual_mode`), code blocks, complex math formulas, or complex tables.
+- OCR quality depends on scan quality and DPI; always proofread recognized text yourself.
+- The document→translation bridge sends EPUB only; PDF/AZW3/MOBI are not translated directly (regular translation input: EPUB/TXT/SRT). EPUB TOC navigation is capped at two levels (deeper headings stay in the body).
+- A schedule currently binds one book at a time; outside the window it pauses and resumes in the next window.
+- Cloud API costs, rate limits, and availability are determined by your provider.
+
+More troubleshooting in [webui/README.md](./webui/README.md) and [docs/document_processing.md](./docs/document_processing.md).
+
+## 13. Security & privacy
+
+- **Key hygiene**: API keys are user-provided and stored only in your local `config.json` (gitignored, never committed); the WebUI passes keys to the translation subprocess via a temp config file, **never as command-line arguments**; the config API returns keys masked; schedules never persist keys; document-job config snapshots are redacted.
+- **Local-first**: OCR (RapidOCR / tesseract) runs entirely on your machine — there is **no cloud OCR** — and PDFs and recognition results never leave it; the local translation model binds `127.0.0.1` only.
+- **Outbound traffic**: happens only when you use a cloud model. The LLM-proofreading stage applies only to legacy/manual configuration — it is not part of the new-job UI and is skipped for new WebUI jobs; when manually configured against a local Ollama it stays offline.
+- **Confinement**: document download endpoints are path-restricted to the data directory, and run identifiers are validated.
+- **Localhost by default**: the WebUI binds `127.0.0.1` unless you change it; if you expose it via `0.0.0.0`, set up your own access control and key management.
+
+## 14. Contributing
+
+Issues and PRs are welcome:
+
+- Frontend: `cd webui/frontend && npm install && npm run dev` (proxies `/api` to 127.0.0.1:8723); builds output to `frontend/dist` (committed to git and served by the backend), so run `npm run build` after changes
+- Python: install deps into the launcher-maintained `.venv` and run the tests from section 11
+- Keep changes focused and include reproduction steps; the document subsystem's design specs live in [document_processing/DESIGN.md](./document_processing/DESIGN.md) and [document_processing/CONTRACT.md](./document_processing/CONTRACT.md)
+
+## 15. License & acknowledgment
+
+This project is a modified version of [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker) by [Yihong0618](https://github.com/Yihong0618), released under the [MIT License](./LICENSE) (which retains the original copyright notice) — **without the original there would be no Mollibrary; consider starring the upstream project**.
+
+Main changes in this fork: a WebUI console (FastAPI + Vue 3, with scheduling and task history), `config.json` loading, a local translation-model launcher, translation profiles and checkpoint extract/recovery helpers, and an independent PDF→EPUB document-processing subsystem.
+
+Please read the [disclaimer](./disclaimer.md) before use: this project is for learning purposes and for public-domain or authorized content only.
+
+## References
+
+The projects below are the foundation or components of Mollibrary; only the borrowing is described — no endorsement implied:
+
+- [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker) — the upstream this fork is based on; the translation core (loaders/translators/CLI) follows its structure
+- [PyMuPDF4LLM](https://github.com/pymupdf/pymupdf4llm) — the first-choice parser for text-layer pages in document processing
+- [Docling](https://github.com/DS4SD/docling) — the optional structured fallback parser for complex/low-confidence layouts
+- [Calibre](https://calibre-ebook.com/) — its `ebook-convert` performs the EPUB → AZW3/MOBI conversion
+- [EbookLib](https://github.com/aerkalov/ebooklib) — the EPUB read/write library used by both the translation and the build layers
+- [RapidOCR](https://github.com/RapidAI/RapidOCR) — the local OCR engine for scanned pages
+- [AstrBot](https://github.com/AstrBotDevs/AstrBot) — some WebUI console design ideas were drawn from it

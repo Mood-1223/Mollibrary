@@ -7,7 +7,7 @@ from os import environ
 from itertools import cycle
 import json
 
-from openai import AzureOpenAI, OpenAI, RateLimitError
+from openai import AzureOpenAI, DefaultHttpxClient, OpenAI, RateLimitError
 from rich import print
 
 from .base_translator import Base
@@ -53,10 +53,21 @@ GPT4o_MODEL_LIST = [
 
 class ChatGPTAPI(Base):
     DEFAULT_PROMPT = "Please help me to translate,`{text}` to {language}, please return only translated content not include the origin text"
+    DEFAULT_PROMPT_WITH_SOURCE = (
+        "Please help me to translate,`{text}` from {source_language} to {language}, "
+        "please return only translated content not include the origin text"
+    )
     HYMT_PROMPT = (
         "Translate the following text into {language}. Note that you must ONLY "
         "output the translated result without any additional explanation:\n{text}"
     )
+    HYMT_PROMPT_WITH_SOURCE = (
+        "Translate the following text from {source_language} into {language}. "
+        "Note that you must ONLY output the translated result without any "
+        "additional explanation:\n{text}"
+    )
+    # {source_language} 在「自动识别」下的占位文案（绝不能把 auto 当成语言名传给目标语言）
+    AUTO_SOURCE_DISPLAY = "the auto-detected source language"
 
     def __init__(
         self,
@@ -69,6 +80,7 @@ class ChatGPTAPI(Base):
         context_flag=False,
         context_paragraph_limit=0,
         translation_profile="standard",
+        source_language=None,
         **kwargs,
     ) -> None:
         super().__init__(key, language)
@@ -76,11 +88,18 @@ class ChatGPTAPI(Base):
         # Set timeout: 60s connect, 120s read (default was no timeout → hangs)
         import httpx
         _timeout = httpx.Timeout(60.0, read=120.0, write=60.0, connect=30.0)
+        # 代理安全客户端：系统代理为 socks:// 等时归一化挂载，避免 OpenAI SDK
+        # 默认 trust_env=True 的客户端在创建阶段即抛 Unknown scheme。
+        from ..utils import safe_httpx_kwargs
+        _client_kwargs, _proxy_warnings = safe_httpx_kwargs(timeout=_timeout, api_base=api_base)
+        for _warning in _proxy_warnings:
+            print(f"[proxy] {_warning}")
         self.openai_client = OpenAI(
             api_key=next(self.keys),
             base_url=api_base,
             timeout=_timeout,
             max_retries=0,  # we handle retries ourselves with exponential backoff
+            http_client=httpx.Client(**_client_kwargs),
         )
         self.api_base = api_base
         # Track consecutive failures to detect persistent problems
@@ -93,6 +112,9 @@ class ChatGPTAPI(Base):
         self.translation_profile = translation_profile or "standard"
         if self.translation_profile not in {"standard", "hymt_fast", "hymt_literary"}:
             raise ValueError(f"unsupported translation profile: {self.translation_profile}")
+        self.source_language = (source_language or "").strip() or None
+        if self.source_language and self.source_language.lower() == "auto":
+            self.source_language = None  # auto = 交给模型自动判断，不写进提示
         self.custom_prompt = bool(prompt_template)
 
         self.prompt_template = (
@@ -132,13 +154,20 @@ class ChatGPTAPI(Base):
         self.model = next(self.model_list)
 
     def create_messages(self, text, intermediate_messages=None):
-        template = (
-            self.HYMT_PROMPT
-            if self.translation_profile.startswith("hymt_") and not self.custom_prompt
-            else self.prompt_template
-        )
+        if self.translation_profile.startswith("hymt_") and not self.custom_prompt:
+            template = (
+                self.HYMT_PROMPT_WITH_SOURCE if self.source_language else self.HYMT_PROMPT
+            )
+        else:
+            template = self.prompt_template
+            if not self.custom_prompt and self.source_language:
+                template = self.DEFAULT_PROMPT_WITH_SOURCE
         content = template.format(
-            text=text, language=self.language, crlf="\n"
+            text=text,
+            language=self.language,
+            crlf="\n",
+            # 自定义模板含 {source_language} 时在此替换；不含则此参数被忽略（继续兼容）
+            source_language=self.source_language or self.AUTO_SOURCE_DISPLAY,
         )
 
         sys_content = self.system_content or self.prompt_sys_msg.format(crlf="\n")
@@ -484,11 +513,16 @@ class ChatGPTAPI(Base):
 
     def set_deployment_id(self, deployment_id):
         self.deployment_id = deployment_id
+        from ..utils import safe_httpx_kwargs
+        client_kwargs, proxy_warnings = safe_httpx_kwargs(api_base=self.api_base)
+        for warning in proxy_warnings:
+            print(f"[proxy] {warning}")
         self.openai_client = AzureOpenAI(
             api_key=next(self.keys),
             azure_endpoint=self.api_base,
             api_version="2023-07-01-preview",
             azure_deployment=self.deployment_id,
+            http_client=DefaultHttpxClient(**client_kwargs),
         )
 
     def set_gpt35_models(self, ollama_model=""):

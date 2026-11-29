@@ -13,16 +13,17 @@ positioning; reflow is guaranteed.
 
 from __future__ import annotations
 
-import html
 import sys
 from pathlib import Path
 from typing import Optional
 
 try:
     from . import chapter_detector, models, storage
+    from . import reflow_output
 except ImportError:  # 直接以脚本方式运行（python document_processing/ebook_builder.py）
     import chapter_detector  # type: ignore[no-redef]
     import models  # type: ignore[no-redef]
+    import reflow_output  # type: ignore[no-redef]
     import storage  # type: ignore[no-redef]
 
 Chapter = models.Chapter
@@ -85,7 +86,12 @@ def paragraphs_from_db(conn, document_id: str, *, join: bool = True,
     ``stitch`` 打开跨块段落缝合（见 ``reading_order.should_stitch``）：很多 PDF
     一个块就是一行，不缝的话成书是「每行一段」，在 Kindle 上不可读。缝合需要
     bbox，所以这里把 ``ocr_blocks.bbox`` 一并读出来交给分析层。
-    一次调用覆盖全书（而非逐页），版心左右边界的分位统计才可信。"""
+    一次调用覆盖全书（而非逐页），版心左右边界的分位统计才可信。
+
+    ★ 派生输出清洗：返回文本统一过
+      :func:`reflow_output.sanitize_derived_text`（U+FFFD / 非法控制字符 →
+      空格，原文在库里保持原样）。QC 的正文覆盖率与空章统计走同一入口，
+      所以「库里源文本有坏字符」与「成书里有坏字符」从此是两件事。"""
     ro = _import_reading_order()
     blocks: list[models.TextBlock] = []
     for row in storage.iter_effective_book(conn, document_id, body_only=True):
@@ -101,7 +107,13 @@ def paragraphs_from_db(conn, document_id: str, *, join: bool = True,
             order_index=int(row["order_index"] or 0),
             lang_hint=row["lang_hint"],
         ))
-    return ro.paragraphs_with_anchors(blocks, join=join, stitch=stitch)
+    pairs = ro.paragraphs_with_anchors(blocks, join=join, stitch=stitch)
+    out: list[tuple[str, str]] = []
+    for text, anchor in pairs:
+        text = reflow_output.sanitize_derived_text(text)
+        if text:
+            out.append((text, anchor))
+    return out
 
 
 def chapters_from_db(conn, document_id: str, para_anchors: list[tuple[str, str]],
@@ -127,14 +139,14 @@ def chapters_from_db(conn, document_id: str, para_anchors: list[tuple[str, str]]
 
 # Kindle / 水墨屏友好：只用相对单位；无固定宽度、无绝对定位。
 # 首章标题用 .chapter-first-heading 取消 page-break-before（否则阅读器首页前插空页）。
-_CSS_TEXT = """body { margin: 0; padding: 0; }
-p { line-height: 1.6; margin: 0.8em 0; text-indent: 2em; }
-h1, h2, h3 { line-height: 1.2; page-break-before: always; page-break-after: avoid; }
-h1.chapter-first-heading, h2.chapter-first-heading, h3.chapter-first-heading { page-break-before: avoid; }
-img { max-width: 100%; }
-"""
+# CSS 本体挪到 reflow_output.KINDLE_CSS（与段落 ID / 视觉模式同层维护），
+# 这里保留旧常量名做别名，老调用方不受影响。
+_CSS_TEXT = reflow_output.KINDLE_CSS
 
 _COVER_CANDIDATES = ("cover.jpg", "cover.png")  # cover.py 的两种落盘名
+
+#: structured 模式下整页图像 appendix 的文件名（不算章节，QC/桥接都会跳过它）
+_VISUAL_FILE_NAME = "visual.xhtml"
 
 
 def _heading_tag(level: int) -> str:
@@ -145,49 +157,38 @@ def _oneline(text: str) -> str:
     return " ".join((text or "").split())
 
 
-def _chapter_xhtml(ch: Chapter, first: bool, base_title: Optional[str] = None) -> str:
+def _chapter_xhtml(ch: Chapter, first: bool, base_title: Optional[str] = None, *,
+                   ids: Optional[list[str]] = None,
+                   pages: Optional[list[Optional[int]]] = None,
+                   page_images: Optional[dict[int, str]] = None) -> str:
     """One chapter's body HTML — every text node passes html.escape.
 
     章节守恒要求标题段落仍留在 ``ch.paragraphs`` 里（它是输入段落之一），
     但渲染时若首个段落就是章标题本身，则跳过它——标题已经以 ``<h1>`` 形式
     呈现，避免重复行（不影响 DB/章节守恒，只影响这一层派生排版）。
     ``base_title`` 用于 split_long_chapter 之后的子章：它们的标题带
-    「（i/n）」后缀，但正文首段仍是原标题。"""
-    tag = _heading_tag(ch.level)
-    cls = f' class="{tag} chapter-first-heading"' if first else ""
-    esc_title = html.escape(ch.title, quote=False)
-    parts = [f"<{tag}{cls}>{esc_title}</{tag}>"]
-    paras = ch.paragraphs
-    title_forms = {_oneline(ch.title)}
-    if base_title:
-        title_forms.add(_oneline(base_title))
-    if paras and _oneline(paras[0]) in title_forms:
-        paras = paras[1:]
-    for p in paras:
-        parts.append(f"<p>{html.escape(p, quote=False)}</p>")
-    return "<html><body>" + "".join(parts) + "</body></html>"
+    「（i/n）」后缀，但正文首段仍是原标题。
+
+    ``ids`` / ``pages`` 与 ``ch.paragraphs`` 平行（reflow_output 分配的稳定
+    段落 ID / 0 基页号）；``page_images`` 是「页 → 相对 href」，在页界插图。
+    渲染本体在 :func:`reflow_output.render_chapter_xhtml`。"""
+    return reflow_output.render_chapter_xhtml(
+        ch, first, base_title=base_title, ids=ids, pages=pages,
+        page_images=page_images)
 
 
 def _build_toc(entries: list[tuple[object, Chapter]]) -> tuple:
     """Turn (EpubHtml, Chapter) pairs into ebooklib's nested toc tuple.
 
-    Level-1 items are top-level; the first level-≥2 item folds its parent
-    into ``(parent, [children...])`` (ebooklib's nested-toc convention,
-    verified against 0.18's ``_create_section``)."""
-    nodes: list[list] = []  # [item, children|None]
-    for item, ch in entries:
-        level = int(ch.level or 1)
-        if level <= 1 or not nodes:
-            nodes.append([item, None])
-        else:
-            if nodes[-1][1] is None:
-                nodes[-1][1] = []
-            nodes[-1][1].append(item)
-    return tuple(n[1] and (n[0], n[1]) or n[0] for n in nodes)
+    ★ 导航树**最多两层**（reflow_output.build_toc 硬上限）：一级章置顶，
+      level ≥ 2 全部折进最近一个一级章的子层；level 3+ 的标题仍以 ``<h3>``
+      留在正文里，只是不再下钻导航树。"""
+    return reflow_output.build_toc(entries)
 
 
 def _chapters_from_rows(rows: list[dict],
-                        para_anchors: list[tuple[str, str]]) -> list[Chapter]:
+                        para_anchors: list[tuple[str, str]], *,
+                        prune: bool = True) -> list[Chapter]:
     """Rebuild ``Chapter`` objects from persisted chapter rows (缺陷 1 / R10).
 
     章节表只存标题/层级/页号/**锚点**，正文段落从不落库（DESIGN §7.6：段落重组
@@ -256,14 +257,17 @@ def _chapters_from_rows(rows: list[dict],
     for k, row in enumerate(rows):
         begin, end = starts[k], (starts[k + 1] if k + 1 < len(starts) else n)
         chapters.append(Chapter(
-            title=str(row.get("title") or ""),
+            title=reflow_output.sanitize_derived_text(str(row.get("title") or "")),
             level=max(1, _to_int(row.get("level"), 1) or 1),
             paragraphs=[t for t, _a in para_anchors[begin:end]],
             page_start=max(0, _to_int(row.get("page_start"), 0)),
             first_block=row.get("first_block"),
             source=str(row.get("source") or "heuristic"),
         ))
-    return chapters
+    # 行里有空章（旧库/锚点重合的相邻行）也折叠——渲染层与 QC 用同一规则，
+    # 「EPUB 不生成空 XHTML」的守恒保证不依赖 chapters 表是否新鲜。
+    # QC 统计传 prune=False：空章必须先留痕（empty_chapters）再由渲染层折叠。
+    return chapter_detector.prune_empty_chapters(chapters) if prune else chapters
 
 
 def _chapters_preferring_rows(conn, document_id: str,
@@ -284,7 +288,9 @@ def _chapters_preferring_rows(conn, document_id: str,
     rows = storage.list_chapters(conn, document_id)
     if rows and (any(str(r.get("source")) == "manual" for r in rows)
                  or str(mode or "auto") == "auto"):
-        chapters = _chapters_from_rows(rows, para_anchors)
+        # 不在这里折叠：空章导航要归首个有效后代，折叠统一由 build_epub/
+        # build_txt 的渲染层做（同一过滤规则，EPUB 与 TXT 章节仍一致）。
+        chapters = _chapters_from_rows(rows, para_anchors, prune=False)
         if chapters:
             models.emit_log(f"沿用库中已存章节：{len(chapters)} 章", "info")
             return chapters
@@ -307,6 +313,14 @@ def build_epub(conn, cfg, document_id: str, out_path, *,
          的人工章节，``--stage epub`` / ``--from-review`` 续跑走这条）；
       ③ :func:`chapters_from_db`（读书签快照按 ``cfg.chapters`` 重新分章）。
       ②/③ 谁赢由 :func:`_chapters_preferring_rows` 决定，``build_txt`` 用同一函数。
+
+    视觉模式（``cfg.visual_mode``，旧配置缺属性 = ignore，行为与历史版本一致）：
+      * ``ignore`` —— 纯文字（默认）；
+      * ``images`` —— 有插图的页在页界嵌入渲染图（``workdir/render/page_*.png``）；
+      * ``structured`` —— 再补整页扫描页（无正文的页落到 ``visual.xhtml`` appendix）。
+    稳定段落 ID：``chapters=None`` 路径手里有锚点 → ``pa-{page}-{block_id}``；
+    显式传入 chapters 的路径不为 ID 重读全书 → 内容派生 ``px-{sha1[:10]}``。
+    两组 ID 都只依赖内容/源块，重建必得同一结果（book_maker 双语对齐、QC 用）。
     """
     from ebooklib import epub  # 核心依赖，但保持模块导入轻量
 
@@ -315,6 +329,7 @@ def build_epub(conn, cfg, document_id: str, out_path, *,
 
     doc_row = storage.get_document(conn, document_id) or {}
 
+    para_anchors: Optional[list[tuple[str, str]]] = None
     if chapters is None:
         # 只有自己算章节时才需要全书段落；编排层传进来时它们已经在内存里了，
         # 再读一遍全书既浪费也可能与 chapters 阶段用了不同的 join/stitch 设置。
@@ -328,17 +343,39 @@ def build_epub(conn, cfg, document_id: str, out_path, *,
     elif not any(ch.paragraphs for ch in chapters):
         models.emit_log("文档正文为空，EPUB 将只含占位章节", "warn")
     # (章, 原标题) 对：split_long_chapter 会把标题改成「原（i/n）」，渲染去重需要原标题
-    render: list[tuple[Chapter, str]] = [(ch, ch.title) for ch in chapters]
+    render_all: list[tuple[Chapter, str]] = [(ch, ch.title) for ch in chapters]
+    # spine 硬保证：零段落空章不进渲染列表（调用方传入的 chapters 也一样）。
+    # 空章折叠不减任何段落，守恒与稳定 ID 都不受影响；导航条目保留，
+    # 指向首个有效后代（其后第一个非空章）的文件。
+    pruned = [(ch, base) for ch, base in render_all if ch.paragraphs]
+    if len(pruned) != len(render_all):
+        models.emit_log(
+            f"渲染层折叠 {len(render_all) - len(pruned)} 个零段落空章"
+            "（导航归首个有效后代，不生成空 XHTML）", "info")
+    first_nonempty_after: list[int] = []
+    pi = 0
+    for ch, _base in render_all:
+        first_nonempty_after.append(pi)
+        if ch.paragraphs:
+            pi += 1
+    render = pruned
+    first_part: list[int] = []
     if int(cfg.chapter_split_chars or 0) > 0:
         split: list[tuple[Chapter, str]] = []
         for ch, base in render:
+            first_part.append(len(split))
             for part in chapter_detector.split_long_chapter(ch, int(cfg.chapter_split_chars)):
                 split.append((part, base))
         render = split
+    else:
+        first_part = list(range(len(render)))
     if not render:  # 极端兜底：空书也要是可打开的合法 EPUB
         only = Chapter(title="全文", source="single")
         render = [(only, only.title)]
+        first_part = [0]
     chapters = [ch for ch, _ in render]
+    # 稳定段落 ID + 每段页号（锁步对不上时 reflow_output 会整体退回内容派生 ID）
+    para_ids, para_pages = reflow_output.assign_paragraph_ids(chapters, para_anchors)
 
     book = epub.EpubBook()
     book.set_identifier(document_id)
@@ -371,23 +408,83 @@ def build_epub(conn, cfg, document_id: str, out_path, *,
                     models.emit_log(f"封面嵌入失败（跳过，不影响成书）：{exc}", "warn")
                 break
 
+    # -- 视觉模式：页级渲染图嵌入（ignore 模式零开销，旧行为） ----------------
+    visual_mode = reflow_output.resolve_visual_mode(cfg)
+    page_entries: list[dict] = []
+    if visual_mode in ("images", "structured") and workdir is not None:
+        page_entries = reflow_output.collect_page_images(
+            conn, document_id, workdir, visual_mode)
+        missing = [e for e in page_entries if not e["exists"]]
+        if missing:
+            models.emit_log(
+                f"视觉模式 {visual_mode}：{len(missing)} 页的渲染图尚未生成"
+                f"（workdir/render/page_*.png），这些页暂不入书", "warn")
+    for e in page_entries:
+        if not e["exists"]:
+            continue
+        media = reflow_output.media_type_for(e["path"])
+        if media is None:
+            continue
+        try:
+            book.add_item(epub.EpubItem(
+                uid=f"img-p{int(e['page']):04d}", file_name=e["href"],
+                media_type=media, content=Path(str(e["path"])).read_bytes()))
+            e["embedded"] = True
+        except OSError as exc:
+            models.emit_log(f"插图读取失败（跳过第 {e['page'] + 1} 页）：{exc}", "warn")
+    covered_pages = {p for row in para_pages for p in row if p is not None}
+    inline_images = {e["page"]: e["href"] for e in page_entries
+                     if e.get("embedded") and e["page"] in covered_pages}
+
     entries: list[tuple[object, Chapter]] = []
     for i, (ch, base_title) in enumerate(render):
         item = epub.EpubHtml(title=ch.title, file_name=f"chap_{i:04d}.xhtml",
                              media_type="application/xhtml+xml")
-        item.content = _chapter_xhtml(ch, first=(i == 0), base_title=base_title).encode("utf-8")
+        item.content = _chapter_xhtml(
+            ch, first=(i == 0), base_title=base_title,
+            ids=para_ids[i], pages=para_pages[i],
+            page_images=inline_images or None).encode("utf-8")
         item.add_item(css)
         book.add_item(item)
         entries.append((item, ch))
+    appendix = [e for e in page_entries
+                if e.get("embedded") and e["page"] not in covered_pages]
+    if appendix:
+        # 没有正文覆盖的页（整页扫描/纯图页）无法插进正文流 → visual.xhtml appendix
+        item = epub.EpubHtml(title="图像页", file_name=_VISUAL_FILE_NAME,
+                             media_type="application/xhtml+xml")
+        item.content = reflow_output.render_visual_pages_xhtml(
+            "图像页", appendix).encode("utf-8")
+        item.add_item(css)
+        book.add_item(item)
+        entries.append((item, Chapter(title="图像页", level=1, source="single")))
+        models.emit_log(f"视觉模式 {visual_mode}：{len(appendix)} 页整页图像入 appendix",
+                        "info")
 
     book.add_item(epub.EpubNcx())
     book.add_item(epub.EpubNav())
     book.spine = ["nav"] + [item for item, _ in entries]
-    book.toc = _build_toc(entries)
+    # TOC 在原章序上重建：非空章照常；被折叠的空章标题保留，链接归首个有效后代
+    toc_entries: list[tuple[object, Chapter]] = []
+    for k, (ch, _base) in enumerate(render_all):
+        desc = first_nonempty_after[k]
+        if desc >= len(pruned):
+            continue  # 其后已无非空章可承接，无导航目标
+        if ch.paragraphs:
+            toc_entries.append(entries[first_part[desc]])
+        else:
+            # 不能复用后代的 EpubHtml 条目（nav/NCX 直接读 item.title，
+            # 标题会变成后代的）；用独立 Link 保留空章自己的标题。
+            href = entries[first_part[desc]][0].file_name
+            toc_entries.append((epub.Link(href, ch.title, uid=f"folded-{k:04d}"), ch))
+    if appendix:
+        toc_entries.append(entries[-1])  # 图像页 appendix 照常入导航
+    book.toc = _build_toc(toc_entries or entries)   # 导航树硬上限两层；更深标题留在正文
 
     epub.write_epub(str(out), book)
     models.emit_log(
-        f"EPUB 已生成：{out.name}（{len(chapters)} 章，{sum(len(c.paragraphs) for c in chapters)} 段）",
+        f"EPUB 已生成：{out.name}（{len(chapters)} 章，"
+        f"{sum(len(c.paragraphs) for c in chapters)} 段，视觉模式 {visual_mode}）",
         "info")
     return out
 
@@ -415,6 +512,7 @@ def build_txt(conn, document_id: str, out_path, *, join: bool = True,
     if chapters is None:
         chapters = _chapters_preferring_rows(conn, document_id, para_anchors,
                                              mode=mode)
+    chapters = [ch for ch in chapters if ch.paragraphs]  # 与 EPUB 同一空章折叠规则
     if not chapters:
         chapters = [Chapter(title="全文", source="single",
                             paragraphs=[t for t, _ in para_anchors])]
@@ -511,17 +609,33 @@ if __name__ == "__main__":
 
         from ebooklib import epub, ITEM_DOCUMENT
         from lxml import html as _lhtml
-        back = epub.read_epub(str(out))
-        # 注意：get_body_content() 返回无编码声明的 UTF-8 字节 → 必须先 decode 再 parse
-        titles = []
-        for it in back.get_items_of_type(ITEM_DOCUMENT):
-            if it.get_name().startswith("chap_"):
+
+        def _collect(path):
+            book = epub.read_epub(str(path))
+            got_titles, got_ids = [], []
+            for it in book.get_items_of_type(ITEM_DOCUMENT):
+                if not it.get_name().startswith("chap_"):
+                    continue
+                # 注意：get_body_content() 返回无编码声明的 UTF-8 字节 → 先 decode 再 parse
                 tree = _lhtml.fromstring(it.get_body_content().decode("utf-8"))
                 h = tree.xpath("//*[local-name()='h1' or local-name()='h2' or local-name()='h3']")
-                titles.append(h[0].text_content() if h else "")
+                got_titles.append(h[0].text_content() if h else "")
+                got_ids.append([p.get("id") for p in tree.xpath("//*[local-name()='p']")])
+            return got_titles, got_ids, len(book.toc)
+
+        titles, para_ids, toc_count = _collect(out)
         print(f"#   反读章节标题: {titles}", file=sys.stderr)
-        print(f"#   反读目录数: {len(back.toc)}", file=sys.stderr)
+        print(f"#   反读段落 ID: {para_ids}", file=sys.stderr)
+        print(f"#   反读目录数: {toc_count}", file=sys.stderr)
         assert titles == ["第一章 起风", "第二章 落雨"], titles
-        assert len(back.toc) == 2
+        assert toc_count == 2, toc_count
+        flat = [i for row in para_ids for i in row]
+        assert flat and all(i and i.startswith("pa-") for i in flat), flat
+        assert len(set(flat)) == len(flat), "段落 ID 必须唯一"
+        # 重建必得同一批 ID（稳定可重复）
+        build_epub(conn, cfg, "selftest-doc", cfg.resolved_output_dir() / "self.epub")
+        _t2, para_ids2, _n2 = _collect(out)
+        assert para_ids2 == para_ids, "重建后的段落 ID 必须完全一致"
+        print("#   段落 ID 稳定可重复 ✓", file=sys.stderr)
         conn.close()
     print("# OK", file=sys.stderr)

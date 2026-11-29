@@ -14,10 +14,26 @@ def test_book_dir() -> str:
     return str(Path(__file__).parent.parent / "test_books")
 
 
+def _require_book(test_book_dir: str, name: str) -> str:
+    """Skip the test when an optional fixture book is not supplied.
+
+    These are legacy online integration tests driven by copyrighted sample
+    books that are not distributed with the repo; drop the file into
+    test_books/ to run them locally.
+    """
+    path = os.path.join(test_book_dir, name)
+    if not os.path.isfile(path):
+        pytest.skip(
+            f"Optional test book missing: {path} "
+            f"(place {name} in test_books/ to enable this test)"
+        )
+    return path
+
+
 def test_google_translate_epub(test_book_dir, tmpdir):
     """Test google translate epub"""
     shutil.copyfile(
-        os.path.join(test_book_dir, "Liber_Esther.epub"),
+        _require_book(test_book_dir, "Liber_Esther.epub"),
         os.path.join(tmpdir, "Liber_Esther.epub"),
     )
 
@@ -43,7 +59,7 @@ def test_google_translate_epub(test_book_dir, tmpdir):
 def test_deepl_free_translate_epub(test_book_dir, tmpdir):
     """Test deepl free translate epub"""
     shutil.copyfile(
-        os.path.join(test_book_dir, "Liber_Esther.epub"),
+        _require_book(test_book_dir, "Liber_Esther.epub"),
         os.path.join(tmpdir, "Liber_Esther.epub"),
     )
 
@@ -73,7 +89,7 @@ def test_google_translate_epub_cli():
 def test_google_translate_txt(test_book_dir, tmpdir):
     """Test google translate txt"""
     shutil.copyfile(
-        os.path.join(test_book_dir, "the_little_prince.txt"),
+        _require_book(test_book_dir, "the_little_prince.txt"),
         os.path.join(tmpdir, "the_little_prince.txt"),
     )
 
@@ -98,7 +114,7 @@ def test_google_translate_txt(test_book_dir, tmpdir):
 def test_google_translate_txt_batch_size(test_book_dir, tmpdir):
     """Test google translate txt with batch_size"""
     shutil.copyfile(
-        os.path.join(test_book_dir, "the_little_prince.txt"),
+        _require_book(test_book_dir, "the_little_prince.txt"),
         os.path.join(tmpdir, "the_little_prince.txt"),
     )
 

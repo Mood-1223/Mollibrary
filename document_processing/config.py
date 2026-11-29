@@ -50,6 +50,15 @@ _PROOFREAD_BACKENDS = ("ollama", "api")
 _OCR_DPI_MIN, _OCR_DPI_MAX = 72, 600
 
 
+def _docling_installed() -> bool:
+    """docling 是否已安装 —— 只用 ``find_spec``（不 import，stdlib 且零开销）。"""
+    try:
+        import importlib.util
+        return importlib.util.find_spec("docling") is not None
+    except (ImportError, ValueError):  # pragma: no cover - 极端的 sys.meta_path 环境
+        return False
+
+
 @dataclass
 class ProofreadConfig:
     """Optional LLM proofreading of OCR output.  **Disabled by default** —
@@ -104,6 +113,11 @@ class DocConfig:
     stitch_paragraphs: bool = True            # 跨块缝合被排版折断的段落（见 reading_order）
     chapters: str = "auto"                     # models.CHAPTER_MODES
     chapter_split_chars: int = 0               # 0 = 不切分
+    # ★ 解析器路由（缺省 = 旧版行为：auto 档在 pymupdf4llm 已安装时把它作为可靠
+    #   文字页的首选解析器，映射不干净/依赖缺失一律退回原生文字层块）：
+    processing_profile: str = "auto"           # models.PROCESSING_PROFILES
+    parser_backend: str = "auto"               # models.PARSER_BACKENDS
+    visual_mode: str = "ignore"                # models.VISUAL_MODES
     proofread: ProofreadConfig = field(default_factory=ProofreadConfig)
     mode: str = "auto"                         # auto | review
     resume: bool = True
@@ -185,6 +199,21 @@ class DocConfig:
             errors.append(f"未知 ocr 引擎：{self.ocr}（可选：{list(models.OCR_ENGINES)}）")
         if self.chapters not in models.CHAPTER_MODES:
             errors.append(f"未知 chapters 模式：{self.chapters}（可选：{list(models.CHAPTER_MODES)}）")
+        if self.processing_profile not in models.PROCESSING_PROFILES:
+            errors.append(f"未知 processing_profile：{self.processing_profile}"
+                          f"（可选：{list(models.PROCESSING_PROFILES)}）")
+        if self.parser_backend not in models.PARSER_BACKENDS:
+            errors.append(f"未知 parser_backend：{self.parser_backend}"
+                          f"（可选：{list(models.PARSER_BACKENDS)}）")
+        if self.visual_mode not in models.VISUAL_MODES:
+            errors.append(f"未知 visual_mode：{self.visual_mode}"
+                          f"（可选：{list(models.VISUAL_MODES)}）")
+        # 显式点名 docling 但包不在：现在就给出可操作的失败（而不是跑到一半降级）
+        if self.parser_backend == "docling" and not _docling_installed():
+            errors.append(
+                "parser_backend=docling 需要 docling（本地复杂版面解析的可选回退），"
+                "当前未安装。请先安装：pip install docling；或改用 parser_backend=auto/legacy"
+                "（auto/layout 档在 docling 缺席时会自动降级并给出警告，不会失败）")
         if self.mode not in _MODES:
             errors.append(f"未知 mode：{self.mode}（可选：{list(_MODES)}）")
         if not (_OCR_DPI_MIN <= int(self.ocr_dpi) <= _OCR_DPI_MAX):

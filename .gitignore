@@ -146,6 +146,7 @@ log/
 !webui/requirements-webui.txt
 
 # WebUI runtime artifacts
+webui/logs/
 webui/runs/
 webui/schedule.json
 webui/last_task.json
@@ -165,3 +166,10 @@ doc_library/
 *.db-shm
 # 例外：子系统可选依赖清单需要入库（避开上方 *.txt 通配）
 !requirements-pdf.txt
+
+/webui/local_model.json
+
+# ---- 临时验证产物 / 本地模型缓存（运行产物，绝不入库） ----
+/tmp/
+/webui/.llm-cache/
+*.chrome-profile/

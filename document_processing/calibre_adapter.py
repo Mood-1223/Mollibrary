@@ -26,6 +26,14 @@ itself via ``ebook_builder.build_txt`` (same segmentation as the EPUB), and a
 Calibre-produced TXT would disagree with it.  ``convert_from_epub(..., "txt")``
 is kept as a stdlib-only fallback for standalone callers (DB-free EPUB → text).
 
+机器可读入口（与人读的旧接口并存，行为逐字兼容）：
+
+* :func:`check_capability` —— **调用前**的能力检查（exe/版本/原因/建议）；
+* :func:`convert_from_epub_detailed` —— 单格式转换，结构化结果、从不抛异常；
+* :func:`convert_document_detailed` —— 整文档转换报告（逐格式产物行 +
+  capability + ``epub_preserved``），``convert_document`` 是它的旧形状投影。
+  EPUB→AZW3 只新增产物、**从不删除 EPUB**。
+
 Windows/Linux: the executable always comes from ``which``/env, and arguments go
 through as a *list*, so paths with spaces need no quoting; on win32 we add
 ``CREATE_NO_WINDOW`` so no console window flashes.
@@ -39,6 +47,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
 import zipfile
 from html.parser import HTMLParser
@@ -74,6 +83,21 @@ NO_CALIBRE_WARNING = (
 #: 没有 EPUB 可转换（epub 阶段没跑或产物已被清理）
 NO_EPUB_WARNING = "没有可转换的 EPUB，请先执行 epub 阶段"
 
+#: 转换失败时的通用建议（_fail_detail 与结构化 suggestion 共用，别写两份）
+CONVERSION_ADVICE = (
+    "先手动运行同一条命令复现（可加 --debug 看 Calibre 报错），"
+    "常见原因是 EPUB 本身损坏、磁盘不足，或 Calibre 版本与容器不兼容；"
+    "若是找不到可执行文件，请安装 Calibre 或把 "
+    f"{ENV_EXE} 指向 ebook-convert。")
+
+#: 超时时的建议
+TIMEOUT_ADVICE = "大部头可把 timeout 调大后重试，EPUB 已保留不受影响"
+
+#: 退 0 但没产物时的建议
+EMPTY_OUTPUT_ADVICE = (
+    "常见原因是 Calibre 把输入判成了别的格式或磁盘已满；"
+    "先手动运行同一条命令复现（可加 --debug 看细节）")
+
 
 # ---------------------------------------------------------------------------
 # 异常
@@ -92,6 +116,27 @@ class CalibreNotFound(RuntimeError):
     def __init__(self, message: Optional[str] = None, hint: Optional[str] = None) -> None:
         super().__init__(message or NO_CALIBRE_HINT)
         self.hint = hint or NO_CALIBRE_HINT
+
+
+class ConvertError(RuntimeError):
+    """一次 Calibre 转换失败（机器可读的结构化失败）。
+
+    :func:`convert_from_epub` 在 :func:`convert_from_epub_detailed` 判定失败时
+    抛出本类型（``RuntimeError`` 子类，旧的 ``pytest.raises(RuntimeError)`` /
+    ``except Exception`` 调用方不受影响）。结构化字段与 detailed 结果行一致：
+    ``failure_reason`` / ``suggestion`` / ``returncode`` / ``stderr_tail`` /
+    ``fmt``，:func:`convert_document_detailed` 原样搬进产物行。
+    """
+
+    def __init__(self, message: str, *, failure_reason: Optional[str] = None,
+                 suggestion: Optional[str] = None, returncode: Any = None,
+                 stderr_tail: str = "", fmt: str = "") -> None:
+        super().__init__(message)
+        self.failure_reason = failure_reason
+        self.suggestion = suggestion
+        self.returncode = returncode
+        self.stderr_tail = stderr_tail
+        self.fmt = fmt
 
 
 # ---------------------------------------------------------------------------
@@ -149,6 +194,25 @@ def calibre_version(exe: str) -> Optional[str]:
         return None
     match = re.search(r"\d+(?:\.\d+)+|\d+", first)
     return match.group(0) if match else first
+
+
+def check_capability(override: Optional[str] = None, *,
+                     probe_version: bool = True) -> dict:
+    """调用前的能力检查：能否找到 ``ebook-convert``、版本是什么。
+
+    返回 JSON 可序列化的字典：
+    ``{"available", "exe", "version", "reason", "suggestion"}``。
+    ``available=False`` 时 ``reason="calibre_not_found"``、``suggestion`` 给出
+    中文可操作建议。只探测，不抛异常——UI/CLI 可以在转换前拿它置灰按钮，
+    :func:`convert_document_detailed` 在真正转换前也走这一步。
+    """
+    exe = find_ebook_convert(override)
+    if not exe:
+        return {"available": False, "exe": None, "version": None,
+                "reason": "calibre_not_found", "suggestion": NO_CALIBRE_HINT}
+    version = calibre_version(exe) if probe_version else None
+    return {"available": True, "exe": exe, "version": version,
+            "reason": None, "suggestion": None}
 
 
 # ---------------------------------------------------------------------------
@@ -312,9 +376,122 @@ def _fail_detail(fmt: str, exe: str, returncode: Any, stderr: str, stdout: str =
     return (
         f"Calibre 转换失败（{fmt.upper()}）：可执行文件 {exe or '未知'}"
         f" 退出码 {returncode}。\n--- Calibre stderr 末尾 ---\n{tail}\n"
-        f"--- 建议 ---\n先手动运行同一条命令复现（可加 --debug 看 Calibre 报错），"
-        f"常见原因是 EPUB 本身损坏、磁盘不足，或 Calibre 版本与容器不兼容；"
-        f"若是找不到可执行文件，请安装 Calibre 或把 {ENV_EXE} 指向 ebook-convert。")
+        f"--- 建议 ---\n{CONVERSION_ADVICE}")
+
+
+def _tail(text: Any, limit: int = STDERR_TAIL) -> str:
+    """stderr/stdout 摘要：只保留末尾 *limit* 字符（别把整本日志灌进事件流）。"""
+    s = str(text or "")
+    return s[-limit:] if s else ""
+
+
+def convert_from_epub_detailed(epub_path: Any, fmt: str, out_path: Any, exe: str,
+                               *, timeout: int = DEFAULT_TIMEOUT) -> dict:
+    """Convert an EPUB to *fmt* — structured, JSON-serializable, never raises.
+
+    返回行（全部标量，可直接 ``json.dumps``）::
+
+        {"format", "path", "ok", "size", "sha256", "duration_seconds",
+         "returncode", "stderr_tail", "stdout_tail", "failure_reason",
+         "suggestion", "message"}
+
+    ``failure_reason`` ∈ ``None | bad_format | input_missing | calibre_not_found
+    | timeout | exec_error | nonzero_exit | missing_or_empty_output |
+    read_error | write_error``。成功行 ``ok=True`` 且 ``size/sha256`` 必填
+    （pipeline 的 ``INSERT OR REPLACE`` 会覆盖 NULL sha）。
+    """
+    started = time.monotonic()
+    fmt_clean = _clean(fmt).lower().lstrip(".")
+    src = _as_path(epub_path)
+    out = _as_path(out_path)
+    result: dict[str, Any] = {
+        "format": fmt_clean, "path": str(out), "ok": False, "size": None,
+        "sha256": None, "duration_seconds": 0.0, "returncode": None,
+        "stderr_tail": "", "stdout_tail": "", "failure_reason": None,
+        "suggestion": None, "message": "",
+    }
+
+    def done(**fields: Any) -> dict:
+        result["duration_seconds"] = round(time.monotonic() - started, 3)
+        result.update(fields)
+        return result
+
+    if fmt_clean not in models.OUTPUT_FORMATS:
+        return done(
+            message=f"未知输出格式：{fmt!r}（可选：{list(models.OUTPUT_FORMATS)}，"
+                    f"epub 是 Calibre 的输入格式）",
+            failure_reason="bad_format",
+            suggestion=f"改用 {list(models.OUTPUT_FORMATS)} 中的输出格式"
+                       f"（epub 由 epub 阶段直接产出）")
+    if fmt_clean == "epub":
+        return done(message="epub 是 Calibre 的输入格式，不能作为转换目标",
+                    failure_reason="bad_format",
+                    suggestion="EPUB 由 epub 阶段产出；转换目标请用 azw3/mobi/txt")
+    if not src.is_file():
+        return done(message=f"待转换的 EPUB 不存在：{src}",
+                    failure_reason="input_missing",
+                    suggestion="先执行 epub 阶段产出 EPUB 再转换")
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    if fmt_clean == "txt":  # txt 不走 Calibre（模块 docstring），纯 stdlib
+        try:
+            text = _epub_to_text(src)
+            out.write_text(text, encoding="utf-8")
+        except RuntimeError as exc:      # _epub_to_text：EPUB 读不出来
+            return done(message=str(exc), failure_reason="read_error",
+                        suggestion="确认 EPUB 完整可读（可用 unzip -t 自检），"
+                                   "必要时重跑 epub 阶段")
+        except OSError as exc:           # 写盘失败
+            return done(message=f"写出 TXT 失败（{out}）：{exc}",
+                        failure_reason="write_error",
+                        suggestion="检查磁盘空间与输出目录写权限")
+        models.emit_log(f"已生成 TXT：{out.name}", "info")
+        return done(ok=True, size=int(out.stat().st_size), sha256=_sha256(out),
+                    returncode=0)
+
+    if not _clean(exe):
+        return done(message=NO_CALIBRE_HINT, failure_reason="calibre_not_found",
+                    suggestion=NO_CALIBRE_HINT)
+
+    cmd = [str(exe), str(src), str(out)]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=timeout, **_win_flags())
+    except subprocess.TimeoutExpired as exc:
+        return done(message=f"Calibre 转换超时（{timeout}s）：{fmt_clean.upper()} "
+                            f"未完成；{TIMEOUT_ADVICE}",
+                    failure_reason="timeout", suggestion=TIMEOUT_ADVICE,
+                    stderr_tail=_tail(getattr(exc, "stderr", "")))
+    except OSError as exc:  # 可执行文件不存在/不可执行/权限问题
+        return done(message=f"无法执行 Calibre ebook-convert（{exe}）：{exc}。"
+                            f"建议确认已安装 Calibre，或把环境变量 {ENV_EXE} "
+                            f"指向正确的 ebook-convert",
+                    failure_reason="exec_error",
+                    suggestion=f"确认已安装 Calibre，或把 {ENV_EXE} "
+                               f"指向正确的 ebook-convert")
+
+    returncode = getattr(proc, "returncode", 1)
+    stderr = str(getattr(proc, "stderr", "") or "")
+    stdout = str(getattr(proc, "stdout", "") or "")
+    result["stderr_tail"] = _tail(stderr)
+    result["stdout_tail"] = _tail(stdout)
+    if returncode != 0:
+        return done(returncode=returncode, failure_reason="nonzero_exit",
+                    message=_fail_detail(fmt_clean, str(exe), returncode,
+                                         stderr, stdout),
+                    suggestion=CONVERSION_ADVICE)
+    if not out.is_file() or out.stat().st_size == 0:
+        # Calibre 偶尔「返回 0 但没写文件」（例如输入被判成别的格式），必须算失败
+        return done(returncode=returncode, failure_reason="missing_or_empty_output",
+                    message=_fail_detail(
+                        fmt_clean, str(exe), returncode,
+                        stderr + f"\n命令退出码为 0，但产物不存在或为空：{out}",
+                        stdout),
+                    suggestion=EMPTY_OUTPUT_ADVICE)
+
+    models.emit_log(f"已生成 {fmt_clean.upper()}：{out.name}", "info")
+    return done(ok=True, returncode=returncode, size=int(out.stat().st_size),
+                sha256=_sha256(out))
 
 
 def convert_from_epub(epub_path: Any, fmt: str, out_path: Any, exe: str,
@@ -323,61 +500,28 @@ def convert_from_epub(epub_path: Any, fmt: str, out_path: Any, exe: str,
 
     ``fmt`` must be one of :data:`models.OUTPUT_FORMATS` other than ``epub``
     (epub is Calibre's *input*).  ``txt`` never shells out — see the module
-    docstring.  Failures raise :class:`RuntimeError` (with the last
-    ``STDERR_TAIL`` characters of Calibre's stderr) or
-    :class:`CalibreNotFound` when ``exe`` is empty.
+    docstring.  Failures raise :class:`RuntimeError`（现在具体是带结构化字段的
+    :class:`ConvertError`，旧的 ``except RuntimeError`` / ``except Exception``
+    调用方行为不变）——消息仍是「退出码 + stderr 末尾 + 建议」的旧文案；或
+    :class:`CalibreNotFound` / ``FileNotFoundError`` / ``ValueError``。
+    结构化（不抛异常）版本见 :func:`convert_from_epub_detailed`。
     """
-    fmt = _clean(fmt).lower().lstrip(".")
-    if fmt not in models.OUTPUT_FORMATS:
-        raise ValueError(f"未知输出格式：{fmt!r}（可选：{list(models.OUTPUT_FORMATS)}，"
-                         f"epub 是 Calibre 的输入格式）")
-    if fmt == "epub":
-        raise ValueError("epub 是 Calibre 的输入格式，不能作为转换目标")
-
-    src = _as_path(epub_path)
-    if not src.is_file():
-        raise FileNotFoundError(f"待转换的 EPUB 不存在：{src}")
-    out = _as_path(out_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-
-    if fmt == "txt":
-        text = _epub_to_text(src)
-        try:
-            out.write_text(text, encoding="utf-8")
-        except OSError as exc:
-            raise RuntimeError(f"写出 TXT 失败（{out}）：{exc}") from exc
-        models.emit_log(f"已生成 TXT：{out.name}", "info")
-        return out
-
-    if not _clean(exe):
-        raise CalibreNotFound()
-
-    cmd = [str(exe), str(src), str(out)]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True,
-                              timeout=timeout, **_win_flags())
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(
-            f"Calibre 转换超时（{timeout}s）：{fmt.upper()} 未完成；"
-            f"大部头可把 timeout 调大后重试，EPUB 已保留不受影响") from exc
-    except OSError as exc:  # 可执行文件不存在/不可执行/权限问题
-        raise RuntimeError(
-            f"无法执行 Calibre ebook-convert（{exe}）：{exc}。"
-            f"建议确认已安装 Calibre，或把环境变量 {ENV_EXE} 指向正确的 ebook-convert") from exc
-
-    returncode = getattr(proc, "returncode", 1)
-    stderr = str(getattr(proc, "stderr", "") or "")
-    stdout = str(getattr(proc, "stdout", "") or "")
-    if returncode != 0:
-        raise RuntimeError(_fail_detail(fmt, str(exe), returncode, stderr, stdout))
-    if not out.is_file() or out.stat().st_size == 0:
-        # Calibre 偶尔「返回 0 但没写文件」（例如输入被判成别的格式），必须算失败
-        raise RuntimeError(_fail_detail(
-            fmt, str(exe), returncode,
-            stderr + f"\n命令退出码为 0，但产物不存在或为空：{out}", stdout))
-
-    models.emit_log(f"已生成 {fmt.upper()}：{out.name}", "info")
-    return out
+    detail = convert_from_epub_detailed(epub_path, fmt, out_path, exe,
+                                        timeout=timeout)
+    if detail["ok"]:
+        return _as_path(detail["path"])
+    message = detail["message"] or f"Calibre 转换失败（{detail['format'].upper()}）"
+    reason = detail["failure_reason"]
+    if reason == "calibre_not_found":
+        raise CalibreNotFound(message, hint=detail["suggestion"])
+    if reason == "input_missing":
+        raise FileNotFoundError(message)
+    if reason == "bad_format":
+        raise ValueError(message)
+    raise ConvertError(message, failure_reason=reason,
+                       suggestion=detail["suggestion"],
+                       returncode=detail["returncode"],
+                       stderr_tail=detail["stderr_tail"], fmt=detail["format"])
 
 
 def _sha256(path: Path) -> str:
@@ -416,6 +560,128 @@ def _recorded_epub(conn: Any, document_id: str) -> Optional[Path]:
     return None
 
 
+def convert_document_detailed(conn: Any, cfg: Any, document_id: str,
+                              formats: list[str]) -> dict:
+    """Structured, JSON-serializable conversion report（新的机器可读入口）。
+
+    返回::
+
+        {"ok", "targets", "artifacts", "outputs", "warnings", "capability",
+         "epub", "epub_preserved", "duration_seconds"}
+
+    * ``capability`` —— :func:`check_capability` 的结果（**调用前**先查能力，
+      找不到 Calibre 直接短路，一个 subprocess 都不跑）；
+    * ``artifacts`` —— 每个**目标格式**一行（成功与失败都在）：
+      :func:`convert_from_epub_detailed` 的行形状（产物/大小/耗时/退出码/
+      stderr 摘要/失败原因/建议）；
+    * ``outputs`` —— 只有成功行，旧的 ``{"format","path","size","sha256"}``
+      四键形状（:func:`convert_document` 的返回直接从这里取）；
+    * ``epub_preserved`` —— EPUB→AZW3 转换后 EPUB 仍在（本层从不删 EPUB，
+      这里是显式留痕，QC 与调用方可核）；
+    * 所有值都是标量/列表/字典，直接 ``json.dumps`` 即可。
+
+    **不写 outputs 表**、不因缺 Calibre 抛异常（要求 #11 不变）；单个格式
+    失败不影响其它格式。事件纪律与旧实现一致：warning 只进返回值（编排层
+    单点发事件），info/progress 由本层直发。
+    """
+    started = time.monotonic()
+    detail: dict[str, Any] = {
+        "ok": False, "targets": [], "artifacts": [], "outputs": [],
+        "warnings": [], "capability": None, "epub": None,
+        "epub_preserved": True, "duration_seconds": 0.0,
+    }
+
+    def warn(message: str) -> None:
+        """一条 warning 只进返回值，由调用方单点发事件（★ CCR-F3 口径不变）。"""
+        detail["warnings"].append(message)
+
+    targets, unknown = _normalize_targets(formats)
+    for message in unknown:
+        warn(message)
+    detail["targets"] = list(targets)
+    if not targets:
+        detail["ok"] = True
+        detail["duration_seconds"] = round(time.monotonic() - started, 3)
+        return detail
+
+    # -- capability 检查（转换前）：找不到 exe 就短路，不做任何 subprocess ----
+    capability = check_capability(getattr(cfg, "ebook_convert_cmd", None))
+    detail["capability"] = capability
+    exe = capability["exe"]
+    if not capability["available"]:
+        warn(NO_CALIBRE_WARNING)          # 要求 #11：不抛异常，EPUB 照常交付
+        detail["duration_seconds"] = round(time.monotonic() - started, 3)
+        return detail
+
+    epub = _recorded_epub(conn, document_id)
+    if epub is None:
+        warn(NO_EPUB_WARNING)
+        detail["duration_seconds"] = round(time.monotonic() - started, 3)
+        return detail
+    detail["epub"] = str(epub)
+
+    version = capability.get("version")
+    models.emit_log(
+        f"Calibre ebook-convert：{exe}"
+        + (f"（版本 {version}）" if version else ""), "info")
+    total = max(len(targets) - 1, 1)
+    for index, fmt in enumerate(targets):
+        models.emit_progress("convert", index, total, msg=f"转换 {fmt}")
+        out = epub.parent / f"{epub.stem or 'book'}.{fmt}"
+        row: dict[str, Any] = {
+            "format": fmt, "path": str(out), "ok": False, "size": None,
+            "sha256": None, "duration_seconds": 0.0, "returncode": None,
+            "stderr_tail": "", "stdout_tail": "", "failure_reason": None,
+            "suggestion": None, "message": "",
+        }
+        started_one = time.monotonic()
+        try:
+            # ★ 走 convert_from_epub 而不是 *_detailed：这是既有补丁点
+            #   （测试/调用方 monkeypatch 它即生效）；真机路径下它会带着
+            #   ConvertError 的结构化字段回来，失败原因/建议逐字保留。
+            produced = convert_from_epub(epub, fmt, out, exe)
+            row.update(ok=True, path=str(produced),
+                       size=int(produced.stat().st_size),
+                       sha256=_sha256(produced), returncode=0)
+        except Exception as exc:  # 单个格式失败不影响其它格式，也不影响已产出的 EPUB
+            row.update(
+                path=str(out),
+                message=str(exc),
+                failure_reason=getattr(exc, "failure_reason", None)
+                or _guess_failure_reason(exc),
+                suggestion=getattr(exc, "suggestion", None),
+                returncode=getattr(exc, "returncode", None),
+                stderr_tail=getattr(exc, "stderr_tail", "") or _tail(str(exc)),
+            )
+        row["duration_seconds"] = round(time.monotonic() - started_one, 3)
+        detail["artifacts"].append(row)
+        if row["ok"]:
+            detail["outputs"].append({
+                "format": row["format"], "path": row["path"],
+                "size": row["size"], "sha256": row["sha256"]})
+        else:
+            warn(f"{fmt.upper()} 转换失败：{row['message']}")
+    detail["epub_preserved"] = epub.is_file()
+    detail["ok"] = bool(detail["outputs"]) and len(detail["outputs"]) == len(targets)
+    detail["duration_seconds"] = round(time.monotonic() - started, 3)
+    return detail
+
+
+def _guess_failure_reason(exc: BaseException) -> str:
+    """从异常类型/消息推断失败类别（第三方的旧式 RuntimeError 也能落到结构化行）。"""
+    if isinstance(exc, CalibreNotFound):
+        return "calibre_not_found"
+    if isinstance(exc, FileNotFoundError):
+        return "input_missing"
+    if isinstance(exc, ValueError):
+        return "bad_format"
+    if isinstance(exc, subprocess.TimeoutExpired) or "超时" in str(exc):
+        return "timeout"
+    if "退出码" in str(exc):
+        return "nonzero_exit"
+    return "convert_error"
+
+
 def convert_document(conn: Any, cfg: Any, document_id: str,
                      formats: list[str]) -> tuple[list[dict], list[str]]:
     """Convert the document's EPUB to every requested *formats* entry.
@@ -425,52 +691,15 @@ def convert_document(conn: Any, cfg: Any, document_id: str,
     ``pipeline._st_convert`` records with ``storage.record_output``.
     **This function never writes the outputs table** and never raises because
     of a missing Calibre: it warns and returns (要求 #11).  A failure on one
-    format does not abort the others.
+    format does not abort the others.  结构化版本（含逐格式失败原因/建议/
+    耗时/退出码/capability）见 :func:`convert_document_detailed`——本函数是
+    它的旧形状投影，行为逐字不变。
     """
-    outputs: list[dict] = []
-    warnings: list[str] = []
-
-    def warn(message: str) -> None:
-        """一条 warning 只进返回值，由调用方单点发事件。
-
-        ★ CCR-F3：层**不再**自己 ``emit_log(message, "warn")``——否则经 pipeline 调用时
-        同一条警告会出现两次（层发一次 + ``_st_convert`` 对每条返回的 warning 再
-        ``self._warn`` 一次）。发事件是编排层的职责；standalone 调用方从返回的
-        ``warnings`` 列表自行呈现（本模块自测走 stderr）。info/progress 事件不在此列：
-        那些 pipeline 不会重发，仍由层直接发。
-        """
-        warnings.append(message)
-
-    targets, unknown = _normalize_targets(formats)
-    for message in unknown:
-        warn(message)
-    if not targets:
-        return [], warnings
-
-    exe = find_ebook_convert(getattr(cfg, "ebook_convert_cmd", None))
-    if not exe:
-        warn(NO_CALIBRE_WARNING)          # 要求 #11：不抛异常，EPUB 照常交付
-        return [], warnings
-
-    epub = _recorded_epub(conn, document_id)
-    if epub is None:
-        warn(NO_EPUB_WARNING)
-        return [], warnings
-
-    models.emit_log(f"Calibre ebook-convert：{exe}", "info")
-    total = max(len(targets) - 1, 1)
-    for index, fmt in enumerate(targets):
-        models.emit_progress("convert", index, total, msg=f"转换 {fmt}")
-        out = epub.parent / f"{epub.stem or 'book'}.{fmt}"
-        try:
-            produced = convert_from_epub(epub, fmt, out, exe)
-            row = {"format": fmt, "path": str(produced),
-                   "size": int(produced.stat().st_size), "sha256": _sha256(produced)}
-        except Exception as exc:  # 单个格式失败不影响其它格式，也不影响已产出的 EPUB
-            warn(f"{fmt.upper()} 转换失败：{exc}")
-            continue
-        outputs.append(row)
-    return outputs, warnings
+    detail = convert_document_detailed(conn, cfg, document_id, formats)
+    outputs = [{"format": row["format"], "path": row["path"],
+                "size": row["size"], "sha256": row["sha256"]}
+               for row in detail["outputs"]]
+    return outputs, detail["warnings"]
 
 
 # ---------------------------------------------------------------------------

@@ -1,5 +1,6 @@
 import os
 import pickle
+import posixpath
 import string
 import sys
 import time
@@ -14,10 +15,18 @@ from rich import print
 from tqdm import tqdm
 
 from book_maker.utils import num_tokens_from_text, prompt_config_to_kwargs
-from book_maker.text_segmenter import split_long_text
+from book_maker.text_segmenter import join_segments, split_long_text
 
 from .base_loader import BaseBookLoader
-from .helper import EPUBBookLoaderHelper, is_text_link, not_trans
+from .helper import (
+    BILINGUAL_CSS,
+    BILINGUAL_CSS_FILE_NAME,
+    BILINGUAL_SOURCE_CLASS,
+    BILINGUAL_TRANSLATION_CLASS,
+    EPUBBookLoaderHelper,
+    is_text_link,
+    not_trans,
+)
 
 
 class EPUBBookLoader(BaseBookLoader):
@@ -39,6 +48,7 @@ class EPUBBookLoader(BaseBookLoader):
         translation_first=False,
         translation_profile="standard",
         max_segment_chars=320,
+        source_language=None,
     ):
         self.epub_name = epub_name
         self.new_epub = epub.EpubBook()
@@ -50,6 +60,7 @@ class EPUBBookLoader(BaseBookLoader):
             context_paragraph_limit=context_paragraph_limit,
             temperature=temperature,
             translation_profile=translation_profile,
+            source_language=source_language,
             **prompt_config_to_kwargs(prompt_config),
         )
         self.is_test = is_test
@@ -147,12 +158,27 @@ class EPUBBookLoader(BaseBookLoader):
     def _is_already_translated(p):
         """Check if a paragraph already has a translation inserted after it.
 
-        Only considers a paragraph "already translated" when the next sibling
-        <p> carries a style attribute (set by --translation_style).  Without
-        a style marker we cannot reliably distinguish translated paragraphs
-        from normal consecutive paragraphs in the original book, so we err
-        on the side of translating rather than skipping.
+        Recognizes both output layouts:
+        * the default classed layout — the paragraph lives inside a
+          ``bilingual-source`` / ``bilingual-translation`` wrapper div
+          (this also skips the translation paragraph itself);
+        * the legacy ``--translation_style`` layout — the next sibling
+          <p> carries a style attribute.
+        Without a recognizable marker we cannot reliably distinguish
+        translated paragraphs from normal consecutive paragraphs in the
+        original book, so we err on the side of translating rather than
+        skipping.
         """
+        parent = getattr(p, "parent", None)
+        if parent is not None and getattr(parent, "name", None) == "div":
+            classes = parent.get("class") or []
+            if isinstance(classes, str):
+                classes = classes.split()
+            if (
+                BILINGUAL_SOURCE_CLASS in classes
+                or BILINGUAL_TRANSLATION_CLASS in classes
+            ):
+                return True
         if hasattr(p, 'next_sibling') and p.next_sibling:
             next_sib = p.next_sibling
             # Skip whitespace/navigable strings between elements
@@ -235,7 +261,7 @@ class EPUBBookLoader(BaseBookLoader):
                     self.single_translate,
                 )
                 return
-            translated = " ".join(str(value) for value in translations if value)
+            translated = join_segments(str(value) for value in translations if value)
         else:
             translated = str(saved)
         self.helper.insert_trans(
@@ -467,6 +493,38 @@ class EPUBBookLoader(BaseBookLoader):
                     continue
                 yield p.get_text(strip=True)
 
+    def _ensure_bilingual_styling(self, book, soup, item):
+        """Attach the bilingual stylesheet to ``book`` and link it from this
+        document (href computed relative to the document's own path)."""
+        if self.translation_style or self.single_translate:
+            # legacy inline-style mode / translation-only book: plain output,
+            # no named classes and no stylesheet needed
+            return
+        if not any(i.file_name == BILINGUAL_CSS_FILE_NAME for i in book.get_items()):
+            book.add_item(
+                epub.EpubItem(
+                    uid="bilingual-css",
+                    file_name=BILINGUAL_CSS_FILE_NAME,
+                    media_type="text/css",
+                    content=BILINGUAL_CSS.encode("utf-8"),
+                )
+            )
+        href = posixpath.relpath(
+            BILINGUAL_CSS_FILE_NAME, posixpath.dirname(item.file_name or "")
+        )
+        if soup.find("link", attrs={"href": href}) is not None:
+            return
+        head = soup.find("head")
+        if head is None:
+            head = soup.new_tag("head")
+            body = soup.find("body")
+            if body is not None:
+                body.insert_before(head)
+            else:
+                soup.insert(0, head)
+        link = soup.new_tag("link", rel="stylesheet", type="text/css", href=href)
+        head.append(link)
+
     def process_item(
         self,
         item,
@@ -569,6 +627,7 @@ class EPUBBookLoader(BaseBookLoader):
                 index = self._process_combined_paragraph(p_block, index, p_to_save_len)
 
         if soup:
+            self._ensure_bilingual_styling(new_book, soup, item)
             item.content = soup.encode()
         new_book.add_item(item)
 
@@ -735,12 +794,37 @@ class EPUBBookLoader(BaseBookLoader):
                     for p in p_list:
                         if not p.text or self._is_special_text(p.text):
                             continue
+                        # The cached book may already hold insertions from an
+                        # earlier temp save in this run: never re-insert on top
+                        # of them, but the source paragraph still owns one
+                        # p_to_save entry (its translation is already in the
+                        # content), so advance the index to stay aligned with
+                        # the progress file. An inserted translation paragraph
+                        # owns no entry of its own.
+                        if self._is_already_translated(p):
+                            parent_classes = (
+                                p.parent.get("class") or []
+                                if getattr(p.parent, "get", None)
+                                else []
+                            )
+                            if isinstance(parent_classes, str):
+                                parent_classes = parent_classes.split()
+                            if BILINGUAL_TRANSLATION_CLASS not in parent_classes:
+                                index += 1
+                            continue
+                        if (
+                            self.translation_style
+                            and p.get("style") == self.translation_style
+                        ):
+                            # legacy layout: the translation paragraph itself
+                            continue
                         if index < p_to_save_len:
                             self._insert_saved_translation(p, self.p_to_save[index])
                             index += 1
                         else:
                             break
                     if soup:
+                        self._ensure_bilingual_styling(new_temp_book, soup, item)
                         item.content = soup.encode()
                 new_temp_book.add_item(item)
             name, _ = os.path.splitext(self.epub_name)

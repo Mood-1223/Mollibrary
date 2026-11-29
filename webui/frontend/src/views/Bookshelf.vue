@@ -2,7 +2,9 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { api } from '../api'
-import { appState, fmtBytes } from '../store'
+import { appState, fmtBytes, payloadFromConfig, toast } from '../store'
+import OutputLocationActions from '../components/OutputLocationActions.vue'
+import VersionsPanel from '../components/VersionsPanel.vue'
 
 const router = useRouter()
 
@@ -128,7 +130,56 @@ function tocHrefFile(href) { return (href || '').split('#')[0] }
 
 const checkedCount = computed(() => Object.values(checkedChapters).filter(Boolean).length)
 
-onMounted(load)
+const bilingualName = computed(() => selected.value
+  ? selected.value.name.replace(/\.[^.]+$/, '') + '_bilingual.' + selected.value.type
+  : '')
+
+// ---- 每次任务选语言：auto 置顶；其余默认值取已保存配置 ----
+const languages = ref([])
+const savedCfg = ref({})
+const langItems = computed(() => languages.value.map((l) => ({ code: l.code, label: `${l.code} · ${l.name}` })))
+const sourceLangItems = computed(() => [
+  { code: 'auto', label: 'auto · 自动识别（推荐）' },
+  ...langItems.value,
+])
+const quickForm = reactive({ source_language: 'auto', language: 'zh-hans', glossary: false })
+const quickBusy = ref(false)
+const quickErr = ref('')
+
+async function loadQuickDefaults() {
+  try {
+    const [c, langs] = await Promise.all([api.config(), api.languages()])
+    savedCfg.value = c
+    languages.value = langs
+    quickForm.language = c.language || 'zh-hans'
+    quickForm.glossary = !!c.glossary
+  } catch { /* 默认值取不到时保持内置默认，不阻塞选书 */ }
+}
+
+async function startQuick() {
+  if (!appState.selectedBook) return
+  quickBusy.value = true
+  quickErr.value = ''
+  try {
+    const payload = payloadFromConfig(savedCfg.value, {
+      book: appState.selectedBook,
+      only_filelist: appState.onlyFilelist || '',
+      language: quickForm.language,
+      source_language: quickForm.source_language,
+      glossary: quickForm.glossary,
+    })
+    await api.startTask(payload)
+    appState.lastPayload = payload
+    toast('任务已启动 —— 前往「翻译任务」查看进度')
+    router.push('/task')
+  } catch (e) {
+    quickErr.value = e.message
+  } finally {
+    quickBusy.value = false
+  }
+}
+
+onMounted(() => { load(); loadQuickDefaults() })
 </script>
 
 <template>
@@ -176,60 +227,77 @@ onMounted(load)
     <input ref="fileInput" type="file" multiple accept=".epub,.txt,.srt" hidden
            @change="uploadFiles([...fileInput.files]); fileInput.value = ''" />
 
+    <!-- 编辑部落页眉 -->
+    <header class="page-head">
+      <div style="min-width:0">
+        <div class="eyebrow">Mollibrary · 译书房</div>
+        <h1 class="page-title">书库</h1>
+        <p class="page-lede">选择一本书 —— 查看目录、勾选章节，或直接开始翻译。</p>
+      </div>
+      <div class="d-flex ga-2 flex-wrap">
+        <v-btn variant="outlined" prepend-icon="mdi-refresh" @click="load()">刷新</v-btn>
+        <v-btn color="primary" prepend-icon="mdi-upload" @click="fileInput.click()">上传书籍</v-btn>
+      </div>
+    </header>
+
     <v-row>
       <!-- 左：书架 -->
       <v-col cols="12" lg="7">
-        <div class="d-flex ga-3 mb-4 flex-wrap">
-          <v-text-field v-model="query" placeholder="搜索书名…" prepend-inner-icon="mdi-magnify"
-                        style="max-width:260px" density="compact" hide-details />
-          <v-spacer />
-          <v-btn variant="outlined" prepend-icon="mdi-refresh" @click="load()">刷新</v-btn>
-          <v-btn color="primary" prepend-icon="mdi-upload" @click="fileInput.click()">上传书籍</v-btn>
-        </div>
+        <v-text-field v-model="query" placeholder="搜索书名…" prepend-inner-icon="mdi-magnify"
+                      style="max-width:280px" density="compact" hide-details class="mb-4" />
 
         <v-progress-linear v-if="uploading" :model-value="uploadPct * 100" color="primary"
                            height="6" rounded class="mb-4" />
 
-        <v-sheet
+        <div
           :class="{ 'dropzone-over': dragOver }"
-          rounded="lg"
-          class="d-flex align-center justify-center pa-6 mb-4"
-          style="border:1.5px dashed rgba(var(--v-border-color), .6); background:transparent"
+          class="dropzone d-flex align-center justify-center pa-5 mb-5"
+          role="button" tabindex="0"
+          @keydown.enter="fileInput.click()"
           @dragover.prevent="dragOver = true" @dragleave="dragOver = false"
           @drop.prevent="onDrop" @click="fileInput.click()"
         >
-          <div class="text-center text-medium-emphasis" :style="dragOver ? 'color:rgb(var(--v-theme-primary))' : ''">
-            <v-icon size="30" class="mb-1">mdi-cloud-upload-outline</v-icon>
-            <div>拖拽 EPUB / TXT / SRT 到此处，或点击上传</div>
+          <div class="d-flex align-center ga-3 flex-wrap justify-center" style="min-width:0">
+            <div class="dropzone-icon d-flex align-center justify-center flex-none">
+              <v-icon size="22">mdi-cloud-upload-outline</v-icon>
+            </div>
+            <div class="text-body-2" style="min-width:0">
+              拖拽 EPUB / TXT / SRT 到此处，<span class="text-medium-emphasis">或点击上传</span>
+            </div>
           </div>
-        </v-sheet>
+        </div>
 
         <div v-if="loading" class="text-center text-medium-emphasis pa-8">正在打开书架…</div>
+
+        <div v-else-if="!filtered.length" class="text-center text-medium-emphasis pa-8">
+          <v-icon size="36" class="mb-2" style="opacity:.5">mdi-book-search-outline</v-icon>
+          <div class="text-body-2">书架空空如也 —— 上传第一本书开始翻译</div>
+        </div>
 
         <v-row v-else>
           <v-col v-for="b in filtered" :key="b.name" cols="12" sm="6" md="4">
             <v-card
               class="book-card h-100"
-              :color="appState.selectedBook === b.name ? 'primary' : undefined"
-              :variant="appState.selectedBook === b.name ? 'tonal' : 'elevated'"
+              :class="{ 'is-selected': appState.selectedBook === b.name }"
+              :style="{ '--spine': `rgb(var(--v-theme-${typeColor[b.type] || 'primary'}))` }"
               @click="select(b)"
             >
-              <v-card-text class="pb-2">
-                <div class="d-flex align-start ga-2">
-                  <v-icon :color="typeColor[b.type]" size="26">{{ typeIcon[b.type] }}</v-icon>
-                  <div class="flex-grow-1">
-                    <div class="text-body-2 font-weight-bold text-truncate-2" style="line-height:1.45;min-height:40px">
-                      {{ b.name.replace(/\.[^.]+$/, '') }}
-                    </div>
+              <span class="spine" />
+              <v-card-text class="pb-3 pt-4 pl-7 pr-3">
+                <div class="d-flex align-start ga-2" style="min-width:0">
+                  <div class="flex-grow-1" style="min-width:0">
+                    <div class="book-title text-truncate-2">{{ b.name.replace(/\.[^.]+$/, '') }}</div>
                   </div>
-                  <v-btn icon size="x-small" variant="text" @click.stop="delTarget = b">
+                  <v-btn icon size="x-small" variant="text" aria-label="删除这本书"
+                         @click.stop="delTarget = b">
                     <v-icon size="16">mdi-delete-outline</v-icon>
                   </v-btn>
                 </div>
-                <div class="text-caption text-medium-emphasis mt-1">
-                  <span style="font-family:'Roboto Mono',monospace">{{ fmtBytes(b.size) }}</span>
-                  <span class="ml-3">{{ fmtDate(b.mtime) }}</span>
-                  <span class="ml-2 text-uppercase" style="font-size:10px;letter-spacing:1px;color:rgb(var(--v-theme-info))">{{ b.type }}</span>
+                <div class="book-meta mt-1">
+                  <span class="mono">{{ fmtBytes(b.size) }}</span>
+                  <span class="dot-sep">·</span>
+                  <span>{{ fmtDate(b.mtime) }}</span>
+                  <span class="type-badge">{{ b.type }}</span>
                 </div>
                 <div class="d-flex ga-1 mt-2 flex-wrap">
                   <v-chip v-if="b.has_bilingual" size="x-small" color="success" variant="tonal"
@@ -247,8 +315,8 @@ onMounted(load)
 
       <!-- 右：目录面板 -->
       <v-col cols="12" lg="5">
-        <v-card>
-          <v-card-title class="text-subtitle-1 font-weight-bold d-flex align-center">
+        <v-card class="mb-4">
+          <v-card-title class="d-flex align-center">
             <v-icon start color="primary">mdi-table-of-contents</v-icon>书籍目录
             <v-spacer />
             <v-btn v-if="selected?.has_bilingual" size="small" variant="outlined" prepend-icon="mdi-download"
@@ -256,6 +324,10 @@ onMounted(load)
               下载译本
             </v-btn>
           </v-card-title>
+          <v-card-text v-if="selected?.has_bilingual" class="pb-0">
+            <OutputLocationActions kind="translation" :name="bilingualName" />
+            <v-divider class="mt-3" />
+          </v-card-text>
           <v-card-text>
             <v-btn v-if="selected?.has_bilingual && selected.type === 'epub'" class="mb-3" size="small"
                    variant="text" prepend-icon="mdi-book-open-variant" @click="openReader(false)">
@@ -276,7 +348,7 @@ onMounted(load)
             </v-btn>
             <div v-if="!selected" class="text-center text-medium-emphasis pa-8">
               <v-icon size="40" class="mb-3" style="opacity:.5">mdi-book-search-outline</v-icon>
-              <div>从左侧选择一本书，</div>
+              <div>在书架中选择一本书，</div>
               <div>这里将生成它的目录与章节统计</div>
             </div>
 
@@ -366,11 +438,62 @@ onMounted(load)
                 已选 {{ checkedCount }} 章，将仅翻译勾选章节
               </div>
 
-              <v-btn color="primary" size="large" block class="mt-4" prepend-icon="mdi-lightning-bolt"
+              <v-btn variant="outlined" size="large" block class="mt-4" prepend-icon="mdi-tune"
                      @click="router.push('/task')">
-                配置并开始翻译
+                更多设置后开始（策略 / 分段 / 试译）
               </v-btn>
             </div>
+          </v-card-text>
+        </v-card>
+
+        <!-- 快速开始：每次任务现场选语言，其余用已保存的模型配置 -->
+        <v-card>
+          <v-card-title class="d-flex align-center flex-wrap ga-2">
+            <v-icon start color="primary">mdi-lightning-bolt</v-icon>开始翻译
+            <v-chip v-if="selected" size="x-small" variant="tonal" color="secondary"
+                    style="max-width:100%;overflow-wrap:anywhere">
+              {{ selected.name }}
+            </v-chip>
+          </v-card-title>
+          <v-card-text>
+            <div v-if="!selected" class="text-caption text-medium-emphasis text-center pa-4">
+              先在左侧选择一本书
+            </div>
+            <template v-else>
+              <v-alert v-if="quickErr" type="error" variant="tonal" density="compact" class="mb-3" closable
+                       @click:close="quickErr = ''">
+                <b>启动失败：</b>{{ quickErr }}
+              </v-alert>
+              <v-row dense>
+                <v-col cols="12" sm="6">
+                  <v-select v-model="quickForm.source_language" :items="sourceLangItems"
+                            item-title="label" item-value="code"
+                            label="源语言（本次任务）" prepend-inner-icon="mdi-translate"
+                            hint="auto = 模型自动判断" persistent-hint />
+                </v-col>
+                <v-col cols="12" sm="6">
+                  <v-select v-model="quickForm.language" :items="langItems"
+                            item-title="label" item-value="code"
+                            label="目标语言（本次任务）" prepend-inner-icon="mdi-earth" />
+                </v-col>
+              </v-row>
+              <v-switch v-model="quickForm.glossary" color="primary" hide-details density="compact" class="mb-1">
+                <template #label>
+                  <span class="text-body-2">术语库（AI 预扫描）</span>
+                </template>
+              </v-switch>
+              <div class="text-caption text-medium-emphasis mb-3">
+                <template v-if="appState.onlyFilelist">仅翻译勾选章节；</template>
+                模型 / 接口 / 策略沿用「模型设置」已保存配置 —— 语言按本次任务选择。
+              </div>
+              <v-btn color="primary" size="large" block prepend-icon="mdi-lightning-bolt"
+                     :loading="quickBusy" data-test="quick-start" @click="startQuick">
+                开始翻译
+              </v-btn>
+
+              <v-divider class="my-4" />
+              <VersionsPanel :book="selected.name" />
+            </template>
           </v-card-text>
         </v-card>
       </v-col>
@@ -382,7 +505,59 @@ onMounted(load)
 .reader-text { font-size: 1.0625rem; line-height: 1.8; overflow-wrap: anywhere; }
 .reader-text p, .reader-text h2 { margin: 0 0 1em; white-space: pre-wrap; }
 
-.dropzone-over { border-color: rgb(var(--v-theme-primary)) !important; background: rgba(var(--v-theme-primary), 0.06) !important; }
+/* ---- 上传拖放区 ---- */
+.dropzone {
+  border: 1.5px dashed var(--line-strong);
+  border-radius: 14px;
+  background: transparent;
+  cursor: pointer;
+  transition: border-color 0.18s ease, background 0.18s ease;
+  min-width: 0;
+}
+.dropzone:hover { border-color: var(--accent); }
+.dropzone-over {
+  border-color: var(--accent) !important;
+  background: var(--accent-soft) !important;
+}
+.dropzone-icon {
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  flex: none;
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+}
+
+/* ---- 书籍卡片 ---- */
+.book-title {
+  font-family: var(--font-display);
+  font-size: 15.5px;
+  font-weight: 700;
+  line-height: 1.5;
+  color: var(--ink);
+  min-height: 46px;
+  overflow-wrap: anywhere;
+}
+.book-meta {
+  font-size: 12px;
+  color: var(--ink-soft);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  column-gap: 6px;
+  min-width: 0;
+}
+.dot-sep { opacity: 0.6; }
+.type-badge {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+  border-radius: 4px;
+  padding: 1px 6px;
+}
 .text-truncate-2 {
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
 }

@@ -48,7 +48,7 @@ bash webui/start_webui.sh
 ## 从书库到 Kindle
 
 1. 启动 WebUI 后，在「模型设置」里选择翻译模型。
-   - RX 580 推荐 llama.cpp Vulkan：执行 `llama serve -hf tencent/Hy-MT2-1.8B-GGUF:Q4_K_M --alias hymt2-local --host 127.0.0.1 --port 8080 -ngl 99`。也可以使用 Ollama，先执行 `ollama pull hf.co/tencent/Hy-MT2-1.8B-GGUF:Q4_K_M`。在「模型设置」选择对应运行时并点击「应用推荐配置」，保存后测试连接。
+   - Linux 用 `bash webui/start_webui.sh`，Windows 用 `webui\start_webui.bat`。首次交互启动可选择自动 GPU、指定 Vulkan GPU、仅 CPU，或跳过并连接已有接口。用 `--setup-local` 重新配置，用 `--stop-local` 停止启动器管理的本地服务。
    - 云端 API：填写服务商提供的 OpenAI 兼容 API Base、模型名和 API Key。计划运行时使用「模型设置」为同一 API Base 保存的密钥。
 2. 保存模型设置，在「书库」上传 EPUB。PDF 可先在「文档处理」转换为 EPUB，再送入书库。
 3. 可在「翻译任务」勾选「试译（单独保存）」，先翻译少量段落。返回书库在线阅读或下载试译。试译独立保存，正式译本和正式任务断点会保留。
@@ -103,14 +103,17 @@ npm run build    # 产物输出到 frontend/dist，由后端直接托管
 GET  /api/books                 书库列表
 POST /api/books/upload          上传书籍
 GET  /api/books/toc?name=       epub 目录 / 章节 / 段落统计
-GET  /api/languages             支持的目标语言
-GET  /api/config · PUT          读写默认配置（config.json，密钥掩码返回）
+GET  /api/languages             支持的目标 / 源语言
+GET  /api/config · PUT          读写默认配置（config.json，密钥掩码返回；
+                                含 cloud 云端 profile / local 本地实时状态 / model_source 推理来源）
 POST /api/models/fetch          拉取 OpenAI 兼容接口的模型列表
-POST /api/task/start            启动任务（provider 固定 chatgptapi）
+POST /api/task/start            启动任务（按 model_source 解析接口与密钥；
+                                source_language 缺省 auto = 模型自动识别）
 POST /api/task/stop             停止（保存断点）
 GET  /api/task/status           进度快照
 GET  /api/task/stream           SSE 实时日志 / 进度 / 状态
-GET  /api/schedule · PUT        定时计划
+GET  /api/schedule · PUT        定时计划（只存 model_source + source_language，不存密钥）
+POST /api/model/verify          两阶段模型验证（可指定 cloud / local 来源）
 POST /api/test_connection       模型连接测试
 GET  /api/download?name=        下载译本
 ```

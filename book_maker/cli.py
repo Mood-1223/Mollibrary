@@ -68,6 +68,10 @@ def apply_config(options, cfg):
     if "language" in cfg:
         options.language = cfg["language"]
 
+    # source_language (CLI default is "auto" = let the model detect it)
+    if "source_language" in cfg:
+        options.source_language = cfg["source_language"]
+
     # proxy
     if "proxy" in cfg and not options.proxy:
         options.proxy = cfg["proxy"]
@@ -304,6 +308,14 @@ def main():
         default="zh-hans",
         metavar="LANGUAGE",
         help="language to translate to, available: {%(choices)s}",
+    )
+    parser.add_argument(
+        "--source_language",
+        type=str,
+        default="auto",
+        metavar="SOURCE_LANGUAGE",
+        help="source language of the book: a language code (e.g. en, ja) or "
+        "'auto' to let the model detect it (default: auto)",
     )
     parser.add_argument(
         "--resume",
@@ -576,6 +588,13 @@ So you are close to reaching the limit. You have to choose your own value, there
         # use the value for prompt
         language = LANGUAGES.get(language, language)
 
+    # auto（默认）不传给 translator —— 源语言由模型自动判断，绝不当作目标语言
+    source_language = (options.source_language or "auto").strip()
+    if source_language.lower() != "auto":
+        source_language = LANGUAGES.get(source_language, source_language)
+    else:
+        source_language = None
+
     # change api_base for issue #42
     model_api_base = options.api_base
 
@@ -599,6 +618,7 @@ So you are close to reaching the limit. You have to choose your own value, there
         translation_first=options.translation_first,
         translation_profile=options.translation_profile,
         max_segment_chars=options.max_segment_chars,
+        source_language=source_language,
     )
     # other options
     if options.allow_navigable_strings:
@@ -645,6 +665,9 @@ So you are close to reaching the limit. You have to choose your own value, there
             e.translate_model.set_gpt35_models(ollama_model=options.ollama_model)
         else:
             e.translate_model.set_gpt35_models()
+    if options.model == "claude" and options.ollama_model:
+        # Anthropic 兼容端点（WebUI api_style=anthropic）：ollama_model 承载 model_name
+        e.translate_model.set_model(options.ollama_model)
     if options.model == "gpt4":
         e.translate_model.set_gpt4_models()
     if options.model == "gpt4omini":

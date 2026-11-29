@@ -49,6 +49,7 @@ LOW_CONFIDENCE_RATIO_WARN = 0.15    # 低置信度块占比 > 15% → warn
 MEDIAN_CHARS_PER_PAGE_ERROR = 50    # 每页字符中位数 < 50 → error（疑似 OCR 失败）
 SINGLE_CHAPTER_SHARE_WARN = 0.90    # 单章字数 > 全书 90% → warn
 DUPLICATE_LINE_MIN_CHARS = 4        # 短于此行长的重复不报（「。」之类）
+OUTPUT_MIN_BYTES = 1024             # 产物小于此值算「异常偏小」（转换不完整的典型信号）
 WARN_PENALTY = 5
 ERROR_PENALTY = 15
 
@@ -188,17 +189,23 @@ def _check_document(conn, cfg, document_id: str) -> models.QcReport:
         "control_chars": ctrl_chars, "symbol_runs": symbol_runs,
         "suspicious_pages": sorted(bad_pages)[:50],
         "suspicious_page_count": len(bad_pages),
+        # 源文本诊断口径：ocr_blocks 的有效视图（原始块不可修改）。派生成书
+        # 输出（EPUB/TXT）已在 reflow_output.sanitize_derived_text 清洗，
+        # 这里的计数**不代表最终产物**；成书层异常由下方 ``epub`` 检查负责。
+        "scope": "source_text",
+        "note": "源文本异常统计（原始块不可修改）；派生成书已清洗，"
+                "成书异常见 epub 检查的 replacement_chars/control_chars",
     }
     if fffd:
         warnings.append(
-            f"检测到 {fffd} 个 U+FFFD 替换符（页码从 1 起："
-            f"{', '.join(str(p + 1) for p in sorted(bad_pages)[:10])}），"
-            f"多为编码/OCR 问题，建议重新识别这些页")
+            f"源文本含 {fffd} 个 U+FFFD 替换符（scope=source_text，原始块不可修改，"
+            f"派生成书已自动清洗；页码从 1 起："
+            f"{', '.join(str(p + 1) for p in sorted(bad_pages)[:10])}）")
     elif box_chars or ctrl_chars:
         warnings.append(
-            f"{len(bad_pages)} 页含占位方框/控制字符（共 {box_chars + ctrl_chars} 处，"
-            f"页码从 1 起：{', '.join(str(p + 1) for p in sorted(bad_pages)[:10])}），"
-            f"建议人工抽查")
+            f"源文本：{len(bad_pages)} 页含占位方框/控制字符（scope=source_text，"
+            f"共 {box_chars + ctrl_chars} 处，派生成书已自动清洗；页码从 1 起："
+            f"{', '.join(str(p + 1) for p in sorted(bad_pages)[:10])}）")
 
     # -- 5. duplicate_lines -------------------------------------------------
     dup_samples: list[str] = []
@@ -241,6 +248,20 @@ def _check_document(conn, cfg, document_id: str) -> models.QcReport:
         warnings.append(
             f"章节「{_clip(largest, 24)}」占正文 {share:.0%}（阈值 "
             f"{SINGLE_CHAPTER_SHARE_WARN:.0%}），其余章节可能没被切出来")
+
+    # -- 6b. chapter_paragraphs（章节段落 / 空章） ---------------------------
+    #    复用建书时的锚点复原（ebook_builder._chapters_from_rows），
+    #    于是每章的段落数与 EPUB 渲染层看到的一致（同一套钳制规则）。
+    chapter_paras = check_chapter_paragraphs(conn, cfg, document_id,
+                                             page_chars=page_chars)
+    checks["chapter_paragraphs"] = chapter_paras
+    suspicious_empty = chapter_paras.get("suspicious_empty") or []
+    if suspicious_empty:
+        warnings.append(
+            f"存在 {len(suspicious_empty)} 个空章（页内有正文却未覆盖任何段落）："
+            + "、".join(_clip(t, 20) for t in suspicious_empty[:5])
+            + ("…" if len(suspicious_empty) > 5 else "")
+            + "；多半是锚点失效或章节切分出错，建议检查 chapters 表")
 
     # -- 7. char_per_page_anomaly（error 级） --------------------------------
     median_chars = statistics.median(counts) if counts else 0
@@ -292,22 +313,39 @@ def _check_document(conn, cfg, document_id: str) -> models.QcReport:
                          "sizes": sizes, "missing": missing_files}
     if missing_files:
         errors.append("库中登记的产物文件缺失或为空：" + ", ".join(missing_files))
+    # 产物异常：非空但小得可疑（< 1KB，Calibre 半途而废/文本量核对失败时常见）
+    tiny = [f"{fmt}（{sizes[fmt]} 字节）" for fmt, size in sizes.items()
+            if 0 < size < OUTPUT_MIN_BYTES]
+    checks["outputs"]["suspicious_small"] = tiny
+    if tiny:
+        warnings.append("产物异常偏小（<" + str(OUTPUT_MIN_BYTES) + " 字节，"
+                        "疑似转换不完整）：" + ", ".join(tiny))
 
+    epub_book = None
     if "epub" in sizes:
         epub_path = next((str(Path(r["path"])) for r in outputs
                          if str(r.get("fmt") or "") == "epub"), "")
         p_path = Path(epub_path)
         size = p_path.stat().st_size if p_path.is_file() else 0
         book, texts, err = _read_epub(p_path)
+        epub_book = book
         e = _epub_summary(p_path, book, texts, size,
                           [] if book is not None else [str(err)])
         checks["epub"] = e
         if not e.get("exists"):
             # 库里登记过却读不出来 = 产物真的坏了，这是 error 级
             errors.append("EPUB 读不出来：" + str(e.get("errors") or e.get("path")))
-        elif e.get("replacement_chars"):
-            # 库里是好的、打包环节坏了；与覆盖率检查互斥，避免同一件事扣两次分
-            warnings.append(f"EPUB 内有 {e['replacement_chars']} 个 U+FFFD，成书文本已乱码")
+        elif e.get("replacement_chars") or e.get("control_chars"):
+            # 成书层异常（scope=final_output）：源文本坏字符本应由派生清洗拦下，
+            # 这里还出现说明清洗没生效或打包环节引入了新问题。
+            warnings.append(
+                "成书 EPUB 含异常字符（scope=final_output）："
+                f"U+FFFD×{e.get('replacement_chars', 0)} / "
+                f"非法控制字符×{e.get('control_chars', 0)}")
+        elif e.get("empty_chapter_files"):
+            warnings.append(
+                f"EPUB 有 {e['empty_chapter_files']} 个零段落空章文件"
+                "（spine 里不该出现；建议检查 chapters 表或重建）")
         elif not e.get("chapter_count"):
             warnings.append("EPUB 里没有任何章节文档（打包失败或正文为空）")
         elif not e.get("has_toc"):
@@ -322,6 +360,26 @@ def _check_document(conn, cfg, document_id: str) -> models.QcReport:
                     warnings.append(
                         f"EPUB 正文与库中有效文本不一致：缺 {cov['missing_chars']} 字"
                         f"（样例：{_clip(cov.get('first_missing_sample'), 40)}）")
+
+            # -- 段落 ID 缺失 / 重复（双语对齐与续译依赖这批稳定 ID） ----------
+            pid = collect_paragraph_ids(book)
+            checks["paragraph_ids"] = pid
+            if pid["duplicate_count"]:
+                warnings.append(
+                    f"EPUB 内有 {pid['duplicate_count']} 个重复段落 ID"
+                    f"（样例：{'、'.join(pid['duplicate_ids'][:5])}），"
+                    "双语对齐/续译会撞车，建议重建 EPUB")
+            if pid["missing_paragraph_ids"]:
+                warnings.append(
+                    f"EPUB 有 {pid['missing_paragraph_ids']} 个 <p> 段落缺少稳定 ID"
+                    "（旧版构建产物？建议重建以获得段落锚点）")
+
+    # -- 视觉内容（visual_mode 与页面/EPUB 实况对账；无 EPUB 也照常报告） ----
+    visual = check_visual_content(conn, cfg, document_id, book=epub_book,
+                                  pages=pages)
+    checks["visual_content"] = visual
+    for anomaly in visual.get("anomalies") or []:
+        warnings.append(anomaly)
 
     azw3 = next((r for r in outputs if str(r.get("fmt") or "") == "azw3"), None)
     if azw3:
@@ -364,6 +422,160 @@ def _largest_chapter_share(chapters: list[dict],
         if size > best:
             best, best_title = size, by_start.get(start, "")
     return best / total, best_title
+
+
+# ---------------------------------------------------------------------------
+# 章节 / 段落 ID / 视觉内容检查
+# ---------------------------------------------------------------------------
+
+
+def check_chapter_paragraphs(conn, cfg, document_id,
+                             page_chars: Optional[dict] = None) -> dict:
+    """Per-chapter paragraph counts + empty-chapter detection.
+
+    复用建书层的 :func:`ebook_builder._chapters_from_rows`——锚点钳制规则
+    与 EPUB 渲染层**完全一致**，这里的段落数就是成书后每章的真实段数，
+    不会出现「QC 说 12 段、书里 11 段」的对账裂痕。
+
+    空章分两档：``empty_chapters`` 留痕全部 0 段章；``suspicious_empty`` 只收
+    「章自己 page_start 页上明明有正文、它却没抓到任何段落」的真异常——
+    空**页**造成的空章与 ``empty_page_ratio`` 是同一根因，在这里重复扣分会把
+    一次缺陷算成两次（告警只看 suspicious_empty）。任何统计失败都只降级为
+    ``{"error": ...}``，绝不拖累整份报告。
+    """
+    rows = storage.list_chapters(conn, document_id)
+    if not rows:
+        return {"chapter_count": 0, "total_paragraphs": 0,
+                "empty_chapters": [], "suspicious_empty": [], "chapters": []}
+    try:
+        try:
+            from . import ebook_builder
+        except ImportError:  # 脚本模式
+            import ebook_builder  # type: ignore[no-redef]
+        para_anchors = ebook_builder.paragraphs_from_db(
+            conn, document_id,
+            join=bool(getattr(cfg, "join_lines", True)),
+            stitch=bool(getattr(cfg, "stitch_paragraphs", True)))
+        chapters = ebook_builder._chapters_from_rows(rows, para_anchors,
+                                                     prune=False)
+    except Exception as exc:  # noqa: BLE001 - 统计失败不应炸掉 qc 阶段
+        logger.warning("章节段落统计失败：%s", exc)
+        return {"chapter_count": len(rows), "total_paragraphs": None,
+                "empty_chapters": [], "suspicious_empty": [], "chapters": [],
+                "error": str(exc)}
+
+    # 空章是否「真异常」：章自己声明的 page_start 页上明明有正文，它却 0 段
+    # ——典型根因是锚点失效/两章同锚（相邻章吃掉了它该有的段落）。
+    # 空页造成的空章（page_start 页无正文）与 empty_page_ratio 同根因，不重复扣分。
+    page_chars = page_chars or {}
+    empty_titles: list[str] = []
+    suspicious: list[str] = []
+    for ch in chapters:
+        if ch.paragraphs:
+            continue
+        empty_titles.append(ch.title)
+        if int(page_chars.get(int(ch.page_start or 0), 0)) > 0:
+            suspicious.append(ch.title)
+    return {
+        "chapter_count": len(chapters),
+        "total_paragraphs": sum(len(c.paragraphs) for c in chapters),
+        "empty_chapters": empty_titles,
+        "suspicious_empty": suspicious,
+        "chapters": [{"title": _clip(c.title, 24), "level": int(c.level or 1),
+                      "paragraphs": len(c.paragraphs),
+                      "source": str(c.source or "")} for c in chapters[:60]],
+    }
+
+
+_P_TAG_RE = re.compile(r"<(p|h[1-6])\b([^>]*)>", re.IGNORECASE)
+# (?<![\w-]) 是关键：裸 \bid 会匹配 data-id / aria-id 里的 id（实测踩过）
+_ID_ATTR_RE = re.compile(r'(?<![\w-])id\s*=\s*"([^"]+)"', re.IGNORECASE)
+
+
+def collect_paragraph_ids(book) -> dict:
+    """EPUB 段落稳定 ID 的体检：缺了多少 ``<p>`` 没带 id、哪些 id 重复。
+
+    ``<p>`` 与 ``<h*>`` 的 id 都收（标题 id 指向它的源标题段落，双语对齐
+    同样要用）；重复按出现次数判（第二次及以后算重复）。书是别人产出的
+    （老版本构建器/外部工具），缺 ID 只警告、不定死退出码。
+    """
+    counts: dict[str, int] = {}
+    paragraph_count = 0
+    missing = 0
+    for item in _chapter_items(book):
+        content = _item_text(item)
+        for match in _P_TAG_RE.finditer(content):
+            tag = str(match.group(1)).lower()
+            found = _ID_ATTR_RE.search(str(match.group(2) or ""))
+            if found:
+                counts[found.group(1)] = counts.get(found.group(1), 0) + 1
+            elif tag == "p":
+                missing += 1
+            if tag == "p":
+                paragraph_count += 1
+    duplicates = sorted(k for k, v in counts.items() if v > 1)
+    return {"paragraph_count": paragraph_count, "unique_ids": len(counts),
+            "missing_paragraph_ids": missing,
+            "duplicate_count": len(duplicates),
+            "duplicate_ids": duplicates[:10]}
+
+
+def check_visual_content(conn, cfg, document_id, *, book=None,
+                         pages: Optional[list[dict]] = None) -> dict:
+    """``visual_mode`` 配置 vs 页面/EPUB 实况的对账（images/structured 都查）。
+
+    * ``ignore``（默认，旧配置）：EPUB 正文里不该出现 ``<img>``（封面除外，
+      它不算章节文档）——泄漏说明上游没有按模式执行；
+    * ``images`` / ``structured``：数「应该嵌图的页」与「渲染图实际缺失的页」，
+      缺失只记 anomaly（渲染图是按需生成的，缺失不是成书失败）。
+    """
+    anomalies: list[str] = []
+    try:
+        try:
+            from . import reflow_output
+        except ImportError:  # 脚本模式
+            import reflow_output  # type: ignore[no-redef]
+        mode = reflow_output.resolve_visual_mode(cfg)
+        workdir = None
+        try:
+            workdir = cfg.resolved_workdir()
+        except Exception:
+            workdir = None
+        entries: list[dict] = []
+        if mode != reflow_output.DEFAULT_VISUAL_MODE and workdir is not None:
+            entries = reflow_output.collect_page_images(conn, document_id,
+                                                        workdir, mode)
+    except Exception as exc:  # noqa: BLE001 - 视觉对账失败不影响其余结论
+        logger.warning("视觉内容检查失败：%s", exc)
+        return {"mode": None, "error": str(exc), "anomalies": []}
+
+    if pages is None:
+        try:
+            pages = storage.list_page_states(conn, document_id, limit=None)
+        except Exception:  # noqa: BLE001
+            pages = []
+    pages_with_images = sum(1 for row in pages or []
+                            if int(row.get("has_images") or 0) == 1)
+    refs = 0
+    if book is not None:
+        try:
+            for item in _chapter_items(book):
+                refs += _item_text(item).count("<img")
+        except Exception:  # noqa: BLE001
+            refs = 0
+    missing = [e for e in entries if not e["exists"]]
+    if mode == "ignore" and refs:
+        anomalies.append(
+            f"visual_mode=ignore 但 EPUB 正文含 {refs} 个 <img>（视觉内容泄漏，"
+            "建议用当前配置重建 EPUB）")
+    if mode in ("images", "structured") and entries and missing:
+        anomalies.append(
+            f"视觉模式 {mode}：{len(missing)}/{len(entries)} 页的渲染图缺失未入书"
+            "（workdir/render 按需生成后可重建）")
+    return {"mode": mode, "pages_with_images": pages_with_images,
+            "expected_embed_pages": len(entries),
+            "missing_render_files": len(missing),
+            "embedded_image_refs": refs, "anomalies": anomalies}
 
 
 def _text_coverage(conn, document_id: str, cfg, epub_path,
@@ -436,9 +648,9 @@ def _read_epub_book(epub_path):
         return None, f"EPUB 无法解析：{exc}"
 
 
-#: 不是章节的文档项：导航页与封面页（ebooklib 0.18 的固定 id/文件名）
+#: 不是章节的文档项：导航页、封面页、视觉 appendix（structured 模式的整页图像）
 _NON_CHAPTER_IDS = {"nav", "cover"}
-_NON_CHAPTER_NAMES = ("nav.xhtml", "cover.xhtml")
+_NON_CHAPTER_NAMES = ("nav.xhtml", "cover.xhtml", "visual.xhtml")
 
 
 def _chapter_items(book) -> list:
@@ -676,6 +888,9 @@ _LABELS = {
     "mojibake": "乱码/异常符号",
     "duplicate_lines": "连续重复行",
     "chapter_sanity": "章节合理性",
+    "chapter_paragraphs": "章节段落",
+    "paragraph_ids": "段落 ID",
+    "visual_content": "视觉内容",
     "char_per_page_anomaly": "每页字符数",
     "unreviewed_ratio": "人工审核进度",
     "corrections": "校正情况",

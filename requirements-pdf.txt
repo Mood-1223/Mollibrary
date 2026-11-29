@@ -16,8 +16,13 @@
 protobuf>=4.25.8,<5     # 同时满足 onnxruntime 与翻译栈，勿放宽上界
 
 PyMuPDF>=1.24
+pymupdf4llm>=0.5        # 文字层首选解析器（parser_backend=auto 的 fast primary；可选但推荐）
 Pillow>=10.0
 ebooklib>=0.18          # 已在主依赖中，此处仅声明
+# docling —— 复杂/低置信页的**本地**结构化回退（parser_backend=docling / profile=layout）。
+# 默认不装：缺席时 auto/layout/structured 档自动降级并告警，绝不联网、绝不代装。
+# 显式 parser_backend=docling 而未安装会在配置校验时报可操作错误。
+# docling>=2.0
 # OCR（二选一或都装）
 rapidocr>=3.0           # 首选，自带 onnxruntime 模型
 onnxruntime>=1.17       # rapidocr 的推理后端；PyMuPDF 2.x 亦会拖入

@@ -1,0 +1,262 @@
+"""智能分段（max_segment_chars）与 EPUB 对齐的离线验收测试。
+
+覆盖（TaskCenter「智能分段」预设对应的底层行为）：
+* 中文/英文长段落按句切段后，原文与译文严格成对、按序合回原位；
+* translation_first / single_translate 下切段的成对顺序；
+* 断点续译：切段的进度以 dict 存进 .bin，恢复后产物与全新翻译逐段一致；
+* 段内含标签时回退为整段插入（不破坏标签）。
+
+不联网：翻译模型由确定性 FakeModel 顶替（与 test_order.py 同一手法）。
+"""
+
+from __future__ import annotations
+
+import pickle
+from pathlib import Path
+
+from book_fixtures import build_epub
+from book_maker.loader.epub_loader import EPUBBookLoader
+from book_maker.text_segmenter import join_segments, split_long_text
+
+
+class FakeModel:
+    """每段译文 = 「ZH：」+ 原段，保证对齐断言可以逐段精确比对。"""
+
+    def __init__(self, key, language, **kwargs):
+        self.language = language
+        self.glossary = None
+
+    def translate(self, text, *args, **kwargs):
+        return "ZH：" + text
+
+    def translate_list(self, text_list, *args, **kwargs):
+        return [self.translate(t) for t in text_list]
+
+    def set_glossary(self, terms):
+        self.glossary = terms or None
+
+    def build_glossary_block(self, text):
+        return ""
+
+
+CJK_SENTENCES = [
+    "这是测试用的第一句话，讲了一点事情。",
+    "紧接着是第二句话，稍微再长一点点。",
+    "最后是第三句话，用来收束整段。",
+]
+
+
+def build_cjk_epub(path, paragraphs, tagged=None):
+    """写一本一章的中文 epub；paragraphs 为每段的完整文本，tagged 指定在
+    第几段插入 <em> 标签（测含标签回退路径）。"""
+    from ebooklib import epub
+
+    book = epub.EpubBook()
+    book.set_identifier("mollibrary-segments")
+    book.set_title("Segments")
+    book.set_language("zh")
+    parts = []
+    for i, text in enumerate(paragraphs):
+        if tagged is not None and i == tagged:
+            head, tail = text[: len(text) // 2], text[len(text) // 2:]
+            parts.append(f"<p>{head}<em>强调</em>{tail}</p>")
+        else:
+            parts.append(f"<p>{text}</p>")
+    chapter = epub.EpubHtml(title="Chapter", file_name="c1.xhtml", lang="zh")
+    chapter.content = "<html><body>" + "".join(parts) + "</body></html>"
+    book.add_item(chapter)
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    book.spine = ["nav", chapter]
+    book.toc = [chapter]
+    epub.write_epub(str(path), book, {})
+
+
+def read_chapter_paragraphs(epub_path, file_name="c1.xhtml"):
+    from bs4 import BeautifulSoup
+    from ebooklib import ITEM_DOCUMENT, epub
+
+    book = epub.read_epub(str(epub_path))
+    item = next(i for i in book.get_items_of_type(ITEM_DOCUMENT) if i.file_name == file_name)
+    soup = BeautifulSoup(item.content, "html.parser")
+    return [p.get_text() for p in soup.find_all("p")]
+
+
+def make_loader(src, tmp_path, **kw):
+    return EPUBBookLoader(str(src), FakeModel, "key", False, "simplified chinese", **kw)
+
+
+def paired(segments, first="source"):
+    """按预期成对展开：原文在前 / 译文在前。"""
+    out = []
+    for seg in segments:
+        out.extend([seg, "ZH：" + seg] if first == "source" else ["ZH：" + seg, seg])
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 切段器：预设口径与重组不变量
+# ---------------------------------------------------------------------------
+
+def test_cjk_text_reassembles_without_seams():
+    text = "。".join(["这一句有二十个字左右的样子"] * 30) + "。"
+    for limit in (160, 320, 640, 12, 1):  # 预设值 + 极端值
+        chunks = split_long_text(text, limit)
+        assert join_segments(chunks) == text, limit  # 无字词丢失、顺序不变
+        assert all(chunks), limit
+
+
+def test_cjk_merges_never_inject_spaces():
+    """中文句子合并进同一块时不引入空格，原文文本保持原样。"""
+    short = "第一句讲了一件事。第二句讲了另一件。第三句收尾。"
+    assert split_long_text(short, 320) == [short]  # 未超限时整段原样返回
+    text = short * 30
+    chunks = split_long_text(text, 160)
+    assert len(chunks) > 1
+    assert "".join(chunks) == text  # 接缝处没有任何注入的空格
+
+
+def test_english_text_reassembles_with_single_spaces():
+    text = " ".join(f"Sentence number {i} says something." for i in range(20))
+    chunks = split_long_text(text, 60)
+    assert join_segments(chunks) == text
+
+
+def test_zero_limit_and_empty_inputs():
+    assert split_long_text("", 320) == []
+    assert split_long_text("一句话", 0) == ["一句话"]
+    assert split_long_text("一句话", 320) == ["一句话"]
+
+
+# ---------------------------------------------------------------------------
+# EPUB 对齐：切段的原文/译文成对合回原位
+# ---------------------------------------------------------------------------
+
+def test_cjk_paragraph_splits_into_aligned_pairs(tmp_path):
+    long_text = "".join(CJK_SENTENCES)
+    src = tmp_path / "book.epub"
+    build_cjk_epub(src, [long_text])
+
+    loader = make_loader(src, tmp_path, max_segment_chars=12)  # 每句一切
+    loader.make_bilingual_book()
+
+    segments = split_long_text(long_text, 12)
+    assert len(segments) > 1  # 前置确认：这本书确实触发了切段
+    assert read_chapter_paragraphs(tmp_path / "book_bilingual.epub") == paired(segments)
+
+
+def test_split_pairs_translation_first(tmp_path):
+    long_text = "".join(CJK_SENTENCES)
+    src = tmp_path / "book.epub"
+    build_cjk_epub(src, [long_text])
+
+    loader = make_loader(src, tmp_path, max_segment_chars=12, translation_first=True)
+    loader.make_bilingual_book()
+
+    segments = split_long_text(long_text, 12)
+    assert read_chapter_paragraphs(tmp_path / "book_bilingual.epub") == paired(segments, "translation")
+
+
+def test_split_pairs_single_translate(tmp_path):
+    long_text = "".join(CJK_SENTENCES)
+    src = tmp_path / "book.epub"
+    build_cjk_epub(src, [long_text])
+
+    loader = make_loader(src, tmp_path, max_segment_chars=12, single_translate=True)
+    loader.make_bilingual_book()
+
+    segments = split_long_text(long_text, 12)
+    assert read_chapter_paragraphs(tmp_path / "book_bilingual.epub") == ["ZH：" + s for s in segments]
+
+
+def test_unsplit_paragraph_stays_one_pair(tmp_path):
+    """未超长的段落保持一对原文/译文，不受分段长度影响。"""
+    sentences = build_epub(tmp_path / "book.epub", n=4)
+    loader = make_loader(tmp_path / "book.epub", tmp_path, max_segment_chars=640)
+    loader.make_bilingual_book()
+    paras = read_chapter_paragraphs(tmp_path / "book_bilingual.epub")
+    expected = [v for s in sentences for v in (s, "ZH：" + s)]
+    assert paras == expected
+
+
+def test_tagged_paragraph_falls_back_to_single_insert(tmp_path):
+    """段内带标签（如 <em>）时不拆原段：整段插入一条合并译文，标签保留。"""
+    long_text = "".join(CJK_SENTENCES)
+    src = tmp_path / "book.epub"
+    build_cjk_epub(src, [long_text], tagged=0)
+
+    loader = make_loader(src, tmp_path, max_segment_chars=12)
+    loader.make_bilingual_book()
+
+    paras = read_chapter_paragraphs(tmp_path / "book_bilingual.epub")
+    full_text = long_text[: len(long_text) // 2] + "强调" + long_text[len(long_text) // 2:]
+    segments = split_long_text(full_text, 12)
+    assert paras[0] == full_text  # 原文段保持完整（含「强调」二字）
+    assert paras[1] == join_segments("ZH：" + s for s in segments)  # 合并译文，成对插入被跳过
+    assert len(paras) == 2
+
+
+# ---------------------------------------------------------------------------
+# 断点续译：切段进度（dict 检查点）恢复后产物与全新翻译一致
+# ---------------------------------------------------------------------------
+
+def _run_fresh(directory, texts, **kw):
+    src = directory / "book.epub"
+    build_cjk_epub(src, texts)
+    loader = make_loader(src, directory, **kw)
+    loader.make_bilingual_book()
+    return loader
+
+
+def test_resume_with_split_checkpoint_equals_fresh(tmp_path):
+    texts = [
+        "".join(CJK_SENTENCES),          # 会切段 → p_to_save 存 dict
+        "单独的普通一段话。",              # 不切段 → 存 str
+        "".join(CJK_SENTENCES),          # 再来一段切段的
+    ]
+    fresh_dir = tmp_path / "fresh"
+    fresh_dir.mkdir()
+    fresh_loader = _run_fresh(fresh_dir, texts, max_segment_chars=12)
+    fresh_out = read_chapter_paragraphs(fresh_dir / "book_bilingual.epub")
+    assert any(isinstance(e, dict) for e in fresh_loader.p_to_save)  # 前置确认
+
+    # 中途截断进度（一半），模拟「译到一半停了」
+    resume_dir = tmp_path / "resume"
+    resume_dir.mkdir()
+    build_cjk_epub(resume_dir / "book.epub", texts)
+    half = len(fresh_loader.p_to_save) // 2
+    assert half > 0
+    with open(resume_dir / ".book.temp.bin", "wb") as f:
+        pickle.dump(fresh_loader.p_to_save[:half], f)
+
+    resume_loader = EPUBBookLoader(
+        str(resume_dir / "book.epub"), FakeModel, "key", True,
+        "simplified chinese", max_segment_chars=12,
+    )
+    resume_loader.make_bilingual_book()
+    assert read_chapter_paragraphs(resume_dir / "book_bilingual.epub") == fresh_out
+
+
+def test_resume_replays_dict_checkpoint_without_retranslation(tmp_path):
+    """恢复时切段段落的译文直接来自检查点，不再调用翻译模型。"""
+    texts = ["".join(CJK_SENTENCES), "单独的普通一段话。"]
+    fresh_dir = tmp_path / "fresh"
+    fresh_dir.mkdir()
+    fresh_loader = _run_fresh(fresh_dir, texts, max_segment_chars=12)
+
+    resume_dir = tmp_path / "resume"
+    resume_dir.mkdir()
+    build_cjk_epub(resume_dir / "book.epub", texts)
+    all_entries = fresh_loader.p_to_save
+    with open(resume_dir / ".book.temp.bin", "wb") as f:
+        pickle.dump(all_entries, f)  # 全部进度都在 → 不应再翻译
+
+    resume_loader = EPUBBookLoader(
+        str(resume_dir / "book.epub"), FakeModel, "key", True,
+        "simplified chinese", max_segment_chars=12,
+    )
+    resume_loader.make_bilingual_book()
+    # 检查点完整时，没有任何新译文产生
+    assert resume_loader.p_to_save == all_entries
+    assert read_chapter_paragraphs(resume_dir / "book_bilingual.epub") == \
+        read_chapter_paragraphs(fresh_dir / "book_bilingual.epub")

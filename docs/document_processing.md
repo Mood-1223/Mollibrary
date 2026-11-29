@@ -105,6 +105,7 @@ python make_ebook.py --doc-id 3f2a… --stage chapters --formats epub
 | `--ocr-lang` | `chinese+english` | RapidOCR 语言名 |
 | `--ocr-dpi` | `200` | 扫描页渲染分辨率（72–600） |
 | `--chapters` | `auto` | `auto` / `bookmarks` / `heuristics` / `llm` / `none` |
+| `visual_mode`（JSON 配置） | `ignore` | `ignore` / `images` / `structured`，见第 11.4 节；旧配置缺省 = `ignore` |
 | `--mode` | `auto` | `auto` 一路建书；`review` 分章就绪后停下等人工校正 |
 | `--proofread` | **关** | 开启 LLM 校对（见第 6 节） |
 | `--config` | — | JSON 配置文件（优先级：命令行 > JSON > 环境变量 > 默认值） |
@@ -143,6 +144,11 @@ python make_ebook.py --doc-id 3f2a… --stage chapters --formats epub
 
 ★ 之后**装上 Calibre，对同一个文档点「恢复」**（或命令行带 `--doc-id … --resume`）就会补出 AZW3——
 因为 convert 阶段没有 checkpoint，会被重新执行。这不是重跑整本书。
+
+调用前会先做**能力检查**（`check_capability`：发现链 + `--version` 探测），
+找不到可执行文件就短路——一个 subprocess 都不会跑。想机器对接转换结果时，
+用结构化的 `convert_document_detailed`（产物/大小/耗时/退出码/stderr 摘要/
+失败原因/建议逐格式一行，见第 11.5 节）。
 
 ## 6. LLM 校对：默认关，且改不动原文
 
@@ -217,7 +223,95 @@ PDF 与识别结果都不会离开这台机器。唯一可能出网的是**可�
 | GET | `/api/doc/download?id=&fmt=` | 下载产物（路径限定在 `doc_library` 内） |
 | DELETE | `/api/doc/document?id=&purge=1` | 删任务与产物；**默认保留源 PDF** |
 
-## 11. 故障排查
+## 11. 可重排 EPUB：段落锚点、视觉模式、翻译桥接
+
+这一节是给「想接着折腾产物」的读者（双语翻译、二次加工、机器对接）准备的；
+纯看书的读者可以跳过。
+
+### 11.1 可重排与 Kindle 友好 CSS
+
+EPUB 是**可重排**的：CSS 只用相对单位（`em` / `%`），没有固定宽度、没有
+绝对定位，`px` 一个都不出现。首章标题用 `chapter-first-heading` 取消
+`page-break-before`，避免阅读器首页前插空页。整页图像与插图分别有
+`.page-image` / `.visual-page` 两个不参与分栏的居中块级样式。
+
+### 11.2 稳定段落 ID / 锚点
+
+每个正文 `<p>` 和章标题 `<h*>` 都带**稳定可重复**的 `id`，同一本书重建
+必得同一批 ID。两种形态：
+
+| 形态 | 生成条件 | 例子 |
+| --- | --- | --- |
+| `pa-{page}-{block_id}` | 构建时手里有段落锚点（`--from-review`、`--stage epub`、单独建书路径） | `pa-0003-p0003b002` |
+| `px-{sha1(text)[:10]}` | 章节由编排层直接传入（正常 pipeline 路径，不为 ID 重读全书） | `px-93049e7ce8` |
+
+锚点形态可以一路回溯到 PDF 源块（review 页面、双语对齐都用它）；内容形态
+只依赖文本本身。重复段落按出现顺序追加 `-2`/`-3` 后缀保证全书唯一。
+**book_maker 双语翻译**直接按文档顺序翻译 `<p>`，这批 ID 用于跨重建对齐
+原文与译文（进度恢复、译稿回填）。
+
+### 11.3 导航目录最多两层
+
+NCX/NAV 目录树**硬上限两层**：一级章置顶，level ≥ 2 的章全部折进最近一个
+一级章的子层。更深层级（比如 PDF 书签里的三级条目）的标题不会丢——仍以
+`<h3>` 渲染在正文里，只是不再下钻导航。
+
+### 11.4 视觉模式 `visual_mode`
+
+| 取值 | 行为 |
+| --- | --- |
+| `ignore`（**默认**） | 纯文字书。旧配置没有这个键时就是这个值，行为与历史版本完全一致 |
+| `images` | `page_states.has_images=1` 的页在**页界**嵌入渲染图（`workdir/render/page_*.png`） |
+| `structured` | 在 `images` 基础上，再补整页扫描页（`page_kind='scanned'`）——无正文的页落到 `visual.xhtml` appendix |
+
+渲染图缺失（`render/` 还没生成）的页会跳过并发 warn，绝不影响成书；
+`config.validate()` 会拒绝三个取值之外的写法。
+
+### 11.5 Calibre 能力检查与结构化转换报告
+
+- `calibre_adapter.check_capability(override)` —— 调用**前**的能力探测：
+  `{available, exe, version, reason, suggestion}`，找不到 `ebook-convert`
+  时 `reason="calibre_not_found"`，`suggestion` 是中文可操作建议。
+- `calibre_adapter.convert_from_epub_detailed(epub, fmt, out, exe)` ——
+  单格式转换，**从不抛异常**，返回
+  `{ok, size, sha256, duration_seconds, returncode, stderr_tail,
+  failure_reason, suggestion, message}`；
+- `calibre_adapter.convert_document_detailed(conn, cfg, doc_id, formats)` ——
+  整文档报告：`{ok, targets, artifacts, outputs, warnings, capability,
+  epub, epub_preserved, duration_seconds}`。每个目标格式一行 `artifacts`
+  （成功与失败都在），全部 JSON 可序列化。
+
+`EPUB → AZW3` 只新增产物，**从不删除 EPUB**（`epub_preserved` 字段显式留痕，
+QC 也会核对）。旧的 `convert_from_epub` / `convert_document` 接口行为逐字不变。
+
+### 11.6 翻译桥接：强制 PDF → EPUB → 翻译 EPUB → AZW3
+
+```python
+from document_processing import reflow_output
+reflow_output.reject_non_epub_input("book.azw3")   # TranslationBridgeError
+manifest = reflow_output.write_translation_bridge(conn, cfg, doc_id)
+```
+
+- **流程红线**：翻译只接受 EPUB 输入。把 AZW3/MOBI/PDF 交给
+  `reject_non_epub_input` 会抛 `TranslationBridgeError`
+  （`reason="non_epub_input"`，`.suggestion` 是中文建议）；
+- **manifest**（`jobs/<doc_id>/out/<书名>.translate.json`）：机器可读的交接
+  清单——EPUB 路径/大小/sha256、章节表、全书段落 ID 列表、固定 `flow`
+  `["pdf", "epub", "translate", "azw3"]`、`target_formats: ["azw3"]`。
+  翻译系统按 `paragraph_ids` 对齐原文，翻完把翻译版 EPUB 转回 AZW3 即闭环。
+
+## 12. 质量报告新增检查项
+
+`GET /api/doc/qc` 的报告在原有检查之外新增：
+
+| 检查项 | 内容 | 告警条件 |
+| --- | --- | --- |
+| `chapter_paragraphs` | 每章段落数（与成书层同一套锚点钳制规则）、空章清单 | 「页上有正文却 0 段」的空章；空**页**造成的空章只留痕不扣分 |
+| `paragraph_ids` | EPUB 段落 ID 体检：缺 ID 的 `<p>` 数、重复 ID 清单 | 缺失或重复（老版本产物会提示重建） |
+| `visual_content` | `visual_mode` vs 页面/EPUB 实况：该嵌图的页、渲染图缺失数、正文 `<img>` 计数 | `ignore` 模式却发现 `<img>`（泄漏）；visual 模式渲染图缺失 |
+| `outputs.suspicious_small` | 非空但 < 1KB 的产物 | 转换不完整的典型信号 |
+
+## 13. 故障排查
 
 | 现象 | 处理 |
 | --- | --- |
@@ -229,3 +323,5 @@ PDF 与识别结果都不会离开这台机器。唯一可能出网的是**可�
 | 想从头重跑 | `--no-resume`（忽略 checkpoint）；要连 OCR 缓存一起作废就删 `jobs/<doc_id>/work` |
 | 服务重启后任务显示「已中断」 | 点「恢复」，会从断点继续，不会重复已完成的页 |
 | WebUI 前端改了没生效 | `dist/` 是提交进 git 的：`cd webui/frontend && npm run build` 后刷新（Ctrl+Shift+R） |
+| QC 提示「缺少稳定 ID」 | 产物是旧版构建器生成的；对同一文档重跑 epub 阶段即可获得段落锚点 |
+| `visual_mode` 配了但书里没图 | 渲染图是按需生成的（`workdir/render/`）；先让预览页生成渲染图，再重跑 epub 阶段 |

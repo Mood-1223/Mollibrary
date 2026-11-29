@@ -127,6 +127,175 @@ def test_detect_columns_allows_full_width_heading_over_two_columns():
     assert layout.columns == 2
 
 
+def test_detect_columns_asymmetric_columns_narrow_right_heading():
+    """不对称列宽 + 右栏窄标题截短空 bin 游程，仍必须判出双栏。
+
+    真实书形状（Springer 双栏，页宽 595.3）：左栏 51..294.5（中心 172.8，
+    在 30% 窗口外），右栏 303.3..546.8（中心 425.0，在 70% 窗口外），右栏两条
+    窄标题 303.3..505.9 / 303.3..502.8 的中心 ≈404 落在窗口内，把空游程右端
+    截到 bin 32。旧逻辑取游程 bin 中点 = 285.7，落进左栏体内（左栏 x1=294.5
+    穿越 5 次）→ 整页误判单栏且置信度 1.0。候选必须取真实空白走廊
+    (294.5, 303.3) 的中点。
+    """
+    W = 595.3
+    left = [mk(i, 40 + i * 30, 58 + i * 30, f"左栏正文第{i}段。", x0=51.0, x1=294.5)
+            for i in range(7)]
+    right = [mk(10 + i, 40 + i * 54, 58 + i * 54, f"右栏正文第{i}段。", x0=303.3, x1=546.8)
+             for i in range(5)]
+    headings = [
+        mk(20, 67, 85, "Schneiderian Symptoms in Trauma Model", x0=303.3, x1=505.9),
+        mk(21, 121, 139, "Sociocognitive or Non-Trauma-Related Model", x0=303.3, x1=502.8),
+    ]
+    blocks = left + right + headings
+    layout = layout_analyzer.detect_columns(blocks, W)
+    assert layout.columns == 2, "窄标题截短空游程不得让双栏页误判单栏"
+    assert 294.5 < layout.gutter_x < 303.3, "沟槽必须落在两栏物理边缘之间"
+    assert layout.confidence == 0.8
+
+    rects = [layout_analyzer._rect(b) for b in blocks]
+    narrow = [r for r in rects if (r[2] - r[0]) <= layout_analyzer.SPAN_BLOCK_RATIO * W]
+    centres = [(r[0] + r[2]) / 2.0 for r in narrow]
+    candidates = layout_analyzer._gutter_candidates(centres, W, layout_analyzer.HIST_BINS, narrow)
+    assert 294.5 < candidates[0][0] < 303.3
+    # 兜底路径：不给块框时保持旧的 bin 中点行为
+    assert layout_analyzer._gutter_candidates(centres, W, layout_analyzer.HIST_BINS)[0][0] \
+        == pytest.approx(285.7, abs=0.1)
+
+
+def test_detect_columns_narrow_right_heading_on_plain_asymmetric_page():
+    """同一 bug 的纯几何最小形：右栏窄标题中心落入中部窗口截短游程。"""
+    left = [mk(i, 40 + i * 30, 58 + i * 30, f"左{i}段正文。", x0=30.0, x1=260.0)
+            for i in range(5)]
+    right = [mk(10 + i, 40 + i * 40, 58 + i * 40, f"右{i}段正文。", x0=320.0, x1=470.0)
+             for i in range(5)]
+    heading = mk(20, 62, 80, "短标题截断空带", x0=320.0, x1=350.0)  # 中心 335 → bin 33
+    blocks = left + right + [heading]
+    layout = layout_analyzer.detect_columns(blocks, PAGE_W)
+    assert layout.columns == 2, "窄标题截短空游程不得让双栏页误判单栏"
+    assert 260.0 < layout.gutter_x < 320.0
+    assert layout.confidence == 0.8
+
+
+def references_page_blocks():
+    """真实样书 0 基 219 页的几何（Springer 参考文献，页宽 595.3）。
+
+    全页只有 4 块：左右各**一个** 670pt+ 高的参考文献大块、一条横穿沟槽上方
+    的页眉、一个右下角页码 —— min_blocks_per_side=3 的块数门槛永远够不到。
+    """
+    refs_l = "\n".join(
+        f"{10 + i}.\tBucci W. Varieties of dissociative experience. "
+        f"J Trauma Dissociation, 2020; 21(3): {250 + i}-{260 + i}."
+        for i in range(73))
+    refs_r = "\n".join(
+        f"{83 + i}.\tHornstein NL, Putnam FW. Clinical phenomenology of "
+        f"dissociative disorders. 2021; 15(2): {310 + i}-{320 + i}."
+        for i in range(67))
+    return [
+        mk(0, 34.8, 45.0, "229", page_no=219, x0=531.2, x1=544.3),
+        mk(1, 56.0, 735.5, refs_l, page_no=219, x0=55.1, x1=294.1),
+        mk(2, 56.0, 725.5, refs_r, page_no=219, x0=303.3, x1=546.4),
+        mk(3, 34.8, 45.0, "36  Psychotherapy and Non-Pharmacologic Treatments",
+           page_no=219, x0=51.0, x1=364.6),
+    ]
+
+
+def test_detect_columns_few_block_references_page_is_two_column():
+    """★ 真实书 0 基 219 页：每栏一整块的参考文献页必须判双栏。
+
+    主路径块数门槛（左右各 ≥3 块）对这种页永远不满足；回退路径要求左右各一个
+    「大正文块」（足够宽/高/多文字）勾出真实空白走廊、且无大正文块跨沟（页眉
+    跨沟由 tol 放行）。沟槽必须落在两栏物理边缘 (294.1, 303.3) 之间。
+    """
+    layout = layout_analyzer.detect_columns(references_page_blocks(), 595.3)
+    assert layout.columns == 2
+    assert 294.1 < layout.gutter_x < 303.3, layout.gutter_x
+    assert layout.confidence == 0.8
+    assert layout.table_suspicion is False
+    assert layout.has_overlap is False
+
+
+def test_reading_order_few_block_references_page_is_left_then_right():
+    """0 基 219 页判双栏后，阅读顺序必须左栏全部在前（L*R*，不得交错）。"""
+    blocks = references_page_blocks()
+    layout = layout_analyzer.detect_columns(blocks, 595.3)
+    assert layout.columns == 2
+    ordered = reading_order.assign_order(blocks, layout)
+    seq = "".join("L" if layout.column_index_for_x(
+        (b.bbox[0] + b.bbox[2]) / 2.0) == 0 else "R" for b in ordered)
+    assert re.fullmatch(r"L*R*", seq), f"参考文献页阅读顺序不得左右交错: {seq}"
+    assert reading_order.order_confidence(ordered, layout) == 0.8
+
+
+def test_detect_columns_few_block_short_bodies_stay_single_column():
+    """反例：同样的左右两块，但太矮、行数/文字太少（普通信息页）→ 单栏。
+
+    大正文块判据（高 ≥35% 页面文本高度、行数 ≥8、字符数 ≥200）必须全部挡住，
+    否则顶部左右两个短信息条就会被当成双栏。"""
+    blocks = [
+        mk(0, 60.0, 120.0, "左侧短信息块。", x0=55.1, x1=294.1),
+        mk(1, 60.0, 130.0, "右侧短信息块。", x0=303.3, x1=546.4),
+        mk(2, 34.8, 45.0, "页眉文字", x0=51.0, x1=364.6),
+    ]
+    layout = layout_analyzer.detect_columns(blocks, 595.3)
+    assert layout.columns == 1
+    assert layout.gutter_x is None
+
+
+def test_detect_columns_editor_info_page_stays_single_column():
+    """真实书 0 基 3 页：顶部左右编辑信息 + 下方整幅版权段 → 保持单栏。
+
+    该页左右两个编辑块确实并排，但都太矮（h≈30-50pt vs 阈值 251pt），
+    下方的版权段 x0 全部从左边界起排 —— 判单栏是可接受的正确结局。"""
+    blocks = [
+        mk(0, 57.7, 107.6, "Editors\nHassaan Tohid\nCalifornia Institute Of "
+           "Behavioral Neurosciences\nUSA\nHassaan Tohid", x0=51.0, x1=229.6),
+        mk(1, 67.6, 97.6, "Ian Hunter Rutkofsky\nHCA - Aventura Hospital and "
+           "Healthcare System\nUSA", x0=243.8, x1=408.5),
+        mk(2, 527.1, 547.1, "ISBN 978-3-031-39853-7 ISBN 978-3-031-39854-4 "
+           "(eBook)\nhttps://doi.org/10.1007/978-3-031-39854-4", x0=51.0, x1=312.0),
+        mk(3, 556.0, 672.9, "© The Editor(s) (if applicable) and The Author(s), "
+           "under exclusive license to Springer Nature Switzerland AG. " * 8,
+           x0=51.0, x1=427.3),
+        mk(4, 682.0, 699.9, "This Springer imprint is published by the registered "
+           "company, part of Springer Nature.", x0=51.0, x1=353.5),
+        mk(5, 709.0, 717.9, "Paper in this product is recyclable.", x0=51.0, x1=161.4),
+    ]
+    layout = layout_analyzer.detect_columns(blocks, 595.3)
+    assert layout.columns == 1
+    assert layout.gutter_x is None
+    assert layout.confidence == 1.0
+
+
+def test_detect_columns_single_column_with_full_width_body_rejected():
+    """反例：普通单栏页整幅段块横跨假沟 —— 大正文块跨沟，回退必须否决。
+
+    即使把页宽/块高调到能让段块满足「大正文块」，它 centre 落在候选沟一侧
+    但身体横贯整页，走廊不存在（edge_l ≥ edge_r）→ 仍单栏。"""
+    body = mk(0, 60.0, 700.0, "\n".join(f"第{i}行整幅正文一直排到右边距。" for i in range(64)),
+              x0=51.0, x1=546.4)
+    tail = mk(1, 706.0, 720.0, "段末短行。", x0=51.0, x1=130.0)
+    blocks = [body, tail]
+    layout = layout_analyzer.detect_columns(blocks, 595.3)
+    assert layout.columns == 1
+
+
+def test_reading_order_no_interleave_on_asymmetric_two_column():
+    """双栏判定恢复后，阅读顺序必须是完整的左栏在前、右栏在后。"""
+    left = [mk(i, 40 + i * 30, 58 + i * 30, f"左{i}段正文。", x0=30.0, x1=260.0)
+            for i in range(5)]
+    right = [mk(10 + i, 40 + i * 40, 58 + i * 40, f"右{i}段正文。", x0=320.0, x1=470.0)
+             for i in range(5)]
+    heading = mk(20, 62, 80, "短标题截断空带", x0=320.0, x1=350.0)
+    blocks = left + right + [heading]
+    layout = layout_analyzer.detect_columns(blocks, PAGE_W)
+    assert layout.columns == 2
+    ordered = reading_order.assign_order(blocks, layout)
+    seq = "".join("L" if layout.column_index_for_x(
+        (b.bbox[0] + b.bbox[2]) / 2.0) == 0 else "R" for b in ordered)
+    assert seq == "L" * 5 + "R" * 6, f"阅读顺序不得左右交错: {seq}"
+    assert reading_order.order_confidence(ordered, layout) == 0.8
+
+
 def test_detect_columns_empty_page():
     layout = layout_analyzer.detect_columns([], PAGE_W)
     assert layout.columns == 1
