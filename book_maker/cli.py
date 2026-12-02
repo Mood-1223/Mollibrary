@@ -1,8 +1,11 @@
 import argparse
 import json
 import os
+import sys
 from os import environ as env
 
+from book_maker.checkpoint import CheckpointCorruptedError
+from book_maker.keep_awake import KeepAwake
 from book_maker.loader import BOOK_LOADER_DICT
 from book_maker.translator import MODEL_DICT
 from book_maker.utils import LANGUAGES, TO_LANGUAGE_CODE
@@ -509,8 +512,9 @@ So you are close to reaching the limit. You have to choose your own value, there
 
     PROXY = options.proxy
     if PROXY != "":
-        os.environ["http_proxy"] = PROXY
-        os.environ["https_proxy"] = PROXY
+        from book_maker.network_policy import sync_proxy_env
+
+        sync_proxy_env(PROXY)
 
     translate_model = MODEL_DICT.get(options.model)
     assert translate_model is not None, "unsupported model"
@@ -697,7 +701,24 @@ So you are close to reaching the limit. You have to choose your own value, there
     if options.model == "geminipro":
         e.translate_model.set_geminipro_models()
 
-    e.make_bilingual_book()
+    if hasattr(e, "model_identifier"):
+        model_spec = (
+            options.ollama_model
+            or options.model_list
+            or options.deployment_id
+            or ""
+        )
+        e.model_identifier = (
+            f"{options.model}:{model_spec}" if model_spec else str(options.model)
+        )
+
+    # 翻译期间阻止熄屏 / 睡眠（进程结束、崩溃、被 WebUI 停止都会自动恢复）
+    with KeepAwake():
+        try:
+            e.make_bilingual_book()
+        except CheckpointCorruptedError as exc:
+            print(f"\n续译检查点已损坏，已中止以避免覆盖进度：{exc}")
+            sys.exit(1)
 
 
 if __name__ == "__main__":

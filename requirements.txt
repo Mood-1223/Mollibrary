@@ -14,7 +14,7 @@ brotli==1.1.0; platform_python_implementation == "CPython"
 brotlicffi==1.1.0.0; platform_python_implementation != "CPython"
 bs4==0.0.2
 cachetools==5.3.3
-certifi==2024.2.2
+certifi==2023.11.17
 cffi==1.16.0; platform_python_implementation != "CPython"
 charset-normalizer==3.3.2
 click==8.1.7
@@ -45,7 +45,7 @@ importlib-metadata==7.1.0
 jinja2==3.1.3
 jiter==0.4.0
 langdetect==1.0.9
-litellm==1.38.10
+litellm==1.14.4
 lxml==5.2.1
 markdown-it-py==3.0.0
 markupsafe==2.1.5

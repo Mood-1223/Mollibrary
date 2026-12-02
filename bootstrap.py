@@ -425,7 +425,8 @@ def check_port():
         port = int(raw_port)
     except ValueError:
         die("BBM_WEBUI_PORT 不是合法整数：%r" % raw_port)
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    s = socket.socket(family, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         s.bind((host, port))
@@ -443,7 +444,25 @@ def check_port():
     return host, port
 
 
+def _warn_network_bind(host, port):
+    """按统一网络策略输出监听地址安全提示与配置告警（0.0.0.0 必打明确警告）。"""
+    try:
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from book_maker.network_policy import describe_bind_security, validate_network_config
+    except Exception:
+        return
+    level, msg = describe_bind_security(host, port)
+    if level == "warning" and msg:
+        warn(msg)
+    elif level == "info" and msg:
+        info(msg)
+    for w in validate_network_config():
+        warn("[network] %s" % w)
+
+
 def launch(vpy, host, port):
+    _warn_network_bind(host, port)
     display = "127.0.0.1" if host in ("0.0.0.0", "::") else host
     info("启动 WebUI ... 浏览器访问 http://%s:%d" % (display, port))
     if IS_WINDOWS:
@@ -484,10 +503,13 @@ def run_check(args):
             info("  发现 %s，但版本 %s 不在支持区间" % (" ".join(cand), fmt_ver(v)))
     for req in REQS:
         info("依赖清单 %s: %s" % (req, "存在" if req.exists() else "缺失！"))
-    info(
-        "服务将监听: %s:%s"
-        % (os.environ.get("BBM_WEBUI_HOST", "127.0.0.1"), os.environ.get("BBM_WEBUI_PORT", "8723"))
-    )
+    bind_host = os.environ.get("BBM_WEBUI_HOST", "127.0.0.1")
+    bind_port = os.environ.get("BBM_WEBUI_PORT", "8723")
+    info("服务将监听: %s:%s" % (bind_host, bind_port))
+    try:
+        _warn_network_bind(bind_host, int(bind_port))
+    except ValueError:
+        pass
     return 0
 
 
@@ -530,6 +552,12 @@ def main(argv=None):
             return 0
         if result == "stale":
             info("记录的进程已退出，清理了过期记录。")
+            return 0
+        if result == "external":
+            info("该服务不是本启动器拉起的（外部共享实例），未触碰。")
+            return 0
+        if result == "unverified":
+            warn("无法核实进程身份（读取命令行/创建时间失败），按纪律不触碰。")
             return 0
         info("没有本地 llama-server 在运行。")
         return 0

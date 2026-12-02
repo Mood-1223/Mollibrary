@@ -1,7 +1,7 @@
 from .base_translator import Base
+from ..network_policy import build_requests_session
 import re
 import json
-import requests
 import time
 from rich import print
 
@@ -24,7 +24,11 @@ class CustomAPI(Base):
         custom_api = self.custom_api
         data = {"text": text, "source_lang": "auto", "target_lang": self.language}
         post_data = json.dumps(data)
-        r = requests.post(url=custom_api, data=post_data, timeout=10).text
+        session, proxy_warnings = build_requests_session(target=custom_api)
+        for warning in proxy_warnings:
+            print(f"[proxy] {warning}")
+        with session:
+            r = session.post(url=custom_api, data=post_data, timeout=10).text
         t_text = json.loads(r)["data"]
         print("[bold green]" + re.sub("\n{3,}", "\n\n", t_text) + "[/bold green]")
         time.sleep(5)

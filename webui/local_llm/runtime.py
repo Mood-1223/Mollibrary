@@ -2,13 +2,20 @@
 
 安全边界：
   - 只监听 127.0.0.1（固定写死，不读环境变量）；
-  - 只管理 pid.json 里登记过、且进程命令行确实指向我们自己的 llama-server 的 PID；
-    端口被无关程序占用时换端口，绝不杀占用者，也绝不按端口反查进程。
+  - 健康检查与模型探测全部经 book_maker.network_policy 直连，绝不走系统代理；
+  - 只管理 pid.json 里登记为 Mollibrary 自启动（owned=True）、且进程存活 + 启动时间 +
+    可执行路径 + 命令行 + 端口全部吻合的 PID；
+    端口被无关程序占用时换端口，用户手动启动的共享服务只连接复用、绝不停止，
+    绝不 killall，也绝不按端口反查强杀占用者；
+  - 升级强杀（taskkill /F / SIGKILL）前再次复验进程身份与创建时间，彻底防 PID 复用误杀；
+  - 日志采用有界头/尾读取，禁止整文件 read_text() 避免大日志 OOM；
   - GPU 模式必须从 llama-server 日志确认真实卸载（offloaded N/M 层，N>=1），
     否则判定失败 —— 不静默回退 CPU。
 """
 
+import ctypes
 import json
+import locale
 import os
 import re
 import signal
@@ -26,9 +33,43 @@ from .store import cache_dir, clear_pid, load_pid, save_pid
 IS_WINDOWS = os.name == "nt"
 _LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
+LOG_HEAD_MAX_BYTES = 512 * 1024   # 启动诊断（设备/卸载行位于文件开头几 KB）
+LOG_TAIL_MAX_BYTES = 64 * 1024    # 报错尾部摘录上限
+CMD_QUERY_TIMEOUT_S = 5.0
+TASKKILL_TIMEOUT_S = 10.0
+MAX_START_ATTEMPTS = 3            # 端口竞态/启动失败的有限重试上限（绝不无限重启）
+
+_WIN_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_WIN_STILL_ACTIVE = 259
+_WIN_ERROR_ACCESS_DENIED = 5
+_WIN_CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+_WIN_KERNEL32 = None
+
 
 class ServerError(Exception):
     pass
+
+
+def _direct_opener(url):
+    """返回遵循阶段1统一网络策略的直连 opener（本机回环 / Tailscale 绝不走代理）。"""
+    try:
+        from book_maker.network_policy import build_urllib_opener, should_bypass_proxy
+    except ImportError:
+        project_root = str(Path(__file__).resolve().parents[2])
+        if project_root not in sys.path:
+            sys.path.insert(0, project_root)
+        try:
+            from book_maker.network_policy import build_urllib_opener, should_bypass_proxy
+        except Exception:
+            return _LOCAL_OPENER
+    try:
+        if should_bypass_proxy(url):
+            opener, _ = build_urllib_opener(target=url)
+            return opener
+        opener, _ = build_urllib_opener(target=url)
+        return opener
+    except Exception:
+        return _LOCAL_OPENER
 
 
 # ---------------------------------------------------------------- 日志
@@ -38,36 +79,67 @@ def log_path(root):
     return cache_dir(root) / "logs" / "llama-server.log"
 
 
-def _read_log(root):
+def _read_log_head(root, max_bytes=LOG_HEAD_MAX_BYTES):
+    """只读日志头部有界字节，禁止对可能达 GB 级的日志整文件 read_text()。"""
     try:
-        return log_path(root).read_text(encoding="utf-8", errors="replace")
+        with open(log_path(root), "rb") as f:
+            return f.read(max_bytes).decode("utf-8", errors="replace")
     except OSError:
         return ""
 
 
-def log_tail(root, n=25):
-    lines = _read_log(root).splitlines()
+def _read_log_tail_bytes(root, max_bytes=LOG_TAIL_MAX_BYTES):
+    """从文件末尾 seek 读取最后 max_bytes 字节，O(1) 内存。"""
+    try:
+        p = log_path(root)
+        with open(p, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            start_pos = max(0, size - max_bytes)
+            f.seek(start_pos)
+            data = f.read()
+        text = data.decode("utf-8", errors="replace")
+        if start_pos > 0:
+            # 丢弃可能被截断的第一行半截内容
+            nl = text.find("\n")
+            if nl != -1:
+                text = text[nl + 1:]
+        return text
+    except OSError:
+        return ""
+
+
+def _read_log(root, max_bytes=LOG_HEAD_MAX_BYTES):
+    return _read_log_head(root, max_bytes=max_bytes)
+
+
+def log_tail(root, n=25, max_bytes=LOG_TAIL_MAX_BYTES):
+    lines = _read_log_tail_bytes(root, max_bytes=max_bytes).splitlines()
     return "\n".join(lines[-n:])
 
 
 # ---------------------------------------------------------------- 端口
 
 
+def port_is_free(host, port):
+    """探测指定 host:port 当前是否空闲（仅探测，不杀占用者）。"""
+    family = socket.AF_INET6 if ":" in str(host) else socket.AF_INET
+    s = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        s.bind((host, int(port)))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
 def pick_port(host, preferred=None):
     """preferred 空闲就用；否则向系统要一个空闲端口。只探测 127.0.0.1。"""
-    def free(p):
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            s.bind((host, p))
-            return True
-        except OSError:
-            return False
-        finally:
-            s.close()
-
-    if preferred and free(preferred):
-        return preferred
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if preferred and port_is_free(host, preferred):
+        return int(preferred)
+    family = socket.AF_INET6 if ":" in str(host) else socket.AF_INET
+    s = socket.socket(family, socket.SOCK_STREAM)
     try:
         s.bind((host, 0))
         return s.getsockname()[1]
@@ -78,15 +150,62 @@ def pick_port(host, preferred=None):
 # ---------------------------------------------------------------- 进程身份
 
 
+def _get_win32_kernel32():
+    global _WIN_KERNEL32
+    if _WIN_KERNEL32 is not None:
+        return _WIN_KERNEL32
+    import ctypes.wintypes as w
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = (w.DWORD, w.BOOL, w.DWORD)
+    k32.OpenProcess.restype = w.HANDLE
+    k32.CloseHandle.argtypes = (w.HANDLE,)
+    k32.CloseHandle.restype = w.BOOL
+    k32.GetExitCodeProcess.argtypes = (w.HANDLE, ctypes.POINTER(w.DWORD))
+    k32.GetExitCodeProcess.restype = w.BOOL
+    k32.GetProcessTimes.argtypes = (
+        w.HANDLE,
+        ctypes.POINTER(w.FILETIME),
+        ctypes.POINTER(w.FILETIME),
+        ctypes.POINTER(w.FILETIME),
+        ctypes.POINTER(w.FILETIME),
+    )
+    k32.GetProcessTimes.restype = w.BOOL
+    k32.QueryFullProcessImageNameW.argtypes = (
+        w.HANDLE,
+        w.DWORD,
+        w.LPWSTR,
+        ctypes.POINTER(w.DWORD),
+    )
+    k32.QueryFullProcessImageNameW.restype = w.BOOL
+    _WIN_KERNEL32 = k32
+    return k32
+
+
 def _pid_alive(pid):
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
     if pid <= 0:
         return False
     if IS_WINDOWS:
-        out = subprocess.run(
-            ["tasklist", "/FI", "PID eq %d" % pid, "/FO", "CSV", "/NH"],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        line = out.stdout.decode("utf-8", "replace").strip()
-        return bool(line) and not line.upper().startswith('"INFO"')
+        import ctypes.wintypes as w
+
+        k32 = _get_win32_kernel32()
+        handle = k32.OpenProcess(_WIN_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            err = ctypes.get_last_error()
+            # ERROR_ACCESS_DENIED 表示进程存在但属高权限/其他用户；
+            # 后续身份校验会安全拒绝触碰
+            return err == _WIN_ERROR_ACCESS_DENIED
+        try:
+            exit_code = w.DWORD()
+            if not k32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == _WIN_STILL_ACTIVE
+        finally:
+            k32.CloseHandle(handle)
     try:
         if os.waitpid(pid, os.WNOHANG)[0] == pid:
             return False
@@ -101,49 +220,253 @@ def _pid_alive(pid):
         return True  # 进程存在但属其他用户；身份检查会拒绝触碰
 
 
-def _pid_cmdline(pid):
+def _pid_start_id(pid):
+    """获取进程在内核中的唯一启动时间标识（用于防 PID 复用）。
+
+    Windows: GetProcessTimes 的 64 位 FILETIME 整数 ("win:<ticks>")；
+    Linux:   /proc/<pid>/stat 第 22 字段 starttime ("linux:<ticks>")；
+    macOS:   ps -p <pid> -o lstart= ("posix:<lstart>")。
+    获取失败返回空串。
+    """
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return ""
+    if pid <= 0:
+        return ""
     if IS_WINDOWS:
+        import ctypes.wintypes as w
+
+        try:
+            k32 = _get_win32_kernel32()
+            handle = k32.OpenProcess(_WIN_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                return ""
+            try:
+                ct, et, kt, ut = w.FILETIME(), w.FILETIME(), w.FILETIME(), w.FILETIME()
+                if not k32.GetProcessTimes(
+                    handle,
+                    ctypes.byref(ct),
+                    ctypes.byref(et),
+                    ctypes.byref(kt),
+                    ctypes.byref(ut),
+                ):
+                    return ""
+                ft64 = (ct.dwHighDateTime << 32) | ct.dwLowDateTime
+                return "win:%d" % ft64 if ft64 else ""
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return ""
+    stat_path = Path("/proc/%d/stat" % pid)
+    try:
+        raw = stat_path.read_text(encoding="utf-8", errors="replace")
+        rparen = raw.rfind(")")
+        if rparen != -1:
+            fields = raw[rparen + 2:].split()
+            # rparen 之后 fields[0] 是第 3 字段 state，第 22 字段 starttime 在 index 19
+            if len(fields) > 19 and fields[19].isdigit():
+                return "linux:%s" % fields[19]
+    except OSError:
+        pass
+    try:
         out = subprocess.run(
-            ["powershell", "-NoProfile", "-Command",
-             "(Get-CimInstance Win32_Process -Filter 'ProcessId=%d').CommandLine" % pid],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        return out.stdout.decode("utf-8", "replace").strip()
+            ["ps", "-p", str(pid), "-o", "lstart="],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=CMD_QUERY_TIMEOUT_S,
+        )
+        val = out.stdout.decode("utf-8", "replace").strip()
+        return ("posix:%s" % val) if val else ""
+    except Exception:
+        return ""
+
+
+def _pid_image_path(pid):
+    """获取进程可执行映像路径（Windows 走 QueryFullProcessImageNameW，Linux 走 /proc/exe）。"""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return ""
+    if pid <= 0:
+        return ""
+    if IS_WINDOWS:
+        import ctypes.wintypes as w
+
+        try:
+            k32 = _get_win32_kernel32()
+            handle = k32.OpenProcess(_WIN_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                return ""
+            try:
+                buf_len = 2048
+                buf = ctypes.create_unicode_buffer(buf_len)
+                size = w.DWORD(buf_len)
+                if k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                    return buf.value
+                return ""
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return ""
+    try:
+        return os.readlink("/proc/%d/exe" % pid)
+    except OSError:
+        return ""
+
+
+def _decode_windows_output(raw):
+    """严格解码 Windows 外部命令输出：优先 UTF-8（配合 PowerShell 显式 UTF-8 输出），
+    退回本机首选代码页 / mbcs；均无法可靠解码时返回空串，由上层归为 unverified
+    并保留 pid.json，绝不产出 U+FFFD 乱码后误判为其他程序并清除记录。"""
+    if not raw:
+        return ""
+    candidates = ["utf-8"]
+    pref = locale.getpreferredencoding(False)
+    if pref and pref.lower() not in ("utf-8", "utf8"):
+        candidates.append(pref)
+    if IS_WINDOWS:
+        candidates.append("mbcs")
+    for enc in candidates:
+        try:
+            return raw.decode(enc).lstrip("\ufeff").strip()
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return ""
+
+
+def _pid_cmdline(pid, timeout=CMD_QUERY_TIMEOUT_S):
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return ""
+    if pid <= 0:
+        return ""
+    if IS_WINDOWS:
+        try:
+            # 显式指定 UTF-8 输出编码并用 [Console]::Out.Write 直接输出：
+            # 1) 避免中文 Windows OEM 代码页（cp936）导致非 ASCII 路径乱码；
+            # 2) 避免 PowerShell 管道默认按控制台宽度 80 列硬折行。
+            ps_cmd = (
+                "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); "
+                "$c = (Get-CimInstance Win32_Process -Filter 'ProcessId=%d').CommandLine; "
+                "if ($c) { [Console]::Out.Write($c) }" % pid
+            )
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
+            if out.returncode != 0:
+                return ""
+            return _decode_windows_output(out.stdout)
+        except Exception:
+            return ""
     for src in (Path("/proc/%d/cmdline" % pid),):
         try:
             return src.read_bytes().replace(b"\0", b" ").decode("utf-8", "replace").strip()
         except OSError:
             pass
-    out = subprocess.run(
-        ["ps", "-p", str(pid), "-o", "command="],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    return out.stdout.decode("utf-8", "replace").strip()
+    try:
+        out = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
+        if out.returncode != 0:
+            return ""
+        return out.stdout.decode("utf-8", "replace").strip()
+    except Exception:
+        return ""
+
+
+def _norm_path_for_match(p):
+    return os.path.normcase(os.path.normpath(str(p or ""))).replace("\\", "/")
+
+
+def _cmdline_has_port(cmd, port):
+    return bool(re.search(r"(?:--port|-p)(?:\s+|=)[\"']?%d(?:[\"']|\s|$)" % int(port), cmd))
 
 
 def _is_ours(rec):
-    """pid.json 记录的身份与当前进程对得上才算我们的子进程。"""
+    """pid.json 记录的身份（所有权 + PID 存活 + 启动时间 + 可执行路径 + 命令行 + 端口）
+    全部对得上才算 Mollibrary 自己启动的受管子进程。"""
     if not rec:
         return False, "无 pid 记录"
+    if rec.get("owned") is False:
+        return False, "外部共享服务（非 Mollibrary 启动），不触碰"
     pid = rec.get("pid") or 0
     if not _pid_alive(pid):
         return False, "进程已退出"
+
+    # 1. 启动时间防 PID 复用校验（若记录包含 process_start_id，必须精确吻合）
+    expected_start_id = str(rec.get("process_start_id") or "").strip()
+    if expected_start_id:
+        cur_start_id = _pid_start_id(pid)
+        if not cur_start_id:
+            return False, "无法读取进程创建时间（宁可不管理，也不误杀）"
+        if cur_start_id != expected_start_id:
+            return False, "PID %d 启动时间不匹配（已被其他程序复用），不触碰" % pid
+
     server_path = str(rec.get("server_path") or "")
     if not server_path:
         return False, "记录缺少 server_path"
+
+    # 2. 快速映像路径校验（Windows 无需等待 PowerShell 即可识别明显不同的进程）
+    expected_image = str(rec.get("image_path") or "").strip()
+    if expected_image:
+        cur_image = _pid_image_path(pid)
+        if cur_image:
+            norm_cur = _norm_path_for_match(cur_image)
+            allowed_imgs = {
+                _norm_path_for_match(expected_image),
+                _norm_path_for_match(server_path),
+            }
+            if norm_cur not in allowed_imgs:
+                return False, "PID %d 现在是其他程序（%s），不触碰" % (pid, cur_image[:80])
+
+    # 3. 命令行与端口/参数校验
     cmd = _pid_cmdline(pid)
     if not cmd:
         return False, "无法读取进程命令行（宁可不管理，也不误杀）"
-    if server_path.lower() not in cmd.lower():
+    norm_cmd = cmd.replace("\\", "/").lower()
+    norm_srv = server_path.replace("\\", "/").lower()
+    if norm_srv not in norm_cmd and server_path.lower() not in cmd.lower():
+        if "\ufffd" in cmd and not server_path.isascii():
+            return False, "无法可靠解码进程命令行（宁可不管理，也不误杀）"
         return False, "PID %d 现在是其他程序（%s），不触碰" % (pid, cmd[:80])
+
+    port = rec.get("port")
+    recorded_args = rec.get("cmdline")
+    expect_port = port is not None and (
+        not isinstance(recorded_args, list) or "--port" in recorded_args
+    )
+    if expect_port and not _cmdline_has_port(cmd, port):
+        return False, "PID %d 命令行端口不匹配（期望 --port %s），不触碰" % (pid, port)
+
+    if isinstance(recorded_args, list) and "--alias" in recorded_args:
+        idx = recorded_args.index("--alias")
+        if idx + 1 < len(recorded_args):
+            alias = str(recorded_args[idx + 1])
+            if alias and alias not in cmd:
+                return False, "PID %d 命令行模型别名不匹配，不触碰" % pid
+
     return True, "PID %d" % pid
 
 
-def running_healthy(root):
-    """已有健康服务则返回 api_base；若是我们的进程但不健康则停掉并返回 None。"""
+def is_managed_process(root):
+    """返回 (是否由 Mollibrary 托管且存活, 说明文案)。"""
     rec = load_pid(root)
+    return _is_ours(rec)
+
+
+def running_healthy(root):
+    """已有健康服务则返回 api_base；若是我们的进程但不健康则停掉并返回 None。
+    若记录的是外部共享服务（owned=False），只做探测，绝不停止。"""
+    rec = load_pid(root)
+    if rec and rec.get("owned") is False:
+        api_base = rec.get("api_base") or ""
+        return api_base if (api_base and health_ok(api_base, timeout=3)) else None
     ours, why = _is_ours(rec)
     if not ours:
-        if rec and "其他程序" in why:
-            clear_pid(root)  # PID 被复用，作废记录（不杀进程）
+        if rec and any(k in why for k in ("其他程序", "复用", "进程已退出", "不匹配")):
+            clear_pid(root)  # PID 已退出或被复用，作废记录（不杀进程）
         return None
     api_base = rec.get("api_base") or ""
     if api_base and health_ok(api_base, timeout=3):
@@ -165,7 +488,10 @@ def build_args(server_path, model_path, host, port, ctx, parallel, threads,
         "--threads", str(threads),
     ]
     if kind != "cpu":
-        args += ["--n-gpu-layers", str(ngl), "--verbosity", "4"]
+        # 默认 verbosity=3（INFO）：保留 using device / offloaded 行，
+        # 避免 verbosity=4（trace）产生每请求 prompt/sampler 调试日志撑爆磁盘。
+        verbosity = (os.environ.get("BBM_LLM_LOG_VERBOSITY") or "3").strip() or "3"
+        args += ["--n-gpu-layers", str(ngl), "--verbosity", verbosity]
     return args
 
 
@@ -174,22 +500,40 @@ def start(root, server_path, model_path, host, port, ctx, parallel,
     lp = log_path(root)
     lp.parent.mkdir(parents=True, exist_ok=True)
     threads = max(2, min(4, os.cpu_count() or 2))
+    env = os.environ.copy()
+    if device:
+        env.pop("GGML_VK_VISIBLE_DEVICES", None)
+    args = build_args(server_path, model_path, host, port, ctx, parallel,
+                      threads, kind, ngl)
+    if device:
+        args += ["--device", device]
     with open(lp, "w", encoding="utf-8") as log:
-        env = os.environ.copy()
-        if device:
-            env.pop("GGML_VK_VISIBLE_DEVICES", None)
-        args = build_args(server_path, model_path, host, port, ctx, parallel,
-                          threads, kind, ngl)
-        if device:
-            args += ["--device", device]
-        flags = 0
         if IS_WINDOWS:
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | \
-                    getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            proc = subprocess.Popen(
-                args,
-                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                cwd=str(Path(server_path).parent), env=env, creationflags=flags)
+            base_flags = (
+                getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            )
+            breakaway_flags = base_flags | getattr(
+                subprocess, "CREATE_BREAKAWAY_FROM_JOB", _WIN_CREATE_BREAKAWAY_FROM_JOB
+            )
+            try:
+                proc = subprocess.Popen(
+                    args,
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                    cwd=str(Path(server_path).parent), env=env,
+                    creationflags=breakaway_flags,
+                )
+            except OSError as exc:
+                # 若当前父级 Job Object 未授予 BREAKAWAY 权限，平滑回退到常规隔离标志
+                if isinstance(exc, PermissionError) or getattr(exc, "winerror", None) == _WIN_ERROR_ACCESS_DENIED:
+                    proc = subprocess.Popen(
+                        args,
+                        stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                        cwd=str(Path(server_path).parent), env=env,
+                        creationflags=base_flags,
+                    )
+                else:
+                    raise
         else:
             proc = subprocess.Popen(
                 args,
@@ -197,76 +541,325 @@ def start(root, server_path, model_path, host, port, ctx, parallel,
                 cwd=str(Path(server_path).parent), env=env,
                 start_new_session=True)
     save_pid(root, {
+        "schema": "mollibrary-llama-pid-v2",
+        "owned": True,
         "pid": proc.pid,
         "server_path": str(server_path),
+        "image_path": _pid_image_path(proc.pid) or str(server_path),
+        "cmdline": list(args),
+        "cmdline_str": subprocess.list2cmdline(args) if IS_WINDOWS else " ".join(args),
         "api_base": "http://%s:%d/v1" % (host, port),
-        "host": host, "port": port,
+        "host": host, "port": int(port),
         "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "started_at": time.time(),
+        "process_start_id": _pid_start_id(proc.pid),
     })
     return proc
 
 
+def _health_urls(api_base):
+    base = str(api_base or "").rstrip("/")
+    urls = [base + "/health"]
+    if base.endswith("/v1"):
+        urls.append(base[:-3] + "/health")
+    return urls
+
+
+def probe_health(api_base, timeout=3):
+    """对 llama-server 执行真实 HTTP 健康探测（经统一网络策略直连，绝不走代理）。
+
+    返回结构化字典：
+      {"ok": bool, "status": "ok"|"loading"|"unreachable"|"error",
+       "http_status": int|None, "detail": str}
+    端口仅 TCP 监听但返回 503（模型加载中）或 body status != ok 时，ok=False。
+    """
+    urls = _health_urls(api_base)
+    last_result = {
+        "ok": False,
+        "status": "unreachable",
+        "http_status": None,
+        "detail": "无可用健康检查地址",
+    }
+    for idx, url in enumerate(urls):
+        opener = _direct_opener(url)
+        try:
+            with opener.open(url, timeout=timeout) as r:
+                status_code = getattr(r, "status", 200)
+                raw = r.read(4096).decode("utf-8", errors="replace").strip()
+                if status_code != 200:
+                    last_result = {
+                        "ok": False,
+                        "status": "loading" if status_code == 503 else "error",
+                        "http_status": status_code,
+                        "detail": "HTTP %d" % status_code,
+                    }
+                    continue
+                if raw:
+                    try:
+                        body = json.loads(raw)
+                    except Exception:
+                        body = None
+                    if isinstance(body, dict) and "status" in body:
+                        st = str(body.get("status") or "").strip().lower()
+                        if st and st != "ok":
+                            return {
+                                "ok": False,
+                                "status": "loading" if "load" in st else "error",
+                                "http_status": 200,
+                                "detail": "服务状态未就绪：%s" % st,
+                            }
+                return {
+                    "ok": True,
+                    "status": "ok",
+                    "http_status": 200,
+                    "detail": "ok",
+                }
+        except urllib.error.HTTPError as e:
+            if e.code == 404 and idx + 1 < len(urls):
+                last_result = {
+                    "ok": False,
+                    "status": "error",
+                    "http_status": 404,
+                    "detail": "HTTP 404",
+                }
+                continue
+            if e.code == 503:
+                return {
+                    "ok": False,
+                    "status": "loading",
+                    "http_status": 503,
+                    "detail": "模型加载中 (HTTP 503)",
+                }
+            return {
+                "ok": False,
+                "status": "error",
+                "http_status": e.code,
+                "detail": "HTTP %d" % e.code,
+            }
+        except Exception as e:
+            return {
+                "ok": False,
+                "status": "unreachable",
+                "http_status": None,
+                "detail": str(e),
+            }
+    return last_result
+
+
 def health_ok(api_base, timeout=3):
-    url = api_base.rstrip("/") + "/health"
+    return bool(probe_health(api_base, timeout=timeout)["ok"])
+
+
+def fetch_models(api_base, timeout=3):
+    """GET {api_base}/models（直连不走代理），返回 (ok, model_ids, error_detail)。"""
+    url = str(api_base or "").rstrip("/") + "/models"
+    opener = _direct_opener(url)
     try:
-        with _LOCAL_OPENER.open(url, timeout=timeout) as r:
-            return r.status == 200
+        with opener.open(url, timeout=timeout) as r:
+            if getattr(r, "status", 200) != 200:
+                return False, [], "HTTP %d" % getattr(r, "status", 0)
+            data = json.loads(r.read(256 * 1024).decode("utf-8", "replace"))
+        rows = data.get("data", []) if isinstance(data, dict) else []
+        ids = [
+            str(m.get("id"))
+            for m in rows
+            if isinstance(m, dict) and m.get("id")
+        ]
+        return True, ids, ""
     except urllib.error.HTTPError as e:
-        if e.code == 503:
-            return False  # 模型加载中，继续等
-        return False
-    except Exception:
-        return False
+        return False, [], "HTTP %d" % e.code
+    except Exception as e:
+        return False, [], str(e)
 
 
-def wait_health(api_base, timeout_s, root=None):
-    deadline = time.time() + timeout_s
-    while time.time() < deadline:
-        if health_ok(api_base, timeout=3):
+def models_ready(api_base, expected_model=None, timeout=3):
+    """校验 /v1/models 是否返回可用模型（可选校验指定模型名/别名）。"""
+    ok, ids, err = fetch_models(api_base, timeout=timeout)
+    if not ok:
+        return False, [], err or "无法查询 /v1/models"
+    if expected_model:
+        if expected_model in ids:
+            return True, ids, ""
+        return False, ids, "未在 /v1/models 中找到模型 %s（当前列表：%s）" % (
+            expected_model, ", ".join(ids) if ids else "空"
+        )
+    if not ids:
+        return False, [], "/v1/models 返回空模型列表"
+    return True, ids, ""
+
+
+def wait_health(api_base, timeout_s, root=None, proc=None, *,
+                poll_interval=0.5, max_interval=2.0, probe_timeout=3.0):
+    """等待 llama-server 通过真实 HTTP 健康检查。
+
+    - 传入 proc 时，每次轮询前检测 proc.poll()，进程早退立即失败，绝不盲等 180s；
+    - 端口监听但返回 503（加载中）时继续等待，绝不误判就绪；
+    - 采用有界退避轮询与总时长上限。
+    """
+    deadline = time.monotonic() + max(0.1, float(timeout_s))
+    interval = max(0.05, float(poll_interval))
+    last_detail = "未知"
+    while True:
+        if proc is not None and proc.poll() is not None:
+            tail = log_tail(root, 20) if root is not None else ""
+            raise ServerError(
+                "llama-server 启动后提前退出（exit=%s）。日志末尾：\n%s"
+                % (proc.returncode, tail)
+            )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        res = probe_health(api_base, timeout=min(probe_timeout, max(0.2, remaining)))
+        if res["ok"]:
             return
-        time.sleep(1.0)
+        last_detail = res.get("detail") or res.get("status") or "未就绪"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(interval, remaining))
+        interval = min(interval * 1.5, max_interval)
     tail = log_tail(root, 15) if root is not None else ""
-    raise ServerError("等待 llama-server 就绪超时（%ds）。日志末尾：\n%s"
-                      % (timeout_s, tail))
+    raise ServerError("等待 llama-server 就绪超时（%ds，最后状态：%s）。日志末尾：\n%s"
+                      % (timeout_s, last_detail, tail))
+
+
+def verify_server_ready(api_base, *, expected_model=None, max_attempts=5,
+                        base_delay=0.5, max_delay=8.0, total_timeout=30.0,
+                        probe_timeout=3.0, proc=None, root=None):
+    """有界重试 + 指数退避 + 总时长上限的服务就绪校验：
+    1) 检查进程未早退（如提供 proc）；
+    2) HTTP /health 必须返回 200 ok；
+    3) HTTP /v1/models 必须返回可用模型（指定 expected_model 时需匹配）。
+    """
+    attempts = max(1, int(max_attempts))
+    deadline = time.monotonic() + max(0.5, float(total_timeout))
+    last_err = "服务未响应"
+
+    for attempt in range(attempts):
+        if proc is not None and proc.poll() is not None:
+            tail = log_tail(root, 20) if root is not None else ""
+            raise ServerError(
+                "llama-server 进程已提前退出（exit=%s）。日志末尾：\n%s"
+                % (proc.returncode, tail)
+            )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+
+        per_req_timeout = min(probe_timeout, max(0.2, remaining))
+        h = probe_health(api_base, timeout=per_req_timeout)
+        if not h["ok"]:
+            last_err = "健康检查未通过（%s）：%s" % (h["status"], h["detail"])
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                last_err = "验证 /v1/models 前总时长已耗尽"
+                break
+            m_ok, ids, m_err = models_ready(
+                api_base,
+                expected_model=expected_model,
+                timeout=min(probe_timeout, max(0.2, remaining)),
+            )
+            if m_ok:
+                return {
+                    "ok": True,
+                    "attempts": attempt + 1,
+                    "models": ids,
+                    "api_base": api_base,
+                }
+            last_err = "模型可用性检查失败：%s" % m_err
+
+        if attempt < attempts - 1:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            delay = min(base_delay * (2 ** attempt), max_delay, remaining)
+            if delay > 0:
+                time.sleep(delay)
+
+    raise ServerError(
+        "本地模型服务健康检查失败（已尝试 %d 次，上限 %.1fs）：%s"
+        % (attempts, total_timeout, last_err)
+    )
 
 
 def stop_managed(root):
-    """只停 pid.json 登记且身份吻合的进程。返回 'stopped' / 'stale' / 'foreign' / 'none'。"""
+    """只停 pid.json 登记且身份吻合的自有进程。
+    返回 'stopped' / 'stale' / 'foreign' / 'external' / 'unverified' / 'none'。"""
     rec = load_pid(root)
-    ours, why = _is_ours(rec)
     if not rec:
         return "none"
+    if rec.get("owned") is False:
+        return "external"
+    ours, why = _is_ours(rec)
     if not ours:
-        if "其他程序" in why:
+        if any(k in why for k in ("其他程序", "复用", "不匹配")):
             clear_pid(root)
             return "foreign"
-        clear_pid(root)
-        return "stale"
-    pid = rec["pid"]
+        if "进程已退出" in why or "缺少" in why:
+            clear_pid(root)
+            return "stale"
+        # 无法读取命令行/创建时间但进程仍存活：绝不误杀，也不盲删记录
+        return "unverified"
+    pid = int(rec["pid"])
     if IS_WINDOWS:
-        subprocess.run(["taskkill", "/PID", str(pid)],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(6):
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=TASKKILL_TIMEOUT_S,
+            )
+        except Exception:
+            pass
+        for _ in range(12):
             if not _pid_alive(pid):
                 break
-            time.sleep(0.5)
+            time.sleep(0.25)
         else:
-            subprocess.run(["taskkill", "/F", "/PID", str(pid)],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            # 升级强杀前再次复验身份与启动时间，防窗口期内 PID 复用误杀。
+            # 进程在优雅停止期间自己退出属于正常情况，不算 foreign。
+            if _pid_alive(pid):
+                still_ours, still_why = _is_ours(rec)
+                if not still_ours:
+                    if any(k in still_why for k in ("其他程序", "复用", "不匹配")):
+                        clear_pid(root)
+                        return "foreign"
+                    if "进程已退出" in still_why:
+                        clear_pid(root)
+                        return "stopped"
+                    return "unverified"
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/PID", str(pid)],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        timeout=TASKKILL_TIMEOUT_S,
+                    )
+                except Exception:
+                    pass
     else:
         try:
             os.kill(pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
-        for _ in range(20):
+        for _ in range(40):
             if not _pid_alive(pid):
                 break
-            time.sleep(0.5)
+            time.sleep(0.25)
         else:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            if _pid_alive(pid):
+                still_ours, still_why = _is_ours(rec)
+                if not still_ours:
+                    if any(k in still_why for k in ("其他程序", "复用", "不匹配")):
+                        clear_pid(root)
+                        return "foreign"
+                    if "进程已退出" in still_why:
+                        clear_pid(root)
+                        return "stopped"
+                    return "unverified"
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
     clear_pid(root)
     return "stopped"
 
@@ -275,23 +868,34 @@ def stop_managed(root):
 
 
 RE_OFFLOAD = re.compile(r"offloaded\s+(\d+)/(\d+)\s+layers", re.IGNORECASE)
+RE_VULKAN_DEV = re.compile(r"using device Vulkan\d+ \((.+)\) \([^)]*\) -")
 
 
 def verify_offload(root, mode, kind, expect_gpu_name=None):
-    """依据日志做卸载裁决。返回 (gpu名称, "N/M")；失败抛 ServerError（不回退）。"""
-    log = _read_log(root)
+    """依据启动日志头部做卸载裁决（有界读取，避免大日志 OOM）。
+    返回 (gpu名称, "N/M")；失败抛 ServerError（不回退）。"""
     if kind == "cpu":
         return None, None
+    log = _read_log_head(root, max_bytes=LOG_HEAD_MAX_BYTES)
     m = None
     for m in RE_OFFLOAD.finditer(log):
         pass  # 取最后一次（加载完成后的最终值）
+    selected = RE_VULKAN_DEV.findall(log)
+    if m is None or (kind == "vulkan" and not selected):
+        # 兜底：若启动前言极长导致关键行超出前 512KB，补充扫描尾部 128KB
+        tail_chunk = _read_log_tail_bytes(root, max_bytes=128 * 1024)
+        if m is None:
+            for m in RE_OFFLOAD.finditer(tail_chunk):
+                pass
+        if kind == "vulkan" and not selected:
+            selected = RE_VULKAN_DEV.findall(tail_chunk)
+
     if kind == "metal":
         if not (m and int(m.group(1)) >= 1):
             raise ServerError(
                 "Metal 卸载验证失败：日志未见有效 offloaded 层数。日志末尾：\n"
                 + log_tail(root))
         return expect_gpu_name, "%s/%s" % (m.group(1), m.group(2))
-    selected = re.findall(r"using device Vulkan\d+ \((.+)\) \([^)]*\) -", log)
     if not selected:
         raise ServerError("日志未确认模型使用 Vulkan 设备。日志末尾：\n" + log_tail(root))
     gpu_name = selected[-1]
@@ -309,7 +913,7 @@ def verify_offload(root, mode, kind, expect_gpu_name=None):
 
 
 def test_translate(api_base, timeout=None):
-    """一次 OpenAI 兼容短翻译，非空即通过。返回译文。"""
+    """一次 OpenAI 兼容短翻译（直连不走代理），非空即通过。返回译文。"""
     timeout = timeout or manifest.TEST_TIMEOUT_S
     payload = {
         "model": manifest.MODEL_ALIAS,
@@ -325,13 +929,15 @@ def test_translate(api_base, timeout=None):
         "temperature": 0,
         "stream": False,
     }
+    url = api_base.rstrip("/") + "/chat/completions"
     req = urllib.request.Request(
-        api_base.rstrip("/") + "/chat/completions",
+        url,
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json", "User-Agent": "mollibrary-bootstrap/1.0"},
         method="POST")
+    opener = _direct_opener(url)
     try:
-        with _LOCAL_OPENER.open(req, timeout=timeout) as r:
+        with opener.open(req, timeout=timeout) as r:
             data = json.loads(r.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
         body = ""
@@ -351,13 +957,7 @@ def test_translate(api_base, timeout=None):
     return text
 
 
-def alias_matches(api_base):
-    """GET /v1/models，确认端口上的服务确为我们的别名（用于端口被占时的判别）。"""
-    url = api_base.rstrip("/") + "/models"
-    try:
-        with _LOCAL_OPENER.open(url, timeout=3) as r:
-            data = json.loads(r.read().decode("utf-8", "replace"))
-        ids = [m.get("id") for m in data.get("data", [])]
-        return manifest.MODEL_ALIAS in ids
-    except Exception:
-        return False
+def alias_matches(api_base, timeout=3):
+    """GET /v1/models，确认端口上的服务确为我们的别名（直连不走代理）。"""
+    ok, _, _ = models_ready(api_base, expected_model=manifest.MODEL_ALIAS, timeout=timeout)
+    return ok

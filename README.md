@@ -299,6 +299,25 @@ More troubleshooting in [webui/README.md](./webui/README.md) and [docs/document_
 - **Confinement**: document download endpoints are path-restricted to the data directory, and run identifiers are validated.
 - **Localhost by default**: the WebUI binds `127.0.0.1` unless you change it; if you expose it via `0.0.0.0`, set up your own access control and key management.
 
+### Local run & proxy configuration
+
+Mollibrary manages all outbound traffic through a unified network-policy module (`book_maker/network_policy.py`), so local runs need no special proxy setup:
+
+- **Local APIs always go direct**: loopback targets (`127.0.0.1` / `localhost` / `::1`) are forced to bypass proxies — even when Clash-style clients export `http_proxy` / `HTTPS_PROXY` globally without `NO_PROXY`, requests to the local model service, health checks, and translation calls never go through a proxy (direct clients with `trust_env=False`, not `NO_PROXY` parsing).
+- **Cloud APIs keep your proxy**: requests to OpenAI / Claude and other cloud endpoints still use your system proxy variables (case-insensitive, `socks://` normalized). SOCKS5 dependencies are probed per client (`socksio` for httpx, PySocks for requests); if missing, it falls back to a direct connection with a warning instead of crashing mid-run.
+- **NO_PROXY is merged, never overwritten**: your existing `NO_PROXY`/`no_proxy` (including CIDR/domain rules) is preserved as-is; when the WebUI spawns translation subprocesses it only merges in defaults like `127.0.0.1,localhost,::1`.
+- **llama-server binds 127.0.0.1 by default**: the local model service listens on `127.0.0.1` only (port preference 8724) and is never exposed on external interfaces.
+- **Tailscale is optional**: everything works without Tailscale installed; when present, its ranges (`100.64.0.0/10`) and MagicDNS (`.ts.net`) are recognized and connected directly. Disable with `BBM_TAILSCALE_BYPASS=0`.
+
+### Remote server deployment (planned)
+
+To host the WebUI on a remote server and reach it from your other devices, prefer a private network over public exposure:
+
+- **Option A (recommended) — `tailscale serve`**: keep the WebUI on its default `127.0.0.1:8723` and run `tailscale serve --bg http://127.0.0.1:8723` on the server; Tailscale provides the HTTPS certificate and tailnet authentication, and no external port is opened on the physical NIC.
+- **Option B — bind the Tailscale IP explicitly**: start with `BBM_WEBUI_HOST=100.x.y.z` so only the Tailscale interface listens; the "open folder on this machine" button is disabled automatically for non-loopback bindings.
+- **Explicit configuration & security warning**: remote mode requires setting `BBM_WEBUI_HOST` explicitly — if you set `0.0.0.0` or `::` (all interfaces), a clear security warning is printed at startup and written to the log. The WebUI has no built-in authentication today; if you expose it publicly, set up your own access control.
+- Details and verification records: [docs/reliability/PHASE_1_NETWORK.md](./docs/reliability/PHASE_1_NETWORK.md).
+
 ## 14. Contributing
 
 Issues and PRs are welcome:

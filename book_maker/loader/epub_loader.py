@@ -1,6 +1,8 @@
+import contextlib
 import os
 import pickle
 import posixpath
+import re
 import string
 import sys
 import time
@@ -11,11 +13,36 @@ from bs4 import BeautifulSoup as bs
 from bs4 import Tag
 from bs4.element import NavigableString
 from ebooklib import ITEM_DOCUMENT, epub
+from lxml import etree
 from rich import print
 from tqdm import tqdm
 
+from book_maker.checkpoint import (
+    SEGMENTER_VERSION,
+    CheckpointCorruptedError,
+    CheckpointError,
+    CheckpointNotFoundError,
+    atomic_replace_with_retry,
+    build_config_fingerprint,
+    compute_epub_document_fingerprint,
+    compute_segment_spans,
+    compute_source_hash,
+    create_timestamped_backup,
+    diff_config_fingerprints,
+    inspect_checkpoint,
+    load_checkpoint,
+    rolling_backup_path,
+    save_checkpoint_safely,
+)
+from book_maker.epub_validator import validate_epub
+from book_maker.errors import SERVICE_UNAVAILABLE_MARK, ServiceUnavailableError
 from book_maker.utils import num_tokens_from_text, prompt_config_to_kwargs
-from book_maker.text_segmenter import join_segments, split_long_text
+from book_maker.text_segmenter import (
+    format_segment_stats,
+    join_segments,
+    segment_stats,
+    split_long_text,
+)
 
 from .base_loader import BaseBookLoader
 from .helper import (
@@ -24,9 +51,129 @@ from .helper import (
     BILINGUAL_SOURCE_CLASS,
     BILINGUAL_TRANSLATION_CLASS,
     EPUBBookLoaderHelper,
+    _is_noteref_tag,
     is_text_link,
     not_trans,
 )
+
+_SVG_OR_MATH_RE = re.compile(rb"<\s*(?:[a-zA-Z0-9_-]+:)?(?:svg|math)[\s>/]", re.IGNORECASE)
+
+
+def _safe_print(*args, **kwargs):
+    """stdout 管道断裂（父进程崩溃/被杀）时静默放弃打印，绝不因 print 抛
+    BrokenPipeError 中断调用方的检查点保存等收尾工作。"""
+    try:
+        print(*args, **kwargs)
+    except (BrokenPipeError, OSError, ValueError):
+        with contextlib.suppress(Exception):
+            try:
+                sys.stderr.flush()
+            except Exception:
+                pass
+
+
+class _RawContentEpubWriter(epub.EpubWriter):
+    """Local EpubWriter subclass writing ``item.content`` verbatim (issue #173)
+    without globally monkey-patching ``ebooklib.epub.EpubWriter``."""
+
+    def _get_nav(self, item):
+        nav_bytes = super()._get_nav(item)
+        # ebooklib uses os.path.relpath() on Windows, emitting backslashes in
+        # nav.xhtml hrefs (e.g. "text\\c1.xhtml"), which breaks EPUB URI resolution.
+        try:
+            root = etree.fromstring(nav_bytes)
+            changed = False
+            for el in root.iter():
+                href = el.get("href")
+                if href and "\\" in href:
+                    el.set("href", href.replace("\\", "/"))
+                    changed = True
+            if changed:
+                return etree.tostring(
+                    root, pretty_print=True, encoding="utf-8", xml_declaration=True
+                )
+        except Exception:
+            pass
+        return nav_bytes
+
+    def _write_items(self):
+        for item in self.book.get_items():
+            if isinstance(item, epub.EpubNcx):
+                self.out.writestr(
+                    "%s/%s" % (self.book.FOLDER_NAME, item.file_name), self._get_ncx()
+                )
+            elif isinstance(item, epub.EpubNav):
+                self.out.writestr(
+                    "%s/%s" % (self.book.FOLDER_NAME, item.file_name),
+                    self._get_nav(item),
+                )
+            elif item.manifest:
+                self.out.writestr(
+                    "%s/%s" % (self.book.FOLDER_NAME, item.file_name), item.content
+                )
+            else:
+                self.out.writestr("%s" % item.file_name, item.content)
+
+
+class _SafeEpubReader(epub.EpubReader):
+    """Local EpubReader subclass skipping the deprecation check (issue #173)
+    without globally monkey-patching ``ebooklib.epub.EpubReader``."""
+
+    def _check_deprecated(self):
+        pass
+
+
+class _FallbackSpineEpubReader(_SafeEpubReader):
+    """Fallback EpubReader subclass for non-standard spine entries (issue #71)."""
+
+    def _load_spine(self):
+        spine = self.container.find("{%s}%s" % (epub.NAMESPACES["OPF"], "spine"))
+
+        self.book.spine = [
+            (t.get("idref"), t.get("linear", "yes")) for t in spine
+        ]
+        self.book.set_direction(spine.get("page-progression-direction", None))
+
+
+def _read_epub_safe(name, options=None):
+    """read_epub with the local reader subclasses instead of global patches."""
+    try:
+        reader = _SafeEpubReader(name, options)
+        book = reader.load()
+        reader.process()
+        return book
+    except Exception:
+        # tricky fallback for #71; when upstream change will TODO fix this
+        reader = _FallbackSpineEpubReader(name, options)
+        book = reader.load()
+        reader.process()
+        return book
+
+
+def _write_epub_raw(name, book, options=None):
+    """write_epub with the local writer subclass instead of global patches."""
+    writer = _RawContentEpubWriter(name, book, options or {})
+    writer.process()
+    writer.write()
+
+
+def _parse_xhtml(content):
+    """Parse XHTML bytes preferring strict XML so SVG/MathML camelCase markup
+    (e.g. ``viewBox``, ``<linearGradient/>``) survives the round-trip; falls
+    back to html.parser when the content is not well-formed XML."""
+    raw = content if isinstance(content, (bytes, bytearray)) else str(content).encode("utf-8")
+    if _SVG_OR_MATH_RE.search(raw):
+        try:
+            etree.fromstring(
+                raw,
+                parser=etree.XMLParser(
+                    resolve_entities=False, no_network=True, recover=False
+                ),
+            )
+            return bs(raw, "xml")
+        except Exception:
+            pass
+    return bs(content, "html.parser")
 
 
 class EPUBBookLoader(BaseBookLoader):
@@ -52,6 +199,15 @@ class EPUBBookLoader(BaseBookLoader):
     ):
         self.epub_name = epub_name
         self.new_epub = epub.EpubBook()
+        self.language = language
+        self.source_language = (source_language or "").strip() or None
+        if self.source_language and self.source_language.lower() == "auto":
+            self.source_language = None
+        self.translation_profile = translation_profile or "standard"
+        self.model_class_name = (
+            model.__name__ if isinstance(model, type) else type(model).__name__
+        )
+        self.model_identifier = None
         self.translate_model = model(
             key,
             language,
@@ -90,53 +246,252 @@ class EPUBBookLoader(BaseBookLoader):
         # glossary prescan switches, set by cli.py after construction
         self.glossary_flag = False
         self.glossary_refresh = False
+        # 分段诊断：本 run 实际送翻的原文分段长度
+        self.segment_lengths = []
+        self.last_validation_report = None
+        self.strict_validation = False
 
-        # monkey patch for # 173
-        def _write_items_patch(obj):
-            for item in obj.book.get_items():
-                if isinstance(item, epub.EpubNcx):
-                    obj.out.writestr(
-                        "%s/%s" % (obj.book.FOLDER_NAME, item.file_name), obj._get_ncx()
-                    )
-                elif isinstance(item, epub.EpubNav):
-                    obj.out.writestr(
-                        "%s/%s" % (obj.book.FOLDER_NAME, item.file_name),
-                        obj._get_nav(item),
-                    )
-                elif item.manifest:
-                    obj.out.writestr(
-                        "%s/%s" % (obj.book.FOLDER_NAME, item.file_name), item.content
-                    )
-                else:
-                    obj.out.writestr("%s" % item.file_name, item.content)
-
-        def _check_deprecated(obj):
-            pass
-
-        epub.EpubWriter._write_items = _write_items_patch
-        epub.EpubReader._check_deprecated = _check_deprecated
-
+        # Local reader/writer subclasses replace the old process-global
+        # monkey patches (issue #173 / #71) so other modules in the same
+        # process keep vanilla ebooklib behaviour.
         try:
-            self.origin_book = epub.read_epub(self.epub_name)
+            self.origin_book = _read_epub_safe(self.epub_name)
         except Exception:
-            # tricky monkey patch for #71 if you don't know why please check the issue and ignore this
-            # when upstream change will TODO fix this
-            def _load_spine(obj):
-                spine = obj.container.find("{%s}%s" % (epub.NAMESPACES["OPF"], "spine"))
-
-                obj.book.spine = [
-                    (t.get("idref"), t.get("linear", "yes")) for t in spine
-                ]
-                obj.book.set_direction(spine.get("page-progression-direction", None))
-
-            epub.EpubReader._load_spine = _load_spine
             self.origin_book = epub.read_epub(self.epub_name)
 
         self.p_to_save = []
         self.resume = resume
         self.bin_path = f"{Path(epub_name).parent}/.{Path(epub_name).stem}.temp.bin"
+        self.checkpoint_status = "none"
+        self.checkpoint_error = None
+        self.checkpoint_backup_path = None
+        self.checkpoint_mismatch_reasons = []
+        self._checkpoint_header = None
+        self._checkpoint_format = "v2_container"
+        self._replayed_source_hashes = {}
+        self._active_config_fingerprint = None
+        self._epub_fingerprint = None
+        self._migrated_from_legacy = False
+        self._new_translations_count = 0
         if self.resume:
             self.load_state()
+
+    def _resolve_model_fingerprint(self):
+        if self.model_identifier:
+            return str(self.model_identifier)
+        for attr in ("model_name", "model"):
+            val = getattr(self.translate_model, attr, None)
+            if isinstance(val, str) and val.strip():
+                return f"{self.model_class_name}:{val.strip()}"
+        return self.model_class_name
+
+    def _build_config_fingerprint(self):
+        return build_config_fingerprint(
+            model=self._resolve_model_fingerprint(),
+            language=self.language,
+            source_language=self.source_language,
+            max_segment_chars=self.max_segment_chars,
+            segmenter_version=SEGMENTER_VERSION,
+            translation_profile=self.translation_profile,
+            translate_tags=self.translate_tags,
+            exclude_translate_tags=self.exclude_translate_tags,
+            only_filelist=self.only_filelist,
+            exclude_filelist=self.exclude_filelist,
+            allow_navigable_strings=self.allow_navigable_strings,
+            single_translate=self.single_translate,
+        )
+
+    def _get_active_config_fingerprint(self):
+        if self._active_config_fingerprint is None:
+            self._active_config_fingerprint = self._build_config_fingerprint()
+        return self._active_config_fingerprint
+
+    def _get_epub_fingerprint(self):
+        if self._epub_fingerprint is None:
+            self._epub_fingerprint = compute_epub_document_fingerprint(
+                self.epub_name, self.origin_book
+            )
+        return self._epub_fingerprint
+
+    @staticmethod
+    def _entry_to_plain_translation(saved):
+        if isinstance(saved, dict) and saved.get("version") in (1, 2):
+            translations = saved.get("translations") or []
+            if len(translations) == 1:
+                return str(translations[0])
+            return join_segments(str(value) for value in translations if value)
+        return str(saved)
+
+    def _iter_translatable_paragraphs(self, book=None):
+        """Yield (item_file, index, extracted_text) matching process_item filtering."""
+        target_book = book or self.origin_book
+        trans_taglist = self.translate_tags.split(",")
+        only_files = self.only_filelist.split(",") if self.only_filelist else []
+        exclude_files = (
+            self.exclude_filelist.split(",") if self.exclude_filelist else []
+        )
+        idx = 0
+        for item in target_book.get_items_of_type(ITEM_DOCUMENT):
+            if self.only_filelist != "" and item.file_name not in only_files:
+                continue
+            if self.only_filelist == "" and item.file_name in exclude_files:
+                continue
+            soup = _parse_xhtml(item.content)
+            p_list = self.filter_nest_list(soup.findAll(trans_taglist), trans_taglist)
+            if self.allow_navigable_strings:
+                p_list.extend(soup.findAll(string=True))
+            for p in p_list:
+                if not p.text or self._is_special_text(p.text):
+                    continue
+                if self._is_already_translated(p):
+                    continue
+                new_p = self._extract_paragraph(copy(p))
+                yield item.file_name, idx, new_p.text
+                idx += 1
+
+    def _validate_resume_checkpoint(self):
+        """Verify config fingerprint, source hashes, and segmentation before reusing a checkpoint.
+
+        Only when every saved entry can be proven to align with the current book
+        and segmentation is automatic reuse allowed. Otherwise the existing
+        ``.temp.bin`` is backed up to a timestamped ``.bak`` file and the run
+        restarts cleanly as a fresh task (never silently misaligning or deleting
+        the old checkpoint).
+        """
+        if not self.resume or self.checkpoint_status != "loaded" or not self.p_to_save:
+            return True
+        if self.retranslate or self.accumulated_num > 1 or self.batch_flag:
+            return True
+
+        current_fp = self._get_active_config_fingerprint()
+        reasons = []
+
+        if self._checkpoint_header and isinstance(
+            self._checkpoint_header.get("config_fingerprint"), dict
+        ):
+            reasons.extend(
+                diff_config_fingerprints(
+                    self._checkpoint_header["config_fingerprint"], current_fp
+                )
+            )
+
+        current_paragraphs = list(self._iter_translatable_paragraphs())
+        if len(self.p_to_save) > len(current_paragraphs):
+            reasons.append(
+                f"checkpoint entry count ({len(self.p_to_save)}) exceeds book "
+                f"paragraph count ({len(current_paragraphs)})"
+            )
+
+        check_limit = min(len(self.p_to_save), len(current_paragraphs))
+        for i in range(check_limit):
+            item_file, _, cur_text = current_paragraphs[i]
+            cur_hash = compute_source_hash(cur_text)
+            entry = self.p_to_save[i]
+
+            if isinstance(entry, dict):
+                ver = entry.get("version")
+                saved_hash = entry.get("source_hash")
+                if saved_hash and saved_hash != cur_hash:
+                    reasons.append(f"paragraph {i}: source_hash mismatch")
+                    break
+                saved_file = entry.get("item_file")
+                if saved_file and saved_file != item_file:
+                    reasons.append(
+                        f"paragraph {i}: item_file mismatch ({saved_file!r} != {item_file!r})"
+                    )
+                    break
+                saved_p_idx = entry.get("paragraph_index")
+                if saved_p_idx is not None and saved_p_idx != i:
+                    reasons.append(
+                        f"paragraph {i}: paragraph_index mismatch ({saved_p_idx} != {i})"
+                    )
+                    break
+                saved_segments = entry.get("source_segments") or []
+                spans = compute_segment_spans(cur_text, saved_segments)
+                if ver == 1:
+                    if spans is None:
+                        joined_norm = " ".join(join_segments(saved_segments).split())
+                        cur_norm = " ".join((cur_text or "").split())
+                        if joined_norm != cur_norm:
+                            reasons.append(
+                                f"paragraph {i}: v1 source_segments do not match current paragraph text"
+                            )
+                            break
+                else:
+                    if spans is None:
+                        reasons.append(
+                            f"paragraph {i}: v2 source_segments do not match current paragraph text"
+                        )
+                        break
+                    saved_spans = entry.get("segment_spans")
+                    if saved_spans is not None:
+                        if [tuple(s) for s in saved_spans] != spans:
+                            reasons.append(f"paragraph {i}: segment_spans mismatch")
+                            break
+                    cur_segments = split_long_text(cur_text, self.max_segment_chars)
+                    if cur_segments != saved_segments:
+                        reasons.append(
+                            f"paragraph {i}: segmentation changed "
+                            f"({len(saved_segments)} -> {len(cur_segments)} segments, "
+                            f"max_segment_chars={self.max_segment_chars})"
+                        )
+                        break
+            else:
+                # Legacy bare-string entry
+                if i in self._replayed_source_hashes and self._replayed_source_hashes[i] != cur_hash:
+                    reasons.append(f"paragraph {i}: legacy source_hash mismatch")
+                    break
+                if not str(entry).strip():
+                    reasons.append(f"paragraph {i}: empty legacy translation entry")
+                    break
+                if not self.batch_use_flag:
+                    cur_segments = split_long_text(cur_text, self.max_segment_chars)
+                    if len(cur_segments) > 1:
+                        reasons.append(
+                            f"paragraph {i}: legacy unsplit entry cannot align to "
+                            f"{len(cur_segments)} segments (max_segment_chars={self.max_segment_chars})"
+                        )
+                        break
+
+        if reasons:
+            cp = Path(self.bin_path)
+            if cp.is_file():
+                self.checkpoint_backup_path = create_timestamped_backup(cp)
+            self.checkpoint_status = "rejected_mismatch"
+            self.checkpoint_mismatch_reasons = reasons
+            self.p_to_save = []
+            self.resume = False
+            self._checkpoint_header = None
+            self._checkpoint_format = "v2_container"
+            self._replayed_source_hashes = {}
+            print(
+                "[yellow]Warning: Checkpoint does not match current task configuration "
+                "or source content; refusing automatic reuse to prevent misalignment.[/yellow]"
+            )
+            for reason in reasons:
+                print(f"  [yellow]- {reason}[/yellow]")
+            if self.checkpoint_backup_path is not None:
+                print(
+                    f"[yellow]Old checkpoint preserved at: {self.checkpoint_backup_path}[/yellow]"
+                )
+            print("[yellow]Starting fresh translation from paragraph 1.[/yellow]")
+            return False
+
+        # Validated: record source hashes for any legacy bare-string entries so
+        # subsequent V2 migration protects them as well (without mutating p_to_save).
+        has_bare_str = False
+        for i in range(len(self.p_to_save)):
+            if isinstance(self.p_to_save[i], str):
+                has_bare_str = True
+                self._replayed_source_hashes.setdefault(
+                    i, compute_source_hash(current_paragraphs[i][2])
+                )
+        if self._checkpoint_format == "legacy_list" and has_bare_str:
+            print(
+                "[yellow]Notice: Replaying legacy bare-string checkpoint in compatibility mode; "
+                "will back up and upgrade to V2 format on next save.[/yellow]"
+            )
+        return True
 
     @staticmethod
     def _is_special_text(text):
@@ -170,7 +525,7 @@ class EPUBBookLoader(BaseBookLoader):
         skipping.
         """
         parent = getattr(p, "parent", None)
-        if parent is not None and getattr(parent, "name", None) == "div":
+        if parent is not None and getattr(parent, "name", None) in ("div", "span"):
             classes = parent.get("class") or []
             if isinstance(classes, str):
                 classes = classes.split()
@@ -179,6 +534,15 @@ class EPUBBookLoader(BaseBookLoader):
                 or BILINGUAL_TRANSLATION_CLASS in classes
             ):
                 return True
+        # Inner-wrap layout (non-block translate tags such as li/td): the
+        # bilingual containers live INSIDE the paragraph itself.
+        if hasattr(p, "find") and (
+            p.find("div", class_=BILINGUAL_SOURCE_CLASS) is not None
+            or p.find("div", class_=BILINGUAL_TRANSLATION_CLASS) is not None
+            or p.find("span", class_=BILINGUAL_SOURCE_CLASS) is not None
+            or p.find("span", class_=BILINGUAL_TRANSLATION_CLASS) is not None
+        ):
+            return True
         if hasattr(p, 'next_sibling') and p.next_sibling:
             next_sib = p.next_sibling
             # Skip whitespace/navigable strings between elements
@@ -199,17 +563,37 @@ class EPUBBookLoader(BaseBookLoader):
         return False
 
     def _extract_paragraph(self, p):
-        for p_exclude in self.exclude_translate_tags.split(","):
-            # for issue #280
-            if type(p) == NavigableString:
-                continue
+        if type(p) == NavigableString:
+            return p
+        exclude_tags = [
+            tag.strip() for tag in self.exclude_translate_tags.split(",") if tag.strip()
+        ]
+        for p_exclude in exclude_tags:
             for pt in p.find_all(p_exclude):
                 pt.extract()
+        if "sup" in exclude_tags:
+            # Protect EPUB 3 / DPUB-ARIA footnote references alongside <sup>
+            for pt in list(p.find_all(True)):
+                if _is_noteref_tag(pt):
+                    pt.extract()
         return p
 
-    def _process_paragraph(self, p, new_p, index, p_to_save_len):
-        if self.resume and index < p_to_save_len:
+    def _process_paragraph(self, p, new_p, index, p_to_save_len, item_file=None):
+        is_replayed = bool(self.resume and index < p_to_save_len)
+        if is_replayed:
             saved = self.p_to_save[index]
+            # 断点回放的段落同样计入分段诊断（只在此处计，避免 temp book
+            # 重放时重复统计）
+            if isinstance(saved, dict) and saved.get("source_segments"):
+                self.segment_lengths.extend(
+                    len(segment) for segment in saved["source_segments"]
+                )
+            elif isinstance(saved, str):
+                self.segment_lengths.append(len(new_p.text))
+            if self.context_flag and hasattr(self.translate_model, "save_context"):
+                self.translate_model.save_context(
+                    new_p.text, self._entry_to_plain_translation(saved)
+                )
         else:
             t_text = ""
             if self.batch_flag:
@@ -218,18 +602,33 @@ class EPUBBookLoader(BaseBookLoader):
                 t_text = self.translate_model.batch_translate(index)
             else:
                 source_segments = split_long_text(new_p.text, self.max_segment_chars)
-                translations = [self.translate_model.translate(segment) for segment in source_segments]
-                if any(not translated or not translated.strip() for translated in translations):
-                    raise ValueError(f"第 {index + 1} 段未收到完整译文，已保留此前的翻译进度")
-                if len(source_segments) > 1:
-                    saved = {
-                        "version": 1,
-                        "source_segments": source_segments,
-                        "translations": translations,
-                        "split_output": type(p) != NavigableString and p.find(True) is None,
-                    }
-                else:
-                    saved = translations[0]
+                if not source_segments:
+                    raise ValueError(f"第 {index + 1} 段原文为空，已保留此前的翻译进度")
+                translations = []
+                for seg_idx, segment in enumerate(source_segments):
+                    translated = self.translate_model.translate(segment)
+                    if not translated or not translated.strip():
+                        raise ValueError(
+                            f"第 {index + 1} 段（子段 {seg_idx + 1}/{len(source_segments)}）未收到完整译文，已保留此前的翻译进度"
+                        )
+                    translations.append(translated)
+                self.segment_lengths.extend(len(segment) for segment in source_segments)
+                segment_spans = compute_segment_spans(new_p.text, source_segments)
+                # version 2（增强检查点）：除 source_segments/translations 外，
+                # 同步记录分段算法版本、段落序号、章节文件名、原文 hash 与
+                # segment 起止偏移；resume 时核对配置指纹与内容 hash，
+                # 能证明完全对应才复用，否则备份为 .bak 并从头开始。
+                saved = {
+                    "version": 2,
+                    "segmenter_version": SEGMENTER_VERSION,
+                    "paragraph_index": index,
+                    "item_file": item_file,
+                    "source_hash": compute_source_hash(new_p.text),
+                    "source_segments": source_segments,
+                    "segment_spans": segment_spans,
+                    "translations": translations,
+                    "split_output": len(source_segments) > 1 and type(p) != NavigableString,
+                }
             if self.batch_flag:
                 return index + 1
             if self.batch_use_flag and (not t_text or not t_text.strip()):
@@ -237,11 +636,14 @@ class EPUBBookLoader(BaseBookLoader):
             if self.batch_use_flag:
                 saved = t_text
             self.p_to_save.append(saved)
+            self._new_translations_count += 1
 
         self._insert_saved_translation(p, saved)
         index += 1
 
-        if index % 20 == 0:
+        # 阶段4：每完成一段新译文即原子持久化检查点（fsync + replace），
+        # 即使遭遇系统意外重启或强杀，也能从最后成功位置续译；回放期不重复写盘。
+        if not is_replayed and not self.is_test:
             self._save_progress()
         # Save temp book every 200 paragraphs so we don't lose work
         if index % 200 == 0:
@@ -249,7 +651,7 @@ class EPUBBookLoader(BaseBookLoader):
         return index
 
     def _insert_saved_translation(self, p, saved):
-        if isinstance(saved, dict) and saved.get("version") == 1:
+        if isinstance(saved, dict) and saved.get("version") in (1, 2):
             source_segments = saved.get("source_segments") or []
             translations = saved.get("translations") or []
             if saved.get("split_output") and source_segments and len(source_segments) == len(translations):
@@ -261,7 +663,10 @@ class EPUBBookLoader(BaseBookLoader):
                     self.single_translate,
                 )
                 return
-            translated = join_segments(str(value) for value in translations if value)
+            if len(translations) == 1:
+                translated = str(translations[0])
+            else:
+                translated = join_segments(str(value) for value in translations if value)
         else:
             translated = str(saved)
         self.helper.insert_trans(
@@ -273,7 +678,7 @@ class EPUBBookLoader(BaseBookLoader):
 
         for p in p_block:
             if self.resume and index < p_to_save_len:
-                p.string = self.p_to_save[index]
+                p.string = self._entry_to_plain_translation(self.p_to_save[index])
             else:
                 p_text = p.text.rstrip()
                 text.append(p_text)
@@ -284,8 +689,10 @@ class EPUBBookLoader(BaseBookLoader):
             index += 1
 
         if len(text) > 0:
-            translated_text = self.translate_model.translate("\n".join(text))
-            translated_text = translated_text.split("\n")
+            translated_raw = self.translate_model.translate("\n".join(text))
+            if not translated_raw or not translated_raw.strip():
+                raise ValueError(f"合并段落未收到完整译文，已保留此前的翻译进度")
+            translated_text = translated_raw.split("\n")
             text_len = len(translated_text)
 
             for i in range(text_len):
@@ -304,8 +711,11 @@ class EPUBBookLoader(BaseBookLoader):
                 self.helper.insert_trans(
                     p, p.string, self.translation_style, self.single_translate
                 )
+                self.p_to_save.append(t)
+                self._new_translations_count += 1
 
-        self._save_progress()
+        if self.p_to_save:
+            self._save_progress()
         return index
 
     def translate_paragraphs_acc(self, p_list, send_num):
@@ -374,7 +784,7 @@ class EPUBBookLoader(BaseBookLoader):
 
         name_fix = complete_book_name
 
-        complete_book = epub.read_epub(complete_book_name)
+        complete_book = _read_epub_safe(complete_book_name)
 
         if fixname == "":
             fixname = self.find_items_containing_string(complete_book, fixstart)[
@@ -392,8 +802,8 @@ class EPUBBookLoader(BaseBookLoader):
         if ori_item is None:
             return
 
-        soup_complete = bs(complete_item.content, "html.parser")
-        soup_ori = bs(ori_item.content, "html.parser")
+        soup_complete = _parse_xhtml(complete_item.content)
+        soup_ori = _parse_xhtml(ori_item.content)
 
         p_list_complete = soup_complete.findAll(trans_taglist)
         p_list_ori = soup_ori.findAll(trans_taglist)
@@ -453,7 +863,7 @@ class EPUBBookLoader(BaseBookLoader):
             fixstart,
             fixend,
         )
-        epub.write_epub(f"{name_fix}", new_book, {})
+        _write_epub_raw(f"{name_fix}", new_book, {})
 
     def has_nest_child(self, element, trans_taglist):
         if isinstance(element, Tag):
@@ -486,7 +896,7 @@ class EPUBBookLoader(BaseBookLoader):
                 item.file_name in self.exclude_filelist.split(",")
             ):
                 continue
-            soup = bs(item.content, "html.parser")
+            soup = _parse_xhtml(item.content)
             p_list = self.filter_nest_list(soup.findAll(trans_taglist), trans_taglist)
             for p in p_list:
                 if not p.text or self._is_special_text(p.text):
@@ -549,7 +959,7 @@ class EPUBBookLoader(BaseBookLoader):
         if not os.path.exists("log"):
             os.makedirs("log")
 
-        soup = bs(item.content, "html.parser")
+        soup = _parse_xhtml(item.content)
         p_list = soup.findAll(trans_taglist)
 
         p_list = self.filter_nest_list(p_list, trans_taglist)
@@ -613,7 +1023,9 @@ class EPUBBookLoader(BaseBookLoader):
                     else:
                         p_block.append(p)
                 else:
-                    index = self._process_paragraph(p, new_p, index, p_to_save_len)
+                    index = self._process_paragraph(
+                        p, new_p, index, p_to_save_len, item_file=item.file_name
+                    )
                     print()
 
                 # pbar.update(delta) not pbar.update(index)?
@@ -646,6 +1058,13 @@ class EPUBBookLoader(BaseBookLoader):
                         raise Exception("Batch translation timed out after 5 minutes")
 
     def make_bilingual_book(self):
+        if self.checkpoint_status == "corrupted":
+            raise CheckpointCorruptedError(
+                self.bin_path,
+                self.checkpoint_error or "checkpoint file is corrupted",
+                backup_path=self.checkpoint_backup_path,
+            )
+
         self.helper = EPUBBookLoaderHelper(
             self.translate_model,
             self.accumulated_num,
@@ -653,6 +1072,15 @@ class EPUBBookLoader(BaseBookLoader):
             self.context_flag,
             self.translation_first,
         )
+        # Freeze task configuration & EPUB content fingerprint once all CLI /
+        # caller options have been applied, then verify any loaded checkpoint.
+        self._active_config_fingerprint = self._build_config_fingerprint()
+        self._epub_fingerprint = compute_epub_document_fingerprint(
+            self.epub_name, self.origin_book
+        )
+        self._new_translations_count = 0
+        self._validate_resume_checkpoint()
+
         if getattr(self, "glossary_flag", False):
             from book_maker.glossary import ensure_glossary
 
@@ -678,7 +1106,7 @@ class EPUBBookLoader(BaseBookLoader):
                         and i.file_name not in self.only_filelist.split(",")
                     )
                 )
-                else len(bs(i.content, "html.parser").findAll(trans_taglist))
+                else len(_parse_xhtml(i.content).findAll(trans_taglist))
             )
             for i in all_items
         )
@@ -693,7 +1121,7 @@ class EPUBBookLoader(BaseBookLoader):
                         and i.file_name not in self.only_filelist.split(",")
                     )
                 )
-                else len(bs(i.content, "html.parser").findAll(text=True))
+                else len(_parse_xhtml(i.content).findAll(string=True))
             )
             for i in all_items
         )
@@ -722,7 +1150,7 @@ class EPUBBookLoader(BaseBookLoader):
 
                 if self.accumulated_num > 1:
                     name, _ = os.path.splitext(self.epub_name)
-                    epub.write_epub(f"{name}_bilingual.epub", new_book, {})
+                    _write_epub_raw(f"{name}_bilingual.epub", new_book, {})
             name, _ = os.path.splitext(self.epub_name)
             if self.batch_flag:
                 self.translate_model.batch()
@@ -730,14 +1158,38 @@ class EPUBBookLoader(BaseBookLoader):
                 output = Path(f"{name}_bilingual.epub")
                 temporary = output.with_suffix(".epub.tmp")
                 try:
-                    writer = epub.EpubWriter(temporary, new_book, {})
+                    writer = _RawContentEpubWriter(temporary, new_book, {})
                     writer.process()
                     writer.write()
-                    temporary.replace(output)
+                    # Post-generation structural validation before the temp
+                    # file is promoted to the final book (record at minimum;
+                    # errors are reported loudly but never silently ignored).
+                    report = validate_epub(
+                        temporary,
+                        source_epub_path=self.epub_name,
+                        single_translate=self.single_translate,
+                        translation_style=self.translation_style,
+                    )
+                    self.last_validation_report = report
+                    print(report.summary())
+                    if not report.ok:
+                        print(
+                            "[red]Warning: EPUB structural validation found "
+                            f"{len(report.errors)} error(s); details above.[/red]"
+                        )
+                        if self.strict_validation:
+                            raise ValueError(report.summary())
+                    atomic_replace_with_retry(temporary, output)
                 finally:
                     temporary.unlink(missing_ok=True)
-            if self.accumulated_num == 1:
-                pbar.close()
+            if (
+                self.accumulated_num == 1
+                and not self.batch_flag
+                and not self.is_test
+                and self._new_translations_count > 0
+                and self.checkpoint_status != "corrupted"
+            ):
+                self._save_progress()
 
             # Print summary
             elapsed = time.time() - start_time
@@ -747,97 +1199,224 @@ class EPUBBookLoader(BaseBookLoader):
             print(f"  Total failures: {stats.get('total_failures', 0)}")
             print(f"  Time elapsed: {elapsed/60:.1f} minutes")
             print(f"  Output: {name}_bilingual.epub")
+            if self.max_segment_chars > 0 and self.segment_lengths:
+                print(
+                    "[dim]\n"
+                    + format_segment_stats(
+                        segment_stats(self.segment_lengths, self.max_segment_chars)
+                    )
+                    + "[/dim]"
+                )
 
         except KeyboardInterrupt:
-            print(f"\n[yellow]Interrupted by user[/yellow]")
-            if self.accumulated_num == 1:
-                print(f"Progress saved. You can resume later with: --resume --book_name \"{self.epub_name}\"")
-                self._save_progress()
-                self._save_temp_book()
+            # 先落盘检查点，再尝试打印：stdout 管道断裂时绝不能丢进度
+            if (
+                self.accumulated_num == 1
+                and self.checkpoint_status != "corrupted"
+                and len(self.p_to_save) > 0
+            ):
+                try:
+                    self._save_progress()
+                    self._save_temp_book()
+                    _safe_print(
+                        f"Progress saved ({len(self.p_to_save)} paragraphs). "
+                        f"You can resume later with: --resume --book_name \"{self.epub_name}\""
+                    )
+                except Exception as save_err:
+                    _safe_print(f"[red]Warning: Failed to save progress cleanly: {save_err}[/red]")
+            _safe_print(f"\n[yellow]Interrupted by user[/yellow]")
             sys.exit(0)
-        except Exception as e:
-            print(f"\n[red]Error: {e}[/red]")
-            if self.accumulated_num == 1:
-                print(f"Progress saved. You can resume later with: --resume --book_name \"{self.epub_name}\"")
-                self._save_progress()
-                self._save_temp_book()
+        except ServiceUnavailableError as e:
+            # 服务错误（本地模型崩溃/被停、网络不通）：与翻译错误明确区分，
+            # 先保存检查点（绝不把空译文写进检查点），再打印可读提示。
+            if (
+                self.accumulated_num == 1
+                and self.checkpoint_status != "corrupted"
+                and len(self.p_to_save) > 0
+            ):
+                try:
+                    self._save_progress()
+                    self._save_temp_book()
+                    _safe_print(
+                        f"Progress saved ({len(self.p_to_save)} paragraphs). "
+                        f"You can resume later once the service is back: "
+                        f"--resume --book_name \"{self.epub_name}\""
+                    )
+                except Exception as save_err:
+                    _safe_print(f"[red]Warning: Failed to save progress cleanly: {save_err}[/red]")
+            _safe_print(
+                f"\n[red]Error: 翻译服务不可用（进度已保存，可恢复续译）：{str(e).replace(SERVICE_UNAVAILABLE_MARK, '')}[/red]"
+            )
             sys.exit(1)
+        except Exception as e:
+            # 先落盘检查点，再打印：任何 print 的 BrokenPipeError 都不能丢进度
+            if (
+                self.accumulated_num == 1
+                and self.checkpoint_status != "corrupted"
+                and len(self.p_to_save) > 0
+            ):
+                try:
+                    self._save_progress()
+                    self._save_temp_book()
+                    _safe_print(
+                        f"Progress saved ({len(self.p_to_save)} paragraphs). "
+                        f"You can resume later with: --resume --book_name \"{self.epub_name}\""
+                    )
+                except Exception as save_err:
+                    _safe_print(f"[red]Warning: Failed to save progress cleanly: {save_err}[/red]")
+            _safe_print(f"\n[red]Error: {e}[/red]")
+            sys.exit(1)
+        finally:
+            if self.accumulated_num == 1:
+                pbar.close()
 
     def load_state(self):
         try:
-            with open(self.bin_path, "rb") as f:
-                self.p_to_save = pickle.load(f)
-        except Exception:
-            raise Exception("can not load resume file")
+            loaded = load_checkpoint(self.bin_path)
+        except CheckpointNotFoundError:
+            self.checkpoint_status = "missing"
+            raise
+        except CheckpointCorruptedError as exc:
+            # 损坏防护：拒绝加载、原样保留原文件并备份为带时间戳的 .bak、提示用户，
+            # 绝不崩溃或静默清零。
+            self.p_to_save = []
+            self.checkpoint_status = "corrupted"
+            self.checkpoint_error = exc.reason
+            try:
+                self.checkpoint_backup_path = create_timestamped_backup(
+                    self.bin_path, tag="corrupt"
+                )
+            except (CheckpointError, OSError):
+                self.checkpoint_backup_path = None
+            print(
+                f"[red]Error: 检测到损坏的续译检查点 '{self.bin_path}' ({exc.reason})。[/red]"
+            )
+            print(
+                "[yellow]已拒绝加载并原样保留原文件，绝不会静默清零或覆盖。[/yellow]"
+            )
+            if self.checkpoint_backup_path is not None:
+                print(
+                    f"[yellow]已将损坏文件备份至: {self.checkpoint_backup_path}[/yellow]"
+                )
+            rbak = rolling_backup_path(self.bin_path)
+            if rbak.is_file():
+                rbak_info = inspect_checkpoint(rbak)
+                if rbak_info["status"] == "ok":
+                    print(
+                        f"[yellow]提示: 检测到可用的上一代备份 '{rbak}' "
+                        f"（{rbak_info['count']} 段）；确认无误后可手动替换回 .temp.bin 再续译。[/yellow]"
+                    )
+            return False
+
+        self.p_to_save = loaded.entries
+        self._checkpoint_header = loaded.header
+        self._checkpoint_format = loaded.format
+        self._replayed_source_hashes = dict(
+            (loaded.header or {}).get("replayed_source_hashes") or {}
+        )
+        self.checkpoint_status = "loaded"
+        if loaded.format == "legacy_list":
+            print(
+                "[yellow]Notice: loaded legacy checkpoint "
+                f"({len(loaded.entries)} entries); it will be verified and "
+                "upgraded to the versioned V2 format on the next save.[/yellow]"
+            )
+        return True
 
     def _save_temp_book(self):
-        """Save current progress as a bilingual epub. Uses cached original book for efficiency."""
+        """Save current progress as a bilingual epub.
+
+        Re-reads a pristine copy of the original book on every save instead of
+        reusing a mutated cached copy: a paragraph split into K fragments only
+        owns ONE ``p_to_save`` entry, so replaying insertions on an already
+        rewritten DOM would advance the progress index K times and silently
+        misalign (or drop) all following translations. Mirrors ``process_item``
+        chapter/nested-tag filters and writes atomically via ``.epub.tmp`` +
+        retryable replace.
+        """
         p_to_save_len = len(self.p_to_save)
         trans_taglist = self.translate_tags.split(",")
+        only_files = self.only_filelist.split(",") if self.only_filelist else []
+        exclude_files = (
+            self.exclude_filelist.split(",") if self.exclude_filelist else []
+        )
         index = 0
 
-        # Use cached book if available, otherwise re-read (first call)
-        if not hasattr(self, '_cached_origin_book'):
-            try:
-                self._cached_origin_book = epub.read_epub(self.epub_name)
-            except Exception:
-                self._cached_origin_book = self.origin_book
-
-        new_temp_book = self._make_new_book(self._cached_origin_book)
         try:
-            for item in self._cached_origin_book.get_items():
-                if item.get_type() == ITEM_DOCUMENT:
-                    soup = bs(item.content, "html.parser")
-                    p_list = soup.findAll(trans_taglist)
-                    if self.allow_navigable_strings:
-                        p_list.extend(soup.findAll(text=True))
-                    for p in p_list:
-                        if not p.text or self._is_special_text(p.text):
-                            continue
-                        # The cached book may already hold insertions from an
-                        # earlier temp save in this run: never re-insert on top
-                        # of them, but the source paragraph still owns one
-                        # p_to_save entry (its translation is already in the
-                        # content), so advance the index to stay aligned with
-                        # the progress file. An inserted translation paragraph
-                        # owns no entry of its own.
-                        if self._is_already_translated(p):
-                            parent_classes = (
-                                p.parent.get("class") or []
-                                if getattr(p.parent, "get", None)
-                                else []
-                            )
-                            if isinstance(parent_classes, str):
-                                parent_classes = parent_classes.split()
-                            if BILINGUAL_TRANSLATION_CLASS not in parent_classes:
-                                index += 1
-                            continue
-                        if (
-                            self.translation_style
-                            and p.get("style") == self.translation_style
-                        ):
-                            # legacy layout: the translation paragraph itself
-                            continue
-                        if index < p_to_save_len:
-                            self._insert_saved_translation(p, self.p_to_save[index])
-                            index += 1
-                        else:
-                            break
-                    if soup:
-                        self._ensure_bilingual_styling(new_temp_book, soup, item)
-                        item.content = soup.encode()
+            cached_book = _read_epub_safe(self.epub_name)
+        except Exception:
+            cached_book = self.origin_book
+
+        new_temp_book = self._make_new_book(cached_book)
+        try:
+            for item in cached_book.get_items():
+                if item.get_type() != ITEM_DOCUMENT:
+                    new_temp_book.add_item(item)
+                    continue
+                if self.only_filelist != "" and item.file_name not in only_files:
+                    new_temp_book.add_item(item)
+                    continue
+                if self.only_filelist == "" and item.file_name in exclude_files:
+                    new_temp_book.add_item(item)
+                    continue
+                soup = _parse_xhtml(item.content)
+                p_list = soup.findAll(trans_taglist)
+                p_list = self.filter_nest_list(p_list, trans_taglist)
+                if self.allow_navigable_strings:
+                    p_list.extend(soup.findAll(string=True))
+                for p in p_list:
+                    if not p.text or self._is_special_text(p.text):
+                        continue
+                    if self._is_already_translated(p):
+                        continue
+                    # The pristine copy never holds insertions from an
+                    # earlier temp save in this run, so each translatable
+                    # paragraph maps to exactly one p_to_save entry (a
+                    # split paragraph replays all its fragments at once
+                    # inside _insert_saved_translation).
+                    if (
+                        self.translation_style
+                        and p.get("style") == self.translation_style
+                    ):
+                        # legacy layout: the translation paragraph itself
+                        continue
+                    if index < p_to_save_len:
+                        self._insert_saved_translation(p, self.p_to_save[index])
+                        index += 1
+                    else:
+                        break
+                if soup:
+                    self._ensure_bilingual_styling(new_temp_book, soup, item)
+                    temp_item = copy(item)
+                    temp_item.content = soup.encode()
+                    item = temp_item
                 new_temp_book.add_item(item)
             name, _ = os.path.splitext(self.epub_name)
-            epub.write_epub(f"{name}_bilingual_temp.epub", new_temp_book, {})
+            output = Path(f"{name}_bilingual_temp.epub")
+            temporary = output.with_suffix(".epub.tmp")
+            try:
+                _write_epub_raw(temporary, new_temp_book, {})
+                atomic_replace_with_retry(temporary, output)
+            finally:
+                temporary.unlink(missing_ok=True)
         except Exception as e:
             print(f"[yellow]Warning: Could not save temp book: {e}[/yellow]")
 
     def _save_progress(self):
-        checkpoint = Path(self.bin_path)
-        temporary = checkpoint.with_suffix(".bin.tmp")
+        if self.checkpoint_status == "corrupted":
+            return
         try:
-            with temporary.open("wb") as f:
-                pickle.dump(self.p_to_save, f)
-            temporary.replace(checkpoint)
-        finally:
-            temporary.unlink(missing_ok=True)
+            migration_bak = save_checkpoint_safely(
+                self.bin_path,
+                self.p_to_save,
+                config_fingerprint=self._get_active_config_fingerprint(),
+                epub_fingerprint=self._get_epub_fingerprint(),
+                replayed_source_hashes=self._replayed_source_hashes,
+            )
+        except CheckpointError as e:
+            print(f"[red]Warning: 保存进度文件失败（原检查点保持不动）: {e}[/red]")
+            raise
+        if migration_bak is not None:
+            self._migrated_from_legacy = True
+            self._checkpoint_format = "v2_container"
+            self.checkpoint_backup_path = migration_bak

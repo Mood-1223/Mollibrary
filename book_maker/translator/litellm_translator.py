@@ -1,13 +1,47 @@
+from contextlib import contextmanager
+import os
 from os import linesep
 
 from litellm import completion
 
+from book_maker.network_policy import merge_no_proxy, should_bypass_proxy
 from book_maker.translator.chatgptapi_translator import ChatGPTAPI
 
 PROMPT_ENV_MAP = {
     "user": "BBM_CHATGPTAPI_USER_MSG_TEMPLATE",
     "system": "BBM_CHATGPTAPI_SYS_MSG",
 }
+
+_PROXY_ENV_KEYS = (
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "no_proxy",
+    "NO_PROXY",
+)
+
+
+@contextmanager
+def _litellm_network_context(api_base: str | None):
+    """为 litellm 调用提供安全的代理环境上下文（调用后原样恢复 os.environ）。"""
+    saved = {k: os.environ.get(k) for k in _PROXY_ENV_KEYS}
+    try:
+        merged = merge_no_proxy(env=os.environ)
+        os.environ["NO_PROXY"] = merged
+        os.environ["no_proxy"] = merged
+        if api_base and should_bypass_proxy(api_base, env=os.environ):
+            for key in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+                os.environ.pop(key, None)
+        yield
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 class liteLLM(ChatGPTAPI):
@@ -29,16 +63,17 @@ class liteLLM(ChatGPTAPI):
             {"role": "user", "content": content},
         ]
 
-        if self.deployment_id:
+        with _litellm_network_context(getattr(self, "api_base", None)):
+            if self.deployment_id:
+                return completion(
+                    engine=self.deployment_id,
+                    messages=messages,
+                    temperature=self.temperature,
+                    azure=True,
+                )
+
             return completion(
-                engine=self.deployment_id,
+                model="gpt-3.5-turbo",
                 messages=messages,
                 temperature=self.temperature,
-                azure=True,
             )
-
-        return completion(
-            model="gpt-3.5-turbo",
-            messages=messages,
-            temperature=self.temperature,
-        )

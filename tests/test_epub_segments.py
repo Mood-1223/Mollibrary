@@ -179,8 +179,9 @@ def test_unsplit_paragraph_stays_one_pair(tmp_path):
     assert paras == expected
 
 
-def test_tagged_paragraph_falls_back_to_single_insert(tmp_path):
-    """段内带标签（如 <em>）时不拆原段：整段插入一条合并译文，标签保留。"""
+def test_tagged_paragraph_splits_with_inline_format(tmp_path):
+    """段内带标签（如 <em>）时同样拆分成对插入：原文按分段切开、
+    行内标签随文本保留，译文与分段一一对应。"""
     long_text = "".join(CJK_SENTENCES)
     src = tmp_path / "book.epub"
     build_cjk_epub(src, [long_text], tagged=0)
@@ -191,9 +192,110 @@ def test_tagged_paragraph_falls_back_to_single_insert(tmp_path):
     paras = read_chapter_paragraphs(tmp_path / "book_bilingual.epub")
     full_text = long_text[: len(long_text) // 2] + "强调" + long_text[len(long_text) // 2:]
     segments = split_long_text(full_text, 12)
-    assert paras[0] == full_text  # 原文段保持完整（含「强调」二字）
-    assert paras[1] == join_segments("ZH：" + s for s in segments)  # 合并译文，成对插入被跳过
-    assert len(paras) == 2
+    assert len(segments) > 1  # 前置确认：确实触发了切段
+    assert len(paras) == 2 * len(segments)
+    sources = paras[0::2]
+    translations = paras[1::2]
+    assert "".join(sources) == full_text      # 原文逐字拼回（含「强调」）
+    assert any("强调" in s for s in sources)   # 行内标签文本随所在分段保留
+    assert translations == ["ZH：" + s for s in segments]
+
+
+def test_tagged_paragraph_unsplittable_falls_back(tmp_path):
+    """分段文本与段落纯文本对不上（如段内残留 <sup> 脚注被排除翻译）时，
+    回退为整段一条合并译文，原文原样保留。"""
+    from ebooklib import epub as epub_lib
+
+    long_text = "".join(CJK_SENTENCES)
+    src = tmp_path / "book.epub"
+    book = epub_lib.EpubBook()
+    book.set_identifier("mollibrary-sup")
+    book.set_title("Sup")
+    book.set_language("zh")
+    half = len(long_text) // 2
+    chapter = epub_lib.EpubHtml(title="Chapter", file_name="c1.xhtml", lang="zh")
+    chapter.content = (
+        "<html><body><p>"
+        + long_text[:half]
+        + "<sup>注1</sup>"
+        + long_text[half:]
+        + "</p></body></html>"
+    )
+    book.add_item(chapter)
+    book.add_item(epub_lib.EpubNcx())
+    book.add_item(epub_lib.EpubNav())
+    book.spine = ["nav", chapter]
+    book.toc = [chapter]
+    epub_lib.write_epub(str(src), book, {})
+
+    loader = make_loader(src, tmp_path, max_segment_chars=12)
+    loader.make_bilingual_book()
+
+    paras = read_chapter_paragraphs(tmp_path / "book_bilingual.epub")
+    full_text = long_text[:half] + "注1" + long_text[half:]
+    assert paras[0] == full_text  # 原文段保持完整
+    assert len(paras) == 2        # 整段一条译文
+
+
+# ---------------------------------------------------------------------------
+# split_paragraph_html：行内标签切分单元测试
+# ---------------------------------------------------------------------------
+
+def test_split_paragraph_html_preserves_inline_tags():
+    from bs4 import BeautifulSoup
+
+    from book_maker.loader.helper import split_paragraph_html
+
+    html = (
+        '<p class="c"><span class="drop">T</span>his is the opening part of a longer '
+        "paragraph <em>with emphasis inside it somewhere</em> and then trailing text "
+        "continues after the tag ends.</p>"
+    )
+    p = BeautifulSoup(html, "html.parser").find("p")
+    segs = [
+        "This is the opening part of a longer paragraph",
+        "with emphasis inside it somewhere",
+        "and then trailing text continues after the tag ends.",
+    ]
+    pieces = split_paragraph_html(p, segs)
+    assert pieces is not None and len(pieces) == 3
+    assert [t.get_text() for t in pieces] == segs
+    assert pieces[0].find("span", class_="drop") is not None  # drop-cap 保留在首段
+    assert pieces[1].find("em") is not None                    # <em> 落在所在分段
+    assert pieces[2].find("em") is None
+    assert all(t.get("class") == ["c"] for t in pieces)        # 段落属性保留
+
+
+def test_split_paragraph_html_straddling_tag_duplicated():
+    from bs4 import BeautifulSoup
+
+    from book_maker.loader.helper import split_paragraph_html
+
+    html = "<p>First half of the text runs <em>into this emphasis which crosses</em> the cut point here.</p>"
+    p = BeautifulSoup(html, "html.parser").find("p")
+    segs = ["First half of the text runs into this emphasis", "which crosses the cut point here."]
+    pieces = split_paragraph_html(p, segs)
+    assert pieces is not None
+    # 跨切点的 <em> 在两侧各保留一份克隆
+    assert pieces[0].find("em") is not None
+    assert pieces[1].find("em") is not None
+    assert [t.get_text() for t in pieces] == segs
+
+
+def test_split_paragraph_html_br_kept_in_place():
+    from bs4 import BeautifulSoup
+
+    from book_maker.loader.helper import split_paragraph_html
+
+    html = "<p>Line one of the paragraph is quite long here.<br/>Line two continues on after the break.</p>"
+    p = BeautifulSoup(html, "html.parser").find("p")
+    segs = ["Line one of the paragraph is quite long here.", "Line two continues on after the break."]
+    pieces = split_paragraph_html(p, segs)
+    assert pieces is not None
+    # <br/> 位于两段交界处：恰好保留一份(随所在位置的分段),不丢失
+    br_pieces = [t for t in pieces if t.find("br") is not None]
+    assert len(br_pieces) == 1
+    assert [t.get_text() for t in pieces] == segs
 
 
 # ---------------------------------------------------------------------------
@@ -258,5 +360,35 @@ def test_resume_replays_dict_checkpoint_without_retranslation(tmp_path):
     resume_loader.make_bilingual_book()
     # 检查点完整时，没有任何新译文产生
     assert resume_loader.p_to_save == all_entries
+    assert read_chapter_paragraphs(resume_dir / "book_bilingual.epub") == \
+        read_chapter_paragraphs(fresh_dir / "book_bilingual.epub")
+
+
+def test_resume_v1_checkpoint_replays_without_retranslation(tmp_path):
+    """旧版 version 1 检查点恢复时按存档分段原样回放：不重译、
+    不按新算法重新切段，产物与原版一致（新旧算法不互相污染）。"""
+    texts = ["".join(CJK_SENTENCES), "单独的普通一段话。"]
+    fresh_dir = tmp_path / "fresh"
+    fresh_dir.mkdir()
+    fresh_loader = _run_fresh(fresh_dir, texts, max_segment_chars=12)
+    all_entries = fresh_loader.p_to_save
+    assert any(isinstance(e, dict) for e in all_entries)  # 前置确认
+
+    # 构造 v1 检查点：dict 条目降级 version=1（旧版格式）
+    v1_entries = [dict(e, version=1) if isinstance(e, dict) else e for e in all_entries]
+
+    resume_dir = tmp_path / "resume_v1"
+    resume_dir.mkdir()
+    build_cjk_epub(resume_dir / "book.epub", texts)
+    with open(resume_dir / ".book.temp.bin", "wb") as f:
+        pickle.dump(v1_entries, f)
+
+    resume_loader = EPUBBookLoader(
+        str(resume_dir / "book.epub"), FakeModel, "key", True,
+        "simplified chinese", max_segment_chars=12,
+    )
+    resume_loader.make_bilingual_book()
+    # v1 条目原样回放，未被改写成 v2
+    assert resume_loader.p_to_save == v1_entries
     assert read_chapter_paragraphs(resume_dir / "book_bilingual.epub") == \
         read_chapter_paragraphs(fresh_dir / "book_bilingual.epub")
