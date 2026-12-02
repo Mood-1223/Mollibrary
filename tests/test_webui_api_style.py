@@ -266,6 +266,11 @@ def test_task_start_local_forces_openai_style(tmp_path, monkeypatch):
                   encoding="utf-8")
     monkeypatch.setattr(server, "LOCAL_MODEL_PATH", lm)
     monkeypatch.setenv("BBM_ACTIVE_LOCAL_MODEL", "http://127.0.0.1:9999/v1")
+
+    async def _stub_local_ready(api_base, model_name=""):
+        return {"ok": True, "api_base": api_base, "models": [model_name or "hymt2-local"]}
+
+    monkeypatch.setattr(server, "ensure_local_service_ready", _stub_local_ready)
     monkeypatch.setattr(server.subprocess, "Popen", lambda *a, **kw: FakeProc())
     monkeypatch.setattr(server, "TASK", server.TaskManager())
 

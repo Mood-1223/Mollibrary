@@ -300,6 +300,25 @@ protobuf 版本被顶掉了。执行 `pip install "protobuf>=4.25.8,<5"` 后 `pi
 - **下载路径限制**：文档产物下载接口的路径严格限定在数据目录内，运行标识参数经过合法性校验。
 - **默认只监听本机**：WebUI 默认绑定 `127.0.0.1`；如改为 `0.0.0.0` 对外暴露，请自行做好访问控制与密钥管理。
 
+### 本地运行与代理配置
+
+Mollibrary 通过统一网络策略模块（`book_maker/network_policy.py`）管理全部出站请求，本地运行无需为代理做任何特殊配置：
+
+- **本地 API 永远直连**：本机回环目标（`127.0.0.1` / `localhost` / `::1`）被强制识别为直连——即使 Clash 等代理客户端全局导出 `http_proxy` / `HTTPS_PROXY` 且不带 `NO_PROXY`，本地模型服务、健康检查与翻译请求也绝不经过代理（采用 `trust_env=False` 直连客户端，而非依赖 `NO_PROXY` 解析）。
+- **云端 API 保留你的代理**：OpenAI / Claude 等云端请求照常使用你的系统代理变量（大小写全兼容，`socks://` 自动归一化）；SOCKS5 依赖按客户端探测（httpx 需 `socksio`，requests 需 PySocks），缺失时降级直连并告警，不会中途崩溃。
+- **NO_PROXY 合并而非覆盖**：你已有的 `NO_PROXY`/`no_proxy`（含 CIDR/域名规则）原样保留；WebUI 启动翻译子进程时只做合并，追加 `127.0.0.1,localhost,::1` 等默认直连条目。
+- **llama-server 默认 127.0.0.1**：本地模型服务固定只监听 `127.0.0.1`（端口偏好 8724），不暴露到外部网卡。
+- **Tailscale 非必需**：未安装 Tailscale 时一切功能照常；配置了 Tailscale 则其网段（`100.64.0.0/10`）、MagicDNS（`.ts.net`）自动识别并直连，可用 `BBM_TAILSCALE_BYPASS=0` 关闭。
+
+### 远程服务器部署（规划）
+
+如需把 WebUI 部署到远程服务器并从你的其他设备访问，推荐通过私有网络而非公网暴露：
+
+- **方式 A（推荐）`tailscale serve`**：WebUI 保持默认 `127.0.0.1:8723`，在服务器上执行 `tailscale serve --bg http://127.0.0.1:8723`，由 Tailscale 提供 HTTPS 证书与 tailnet 鉴权，物理网卡不监听任何外部端口。
+- **方式 B 显式绑定 Tailscale IP**：`BBM_WEBUI_HOST=100.x.y.z` 启动，仅 Tailscale 虚拟网卡监听；非回环监听时「本机打开」按钮自动禁用。
+- **显式配置与安全警告**：远程模式必须显式设置 `BBM_WEBUI_HOST`——若配置 `0.0.0.0` 或 `::`（对所有网卡暴露），启动时会打印明确的安全警告并写入日志；WebUI 当前无内建鉴权，公网暴露请自行做好访问控制。
+- 细则与验证记录见 [docs/reliability/PHASE_1_NETWORK.md](./docs/reliability/PHASE_1_NETWORK.md)。
+
 ## 14. 参与贡献
 
 欢迎 Issue 与 PR：

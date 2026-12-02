@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """
-从 _bilingual_temp.epub 中提取翻译进度，生成:
-1. 干净的原文 epub (去掉译文)
-2. .bin 进度文件 (用于 --resume)
+[LEGACY / DEPRECATED FOR V2 CONTAINER & BILINGUAL-WRAPPER LAYOUTS]
+
+从旧版（非容器、未切段）_bilingual_temp.epub 中提取翻译进度。
+注意：当前版本默认使用 bilingual-source / bilingual-translation 容器与 V2
+分段检查点，且内置了 .temp.bin.bak 与带时间戳的 .bak 自动备份机制。
+对新版容器结构强行按裸 <p> 配对提取会导致译文与原文混提、下标错位，
+本脚本在检测到新版容器布局时会拒绝继续，请改用 .temp.bin.bak 备份恢复。
 """
 
 import pickle
@@ -12,6 +16,8 @@ from pathlib import Path
 
 from bs4 import BeautifulSoup as bs
 from ebooklib import ITEM_DOCUMENT, epub
+
+from book_maker.checkpoint import atomic_write_bytes, create_timestamped_backup
 
 
 def extract_and_clean(bilingual_path, translate_tags="p"):
@@ -38,6 +44,13 @@ def extract_and_clean(bilingual_path, translate_tags="p"):
             continue
 
         soup = bs(item.content, "html.parser")
+        if soup.find("div", class_="bilingual-source") or soup.find(
+            "div", class_="bilingual-translation"
+        ):
+            raise RuntimeError(
+                "检测到新版 bilingual-source/bilingual-translation 容器布局；"
+                "extract_progress.py 仅适用于旧版非分段裸 <p> 输出，请改用 .temp.bin.bak 备份恢复。"
+            )
         p_list = soup.findAll(translate_tags.split(","))
 
         # 去嵌套
@@ -121,8 +134,10 @@ def main():
         clean_name = name + "_clean"
 
     bin_path = bilingual_path.parent / f".{clean_name}.temp.bin"
-    with open(bin_path, "wb") as f:
-        pickle.dump(translations, f)
+    if bin_path.is_file():
+        bak = create_timestamped_backup(bin_path, tag="pre-extract")
+        print(f"已备份原有检查点: {bak}")
+    atomic_write_bytes(bin_path, pickle.dumps(translations, protocol=4))
     print(f"\n✓ 进度文件: {bin_path}")
 
     # 保存干净的原文 epub

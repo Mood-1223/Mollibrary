@@ -1,9 +1,19 @@
 import sys
 from pathlib import Path
 
+from book_maker.checkpoint import atomic_write_text
+from book_maker.errors import SERVICE_UNAVAILABLE_MARK, ServiceUnavailableError
 from book_maker.utils import prompt_config_to_kwargs
 
 from .base_loader import BaseBookLoader
+
+
+def _safe_print(*args, **kwargs):
+    """stdout 管道断裂时静默放弃打印，绝不中断检查点保存等收尾工作。"""
+    try:
+        print(*args, **kwargs)
+    except (BrokenPipeError, OSError, ValueError):
+        pass
 
 
 class TXTBookLoader(BaseBookLoader):
@@ -102,9 +112,16 @@ class TXTBookLoader(BaseBookLoader):
                     try:
                         temp = self.translate_model.translate(batch_text)
                     except Exception as e:
-                        print(e)
+                        _safe_print(e)
                         raise Exception("Something is wrong when translate") from e
+                    if not isinstance(temp, str) or not temp.strip():
+                        # 服务/网络故障导致空译文：绝不写入检查点（宁可中断续译）
+                        raise ServiceUnavailableError(
+                            f"batch {index // self.batch_size + 1} received empty translation"
+                        )
                     self.p_to_save.append(temp)
+                    if not self.is_test:
+                        self._save_progress()
                 else:
                     # resume: fetch the already-translated batch back so the
                     # final book contains the WHOLE text (previously resumed
@@ -131,10 +148,23 @@ class TXTBookLoader(BaseBookLoader):
             )
 
         except (KeyboardInterrupt, Exception) as e:
-            print(e)
-            print("you can resume it next time")
-            self._save_progress()
-            self._save_temp_book()
+            # 先落盘检查点，再打印：stdout 管道断裂时绝不能丢进度
+            try:
+                self._save_progress()
+                self._save_temp_book()
+            except Exception as save_err:
+                _safe_print(f"[red]Warning: Failed to save progress cleanly: {save_err}[/red]")
+            if isinstance(e, ServiceUnavailableError):
+                _safe_print(
+                    f"[red]Error: 翻译服务不可用（进度已保存，服务恢复后可续译）："
+                    f"{str(e).replace(SERVICE_UNAVAILABLE_MARK, '')}[/red]"
+                )
+            elif isinstance(e, KeyboardInterrupt):
+                _safe_print("[yellow]Interrupted by user[/yellow]")
+                _safe_print("you can resume it next time")
+            else:
+                _safe_print(e)
+                _safe_print("you can resume it next time")
             sys.exit(0 if isinstance(e, KeyboardInterrupt) else 1)
 
     def _save_temp_book(self):
@@ -170,10 +200,9 @@ class TXTBookLoader(BaseBookLoader):
 
     def _save_progress(self):
         try:
-            with open(self.bin_path, "w", encoding="utf-8") as f:
-                f.write("\n".join(self.p_to_save))
-        except:
-            raise Exception("can not save resume file")
+            atomic_write_text(Path(self.bin_path), "\n".join(self.p_to_save))
+        except Exception as e:
+            raise Exception("can not save resume file") from e
 
     def load_state(self):
         try:

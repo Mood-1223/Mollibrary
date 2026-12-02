@@ -58,6 +58,12 @@ def local_env(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "CONFIG_PATH", cfg_path)
     monkeypatch.setattr(server, "LOCAL_MODEL_PATH", lm)
     monkeypatch.setenv("BBM_ACTIVE_LOCAL_MODEL", LOCAL_PORT_BASE)
+
+    async def _stub_local_ready(api_base, model_name=""):
+        return {"ok": True, "api_base": api_base, "models": [model_name or "hymt2-local"]}
+
+    # 本文件为纯离线 profile 解析测试（不启真服务）；真实健康门禁由 test_runtime_power.py 验证
+    monkeypatch.setattr(server, "ensure_local_service_ready", _stub_local_ready)
     return lm
 
 

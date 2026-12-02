@@ -85,21 +85,40 @@ def _urls_for(base_urls):
     return extra + urls
 
 
+def _opener_for(url):
+    """按统一网络策略构建 urllib opener：云端/HF 保留代理，回环与 Tailscale 镜像直连。"""
+    try:
+        from book_maker.network_policy import build_urllib_opener
+    except ImportError:
+        project_root = str(Path(__file__).resolve().parents[2])
+        if project_root not in sys.path:
+            sys.path.insert(0, project_root)
+        try:
+            from book_maker.network_policy import build_urllib_opener
+        except ImportError:
+            return urllib.request.build_opener()
+    opener, warnings = build_urllib_opener(target=url)
+    for w in warnings:
+        print("[local-llm] [proxy] %s" % w, flush=True)
+    return opener
+
+
 def _download_once(url, part, expect_sha, expect_size, label):
     have = part.stat().st_size if part.exists() else 0
     if expect_size and have > expect_size:
         have = 0
+    opener = _opener_for(url)
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     if have:
         req.add_header("Range", "bytes=%d-" % have)
-    resp = urllib.request.urlopen(req, timeout=60)
+    resp = opener.open(req, timeout=60)
     try:
         status = getattr(resp, "status", None) or 200
         if have and status != 206:
             # 服务端不支持断点续传，从头下载
             have = 0
             resp.close()
-            resp = urllib.request.urlopen(
+            resp = opener.open(
                 urllib.request.Request(url, headers={"User-Agent": UA}), timeout=60)
         total = expect_size or None
         if not total:

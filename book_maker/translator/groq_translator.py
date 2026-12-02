@@ -1,5 +1,7 @@
+import httpx
 from groq import Groq
 from .chatgptapi_translator import ChatGPTAPI
+from ..network_policy import safe_httpx_kwargs
 from os import linesep
 from itertools import cycle
 
@@ -21,7 +23,17 @@ class GroqClient(ChatGPTAPI):
         self.model = next(self.model_list)
 
     def create_chat_completion(self, text):
-        self.groq_client = Groq(api_key=next(self.keys))
+        target = getattr(self, "api_base", None) or "https://api.groq.com"
+        client_kwargs, proxy_warnings = safe_httpx_kwargs(api_base=target)
+        for warning in proxy_warnings:
+            print(f"[proxy] {warning}")
+        groq_kwargs = {
+            "api_key": next(self.keys),
+            "http_client": httpx.Client(**client_kwargs),
+        }
+        if getattr(self, "api_base", None):
+            groq_kwargs["base_url"] = self.api_base
+        self.groq_client = Groq(**groq_kwargs)
 
         content = f"{self.prompt_template.format(text=text, language=self.language, crlf=linesep)}"
         sys_content = self.system_content or self.prompt_sys_msg.format(crlf="\n")

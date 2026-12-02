@@ -12,6 +12,7 @@ from rich import print
 
 from .base_translator import Base
 from ..config import config
+from ..errors import ServiceUnavailableError
 from ..translation_quality import inspect_translation
 
 CHATGPT_CONFIG = config["translator"]["chatgptapi"]
@@ -290,8 +291,10 @@ class ChatGPTAPI(Base):
         max_attempts = 5  # total attempts across all error types
         base_sleep = 2  # base sleep time for exponential backoff
         t_text = ""
+        last_error = ""
 
         for attempt in range(max_attempts):
+            is_last = attempt == max_attempts - 1
             try:
                 t_text = self.get_translation(text)
                 # Success: reset failure counter
@@ -301,26 +304,41 @@ class ChatGPTAPI(Base):
             except RateLimitError as e:
                 # Exponential backoff: 2, 4, 8, 16, 32...
                 sleep_time = min(base_sleep * (2 ** attempt), 120)
+                last_error = str(e)[:200]
                 print(f"[yellow]Rate limit error (attempt {attempt+1}/{max_attempts}): {e}[/yellow]")
                 print(f"[yellow]Sleeping {sleep_time}s before retry...[/yellow]")
-                time.sleep(sleep_time)
                 self.rotate_key()
                 self.rotate_model()
-                if attempt == max_attempts - 1:
+                if is_last:
                     self.consecutive_failures += 1
                     self.total_failures += 1
                     print(f"[red]Rate limit: all {max_attempts} attempts exhausted[/red]")
+                    break  # 末次失败不再无意义 sleep，直接快速失败
+                time.sleep(sleep_time)
             except Exception as e:
                 err_msg = str(e)[:200]
                 sleep_time = min(base_sleep * (2 ** attempt), 60)
+                last_error = err_msg
                 print(f"[yellow]API error (attempt {attempt+1}/{max_attempts}): {err_msg}[/yellow]")
                 print(f"[yellow]Sleeping {sleep_time}s before retry...[/yellow]")
-                time.sleep(sleep_time)
                 self.rotate_key()
-                if attempt == max_attempts - 1:
+                if is_last:
                     self.consecutive_failures += 1
                     self.total_failures += 1
                     print(f"[red]Translation failed after {max_attempts} attempts: {err_msg}[/red]")
+                    break  # 末次失败不再无意义 sleep，直接快速失败
+                time.sleep(sleep_time)
+
+        # 任何原因导致的空译文都不允许静默返回：服务/网络故障时译文与原文无关，
+        # 静默写入检查点会持久化空译文并破坏续译。这里抛出带
+        # SERVICE_UNAVAILABLE:: 标记的服务错误（loader 会先保存检查点再退出）。
+        if not t_text or not t_text.strip():
+            self.consecutive_failures += 1
+            self.total_failures += 1
+            raise ServiceUnavailableError(
+                f"translation service returned no usable text after "
+                f"{max_attempts} attempts: {last_error or 'empty response'}"
+            )
 
         # Log failures to file for debugging
         if self.consecutive_failures >= self.max_consecutive_failures:

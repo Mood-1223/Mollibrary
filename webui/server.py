@@ -66,6 +66,15 @@ PORT = int(os.environ.get("BBM_WEBUI_PORT", "8723"))
 SUPPORTED_EXT = {"epub", "txt", "srt"}
 IS_WINDOWS = sys.platform.startswith("win")
 
+from book_maker.checkpoint import (  # noqa: E402
+    create_timestamped_backup,
+    inspect_checkpoint,
+)
+from book_maker.network_policy import (  # noqa: E402
+    build_subprocess_env,
+    describe_bind_security,
+    validate_network_config,
+)
 from book_maker.utils import (  # noqa: E402
     LANGUAGES,
     is_loopback_api_base,
@@ -200,19 +209,25 @@ def bin_path_for(book: Path) -> Path:
     return book.parent / f".{book.stem}.temp.bin"
 
 
-def read_bin_count(book: Path) -> Optional[int]:
+def inspect_bin(book: Path) -> dict[str, Any]:
+    """区分无检查点 / 有效检查点（兼容 V2 容器与旧版裸 list）/ 损坏检查点。"""
     bp = bin_path_for(book)
     if not bp.exists():
-        return None
-    try:
-        suffix = book.suffix.lower()
-        if suffix in (".txt", ".srt"):
+        return {"status": "missing", "count": None, "format": None, "error": None}
+    suffix = book.suffix.lower()
+    if suffix in (".txt", ".srt"):
+        try:
             text = bp.read_text(encoding="utf-8")
-            return len(text.splitlines() if suffix == ".txt" else text.split("===")) if text else 0
-        with open(bp, "rb") as f:
-            return len(pickle.load(f))
-    except Exception:
-        return None
+            count = len(text.splitlines() if suffix == ".txt" else text.split("===")) if text else 0
+            return {"status": "ok", "count": count, "format": "text", "error": None}
+        except Exception as exc:
+            return {"status": "corrupted", "count": None, "format": "text", "error": f"{type(exc).__name__}: {exc}"}
+    return inspect_checkpoint(bp)
+
+
+def read_bin_count(book: Path) -> Optional[int]:
+    info = inspect_bin(book)
+    return info["count"] if info["status"] == "ok" else None
 
 
 def read_terms_count(book: Path) -> Optional[int]:
@@ -380,6 +395,8 @@ def _run_log_path(run_id: str) -> Path:
 _CODE_401_403 = re.compile(r"(?<![0-9a-zA-Z])40[13](?![0-9a-zA-Z])")
 _CODE_429 = re.compile(r"(?<![0-9a-zA-Z])429(?![0-9a-zA-Z])")
 _ERROR_LINE = re.compile(r"(?i)(error|exception|traceback)")
+# 阶段4：翻译子进程抛出的服务错误标记（本地 llama-server 崩溃/被停、服务不可达等）
+_SERVICE_UNAVAILABLE_MARK = "SERVICE_UNAVAILABLE::"
 
 
 def classify_failure(lines: list[str], exit_code: Optional[int] = None) -> tuple[str, str]:
@@ -390,6 +407,11 @@ def classify_failure(lines: list[str], exit_code: Optional[int] = None) -> tuple
     def has(*words: str) -> bool:
         return any(w in low for w in words)
 
+    if _SERVICE_UNAVAILABLE_MARK.lower() in low or has(
+            "翻译服务不可用", "translation service returned no usable text"):
+        return "service", (
+            "服务错误：本地翻译服务不可用或无响应（llama-server 可能已崩溃或被停止）。"
+            "进度已保存，重启本地模型后可继续续译")
     if _CODE_401_403.search(low) or has("unauthorized", "invalid api key", "invalid_api_key",
                                        "invalid x-api-key", "authentication", "permission denied",
                                        "invalid key", "authentication_error"):
@@ -554,9 +576,13 @@ def snapshot_version(book: Path, run_id: Optional[str], status: str = "completed
 # 本地 profile 实时读 BBM_ACTIVE_LOCAL_MODEL / local_model.json，绝不快照端口
 # ---------------------------------------------------------------------------
 
-def local_model_state() -> dict:
+def local_model_state(probe: bool = False, probe_timeout: float = 1.0) -> dict:
     """本地模型实时状态：活动地址优先取 BBM_ACTIVE_LOCAL_MODEL（启动器拉起服务时注入），
-    回落 local_model.json 的 api_base；两者都没有时 available=False。"""
+    回落 local_model.json 的 api_base；两者都没有时 available=False。
+
+    probe=True 时额外对本地端点做短超时真实 HTTP /health 探测（经统一网络策略
+    直连、绝不走代理），healthy 字段真实反映服务器存活（None 表示未探测），
+    llama-server 崩溃或被 --stop-local 停止后 WebUI 不再误报可用。"""
     contract = load_json(LOCAL_MODEL_PATH, {})
     if not isinstance(contract, dict):
         contract = {}
@@ -567,6 +593,21 @@ def local_model_state() -> dict:
     if not re.fullmatch(r"https?://\S+", file_base):
         file_base = ""
     base = env_base or file_base
+    healthy = None
+    probe_detail = ""
+    if probe and base:
+        try:
+            from webui.local_llm import runtime as _local_rt
+        except Exception:
+            _local_rt = None
+        if _local_rt is not None:
+            try:
+                res = _local_rt.probe_health(base, timeout=max(0.2, float(probe_timeout)))
+                healthy = bool(res.get("ok"))
+                probe_detail = str(res.get("status") or "")
+            except Exception as exc:
+                healthy = False
+                probe_detail = str(exc)[:120]
     return {
         "available": bool(base),
         "active": bool(env_base),
@@ -574,7 +615,59 @@ def local_model_state() -> dict:
         "model_name": str(contract.get("model") or "hymt2-local"),
         "device_label": str(contract.get("device_label") or ""),
         "verified_at": str((contract.get("verified") or {}).get("at") or ""),
+        "healthy": healthy,
+        "probe": probe_detail,
     }
+
+
+LOCAL_HEALTH_MAX_ATTEMPTS = 5
+LOCAL_HEALTH_TOTAL_TIMEOUT_S = 25.0
+
+
+def probe_local_service(api_base: str, model_name: str = "",
+                        *, max_attempts: int = LOCAL_HEALTH_MAX_ATTEMPTS,
+                        total_timeout: float = LOCAL_HEALTH_TOTAL_TIMEOUT_S) -> dict:
+    """本地推理健康门禁（同步阻塞版，请在 executor 中调用）：
+    真实 HTTP /health 直连探测 + /v1/models 模型可用性校验，
+    有限次数（默认 5 次）指数退避 + 总时长上限；失败抛 ValueError。"""
+    from webui.local_llm import runtime as _local_rt
+
+    res = _local_rt.verify_server_ready(
+        api_base,
+        expected_model=model_name or None,
+        max_attempts=max_attempts,
+        base_delay=0.5,
+        max_delay=4.0,
+        total_timeout=total_timeout,
+        probe_timeout=2.0,
+    )
+    return res
+
+
+async def ensure_local_service_ready(api_base: str, model_name: str = "") -> dict:
+    """异步包装的健康门禁：不通过时抛 503（绝不开始翻译）。
+    重试次数/总时长读取模块常量（测试可安全收紧）。"""
+    loop = asyncio.get_running_loop()
+    try:
+        return await asyncio.wait_for(
+            loop.run_in_executor(
+                None, lambda: probe_local_service(
+                    api_base, model_name,
+                    max_attempts=LOCAL_HEALTH_MAX_ATTEMPTS,
+                    total_timeout=LOCAL_HEALTH_TOTAL_TIMEOUT_S)),
+            timeout=LOCAL_HEALTH_TOTAL_TIMEOUT_S + 5.0)
+    except asyncio.TimeoutError:
+        raise HTTPException(
+            503, "本地模型健康检查超时：llama-server 未就绪，翻译未开始；"
+                 "请在终端用启动器（--local auto|cpu）重新拉起本地模型后重试")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            503,
+            f"本地模型服务健康检查失败：{str(exc)[:300]}。翻译未开始，进度不受影响；"
+            "请重启本地模型（终端运行启动器，或 bootstrap.py --local auto）后重试，"
+            "或改用云端推理。")
 
 
 def resolve_model_profile(model_source: str) -> dict:
@@ -928,8 +1021,25 @@ class TaskManager:
                 with contextlib.suppress(OSError):
                     stale.unlink()
 
-        if resume is None:
-            resume = bin_path_for(book).exists() and read_bin_count(book)
+        if not restart and not payload.get("test"):
+            bin_info = inspect_bin(book)
+            if bin_info["status"] == "corrupted":
+                bp = bin_path_for(book)
+                bak_note = ""
+                try:
+                    bak = create_timestamped_backup(bp, tag="corrupt")
+                    bak_note = f"，并已备份至 {bak.name}"
+                except Exception:
+                    pass
+                raise HTTPException(
+                    409,
+                    f"续译检查点 {bp.name} 已损坏（{bin_info['error']}），已原样保留原文件{bak_note}并阻止静默覆写。"
+                    "请检查是否有可用的 .bak 备份，或在确认后清理缓存 / 勾选「从头重译」再开始。",
+                )
+            if resume is None:
+                resume = bool(bin_info["status"] == "ok" and bin_info["count"])
+        elif resume is None:
+            resume = False
         # 已生成成品时不再续译
         out = book.parent / f"{book.stem}_bilingual{book.suffix.lower()}"
         if resume and out.exists() and on_complete is None:
@@ -1025,15 +1135,13 @@ class TaskManager:
             if restart_note:
                 self.push_log(restart_note)
 
-        env = os.environ.copy()
+        env = build_subprocess_env(
+            os.environ,
+            api_base=(payload.get("api_base") or "").strip(),
+        )
         env["PYTHONUNBUFFERED"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
-        if api_base_is_loopback((payload.get("api_base") or "").strip()):
-            # 本机 API：合并（而非清空）NO_PROXY，防止继承的 http_proxy 劫持回环请求
-            existing = env.get("NO_PROXY") or env.get("no_proxy") or ""
-            merged = ",".join([s for s in (existing, "127.0.0.1", "localhost", "::1") if s])
-            env["NO_PROXY"] = env["no_proxy"] = merged
 
         kwargs: dict[str, Any] = dict(
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -1124,16 +1232,29 @@ class TaskManager:
         self, on_complete: Optional[Callable[[], None]], input_book: Path,
         book: Path, preview_dir: Optional[tempfile.TemporaryDirectory],
     ) -> None:
-        assert self.proc and self.proc.stdout
+        proc = self.proc
+        assert proc and proc.stdout
         loop = asyncio.get_running_loop()
+        read_aborted = False
         try:
             while True:
-                line = await loop.run_in_executor(None, self.proc.stdout.readline)
+                line = await loop.run_in_executor(None, proc.stdout.readline)
                 if line == "":
                     break
                 self._ingest(line)
+        except BaseException:
+            read_aborted = True
+            raise
         finally:
-            code = await loop.run_in_executor(None, self.proc.wait)
+            if read_aborted:
+                with contextlib.suppress(Exception):
+                    if proc.poll() is None:
+                        proc.terminate()
+                with contextlib.suppress(Exception):
+                    proc.stdout.close()
+            code = await loop.run_in_executor(None, proc.wait)
+            with contextlib.suppress(Exception):
+                proc.stdout.close()
             if preview_dir is not None:
                 try:
                     if code == 0 and not self.stop_requested:
@@ -1180,6 +1301,9 @@ class TaskManager:
                 log_hint = f"（日志：{RUNS_DIR / self.run_id / 'task.log'}）" if self.run_id else ""
                 self.push_log(f"[webui] ✗ 任务失败：{summary}{log_hint}")
                 self._finish_run_record("failed", code, list(self.logs))
+            # 进程已回收：先归零 pid/proc 再发出终态事件，避免 /api/task/status 持续暴露已退出 PID
+            self.pid = None
+            self.proc = None
             self._sample()
             self.emit("status", **self.status())
 
@@ -1224,7 +1348,8 @@ class TaskManager:
         return None
 
     async def stop(self) -> dict:
-        if self.state != "running" or not self.proc:
+        proc = self.proc
+        if self.state != "running" or not proc:
             return self.status()
         self.state = "stopping"
         self.stop_requested = True
@@ -1234,24 +1359,27 @@ class TaskManager:
         loop = asyncio.get_running_loop()
         try:
             if IS_WINDOWS:
-                self.proc.send_signal(signal.CTRL_BREAK_EVENT)
+                proc.send_signal(signal.CTRL_BREAK_EVENT)
             else:
-                self.proc.send_signal(signal.SIGINT)
+                proc.send_signal(signal.SIGINT)
         except Exception:
-            self.proc.terminate()
+            with contextlib.suppress(Exception):
+                proc.terminate()
 
         async def _wait() -> None:
-            await loop.run_in_executor(None, self.proc.wait)
+            await loop.run_in_executor(None, proc.wait)
 
         try:
             await asyncio.wait_for(_wait(), timeout=12)
         except asyncio.TimeoutError:
-            self.push_log("[webui] 优雅停止超时，强制结束进程（最多丢失最近 20 段进度）")
-            self.proc.terminate()
+            self.push_log("[webui] 优雅停止超时，强制结束进程（已完成段落进度已即时落盘）")
+            with contextlib.suppress(Exception):
+                proc.terminate()
             try:
                 await asyncio.wait_for(_wait(), timeout=5)
             except asyncio.TimeoutError:
-                self.proc.kill()
+                with contextlib.suppress(Exception):
+                    proc.kill()
         return self.status()
 
     def status(self) -> dict:
@@ -1391,6 +1519,11 @@ class ScheduleManager:
                 resolved = resolve_model_profile(source)
                 payload = {**self.task,
                            **{k: v for k, v in resolved.items() if v not in ("", None)}}
+                if source == "local":
+                    # 定时任务同样过本地健康门禁：服务未就绪就推迟到下个窗口，
+                    # 绝不启动注定失败的翻译（不写空检查点、不产生失败重试循环）
+                    await ensure_local_service_ready(
+                        resolved["api_base"], resolved["model_name"])
             else:
                 # 旧档案（无 model_source）：沿用旧语义——存档 api_base 优先，
                 # Key 仅当与云端配置同源时携带
@@ -1436,10 +1569,41 @@ app = FastAPI(title="Bilingual Book Maker WebUI", version="1.0.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
+def recover_stale_runs() -> dict:
+    """启动清扫：server.py 崩溃/强杀后 runs.json 里残留的 running 记录改为 failed，
+    并删除遗留的含明文密钥的临时 task_config.json（绝不触碰检查点/正本）。"""
+    changed = 0
+    rows = []
+    for row in load_runs_index():
+        if row.get("status") == "running":
+            row = dict(row)
+            row.update({
+                "status": "failed",
+                "finished_at": now_str(),
+                "error_summary": "服务重启前任务被中断（进程已随服务器退出）；可从检查点续译",
+                "cause": "crash",
+            })
+            changed += 1
+        rows.append(row)
+    if changed:
+        with contextlib.suppress(OSError):
+            save_runs_index(rows)
+    cfg_removed = False
+    cfg_file = RUNS_DIR / "task_config.json"
+    if cfg_file.is_file():
+        with contextlib.suppress(OSError):
+            cfg_file.unlink()
+            cfg_removed = True
+    return {"reconciled": changed, "config_removed": cfg_removed}
+
+
 @app.on_event("startup")
 async def _startup() -> None:
     LOG.info("server start host=%s port=%s books_dir=%s python=%s",
              HOST, PORT, BOOKS_DIR, sys.version.split()[0])
+    info = await asyncio.get_running_loop().run_in_executor(None, recover_stale_runs)
+    if info["reconciled"] or info["config_removed"]:
+        LOG.info("startup stale-run recovery: %s", info)
     SCHEDULER._loop = asyncio.get_running_loop().create_task(SCHEDULER.run())
 
 
@@ -1453,6 +1617,15 @@ async def _shutdown() -> None:
     await TASK.stop()
     if TASK._reader_task is not None:
         await TASK._reader_task
+    # 阶段4：优雅关闭时同步停止文档处理任务，避免 make_ebook.py 子进程沦为孤儿
+    # （只调用其公开 stop()，不修改 document_processing/ 子系统内部实现）
+    if DOCTASK is not None:
+        try:
+            await DOCTASK.stop()
+            if getattr(DOCTASK, "_reader_task", None) is not None:
+                await DOCTASK._reader_task
+        except Exception as exc:  # noqa: BLE001 - 关闭清扫失败不能阻断退出
+            LOG.warning("doc task shutdown failed: %s", exc)
 
 
 @app.exception_handler(Exception)
@@ -1506,13 +1679,16 @@ async def server_logs(limit: int = 200) -> dict:
 def book_row(p: Path) -> dict:
     out = p.parent / f"{p.stem}_bilingual{p.suffix.lower()}"
     tmp = p.parent / f"{p.stem}_bilingual_temp{p.suffix.lower()}"
-    bin_done = read_bin_count(p)
+    bin_info = inspect_bin(p)
+    bin_done = bin_info["count"] if bin_info["status"] == "ok" else None
     return {
         "name": p.name, "type": p.suffix.lower().lstrip("."),
         "size": p.stat().st_size, "mtime": p.stat().st_mtime,
         "has_bilingual": out.exists(), "has_temp": tmp.exists(),
         "has_preview": p.with_name(f"{p.stem}_bilingual_preview{p.suffix.lower()}").is_file(),
         "bin_done": bin_done,
+        "bin_corrupted": bin_info["status"] == "corrupted",
+        "bin_error": bin_info["error"],
         "terms_count": read_terms_count(p),
     }
 
@@ -1785,6 +1961,27 @@ async def put_config(cfg: dict) -> dict:
     return {"ok": True, **await get_config()}
 
 
+# ---------------- 本地模型健康探测 ----------------
+
+@app.get("/api/local-model/health")
+async def local_model_health(model_source: str = "local") -> dict:
+    """本地模型真实健康探测：短超时直连 HTTP /health + /v1/models（有界重试+退避），
+    绝不走路由代理；返回结构与 local_model_state 一致并附 healthy/probe/models。
+    服务未配置时 available=False；崩溃/被停时 healthy=False 并给出重启提示。"""
+    st = local_model_state(probe=False)
+    if not st["available"]:
+        return {**st, "healthy": False, "probe": "not_configured",
+                "models": [], "hint": "尚未配置本地模型（启动器 --local auto|cpu 安装并启动）"}
+    try:
+        res = await ensure_local_service_ready(st["api_base"], st["model_name"])
+        return {**st, "healthy": True, "probe": "ok",
+                "models": res.get("models") or [],
+                "hint": ""}
+    except HTTPException as exc:
+        return {**st, "healthy": False, "probe": str(exc.detail)[:200],
+                "models": [], "hint": "本地模型服务未就绪，请重启：终端运行启动器或 bootstrap.py --local auto"}
+
+
 # ---------------- 任务 ----------------
 
 class StartPayload(BaseModel):
@@ -1834,6 +2031,9 @@ async def task_start(p: StartPayload) -> dict:
     if resolved["model_source"] == "local":
         # 本地推理：接口 / 模型 / 密钥全部来自实时本地状态，不透传云端字段
         payload.update(resolved)
+        # 健康门禁：真实 HTTP 直连探测 /health + /v1/models（有界重试+退避），
+        # 服务未就绪绝不开始翻译（绝不静默落入失败重试循环、绝不写空检查点）
+        await ensure_local_service_ready(resolved["api_base"], resolved["model_name"])
     else:
         key = payload.get("api_key") or ""
         if key.startswith("****") or not key:
@@ -2512,15 +2712,27 @@ async def outputs_export(p: ExportPayload) -> JSONResponse:
     exports_dir.mkdir(parents=True, exist_ok=True)
     log_path = exports_dir / f"{src.stem}.{fmt}.log"
     started = time.time()
+    loop = asyncio.get_running_loop()
     try:
-        proc = subprocess.run([exe, str(src), str(target)], capture_output=True,
-                              text=True, timeout=120, check=False)
+        # ebook-convert 转换最长可达 120s：放线程池执行，绝不阻塞事件循环
+        # （否则 SSE / 状态查询 / 停止任务 / 定时调度全部冻结）
+        proc = await asyncio.wait_for(
+            loop.run_in_executor(
+                None, lambda: subprocess.run([exe, str(src), str(target)],
+                                             capture_output=True, text=True,
+                                             timeout=120, check=False)),
+            timeout=125)
     except subprocess.TimeoutExpired:
         with contextlib.suppress(OSError):
             target.unlink(missing_ok=True)  # 清理半成品，正本不受影响
         return _export_fail("转换超时（120s）：请重试或换一个格式", "conversion_failed",
                             log_hint=str(log_path))
-    except OSError as exc:
+    except (OSError, asyncio.TimeoutError) as exc:
+        if isinstance(exc, asyncio.TimeoutError):
+            with contextlib.suppress(OSError):
+                target.unlink(missing_ok=True)
+            return _export_fail("转换超时（120s）：请重试或换一个格式", "conversion_failed",
+                                log_hint=str(log_path))
         return _export_fail(f"启动 ebook-convert 失败：{exc}", "conversion_failed",
                             log_hint=str(log_path))
     output = f"{proc.stdout or ''}\n{proc.stderr or ''}"
@@ -2736,6 +2948,16 @@ if __name__ == "__main__":
 ║   书库目录: {str(BOOKS_DIR)[:40]:<40} ║
 ║   服务日志: {str(LOG_FILE)[:40]:<40} ║
 ╚══════════════════════════════════════════════════════╝""")
+    _bind_level, _bind_msg = describe_bind_security(HOST, PORT)
+    if _bind_level == "warning" and _bind_msg:
+        print(f"[SECURITY WARNING] {_bind_msg}")
+        LOG.warning("webui bind_security %s", _bind_msg)
+    elif _bind_level == "info" and _bind_msg:
+        print(f"[network] {_bind_msg}")
+        LOG.info("webui bind_security %s", _bind_msg)
+    for _net_warn in validate_network_config():
+        print(f"[network] {_net_warn}")
+        LOG.warning("webui network_config %s", _net_warn)
     LOG.info("webui launching http://%s:%s log=%s", HOST, PORT, LOG_FILE)
     uvicorn.run(app, host=HOST, port=PORT, log_level="warning", log_config={
         "version": 1,

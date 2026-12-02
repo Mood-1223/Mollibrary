@@ -84,16 +84,32 @@ def wizard(root):
 # ---------------------------------------------------------------- 复用
 
 
+def _preferred_port(cfg):
+    """端口偏好优先级：BBM_LLM_PORT > local_model.json server.port > 默认端口。"""
+    env = os.environ.get("BBM_LLM_PORT")
+    if env and env.strip().isdigit():
+        return int(env)
+    return (cfg.get("server", {}) or {}).get("port") or manifest.DEFAULT_PORT
+
+
 def reuse(root, cfg):
     srv = cfg.get("runtime", {}).get("kind", "vulkan")
-    port = (cfg.get("server", {}) or {}).get("port") or manifest.DEFAULT_PORT
+    port = _preferred_port(cfg)
     info("复用本地模型配置：%s / %s" % (cfg.get("device_label", "?"), cfg.get("api_base", "?")))
     server_path = fetch.ensure_llama_runtime(root, kind=srv)
     model_path = fetch.ensure_model(root)
     api_base = "http://%s:%d/v1" % (manifest.DEFAULT_HOST, port)
+    # 1. 检查托管服务状态：健康且模型别名匹配直接复用
     if runtime.running_healthy(root) == api_base and runtime.alias_matches(api_base):
         info("本地服务已在运行，直接复用：%s" % api_base)
         return
+    # 2. 端口已被占用时先探测是否为外部/用户手动启动的兼容共享 llama-server：
+    #    若是则直接连接复用，绝不杀该进程，也不在 pid.json 中冒领所有权。
+    if not runtime.port_is_free(manifest.DEFAULT_HOST, port):
+        if runtime.health_ok(api_base, timeout=3) and runtime.alias_matches(api_base):
+            info("检测到外部/共享 llama-server 已在运行，直接连接复用（不由 Mollibrary 管理启停）：%s"
+                 % api_base)
+            return
     runtime.stop_managed(root)  # 只清掉登记过的、属于我们的残留进程
     port = runtime.pick_port(manifest.DEFAULT_HOST, port)
     api_base = "http://%s:%d/v1" % (manifest.DEFAULT_HOST, port)
@@ -173,42 +189,72 @@ def setup(root, mode, old_cfg=None):
         raise StageError("本地模型启动失败：%s" % e)
 
 
+def _is_port_bind_conflict(root):
+    tail = runtime.log_tail(root, 20).lower()
+    return any(k in tail for k in (
+        "address already in use", "failed to bind", "could not bind",
+        "port already in use", "bind failed", "only one usage of each socket address",
+    ))
+
+
 def _start_and_verify(root, mode, kind, server_path, model_path,
                       port, ngl, ctx, gpu_name, device_index=None):
+    """拉起 llama-server 并按顺序验证：HTTP 健康 → 模型可用 →（GPU）卸载/试译。
+    - 端口 TOCTOU 竞态导致的绑定冲突最多自动换端口重试 MAX_START_ATTEMPTS 次（绝不无限重启）；
+    - 任何异常（含 KeyboardInterrupt）均先清理我们自己拉起的进程再上抛，绝不留孤儿。"""
     device = None
     if kind == "vulkan" and device_index is not None:
         device = "Vulkan%d" % device_index
-    runtime.start(root, server_path, model_path, manifest.DEFAULT_HOST, port,
-                  ctx=ctx, parallel=manifest.DEFAULT_PARALLEL, kind=kind,
-                  ngl=ngl, device=device)
-    api_base = "http://%s:%d/v1" % (manifest.DEFAULT_HOST, port)
-    info("llama-server 启动中（127.0.0.1:%d，首次需加载模型，稍候）..." % port)
-    try:
-        runtime.wait_health(api_base, manifest.HEALTH_TIMEOUT_S, root)
-    except ServerError:
-        runtime.stop_managed(root)
-        raise
-    if kind != "cpu":
+
+    cur_port = int(port)
+    max_attempts = max(1, int(getattr(runtime, "MAX_START_ATTEMPTS", 3)))
+    api_base = "http://%s:%d/v1" % (manifest.DEFAULT_HOST, cur_port)
+
+    for attempt in range(1, max_attempts + 1):
+        api_base = "http://%s:%d/v1" % (manifest.DEFAULT_HOST, cur_port)
+        proc = runtime.start(root, server_path, model_path, manifest.DEFAULT_HOST, cur_port,
+                             ctx=ctx, parallel=manifest.DEFAULT_PARALLEL, kind=kind,
+                             ngl=ngl, device=device)
+        info("llama-server 启动中（127.0.0.1:%d，首次需加载模型，稍候）..." % cur_port)
         try:
+            # 进程早退立即失败（带日志尾），不盲等 180s；健康检查为真实 HTTP 直连
+            runtime.wait_health(api_base, manifest.HEALTH_TIMEOUT_S, root, proc=proc)
+            # 模型可用性校验（/v1/models 含固定别名），有限次数指数退避
+            runtime.verify_server_ready(
+                api_base, expected_model=manifest.MODEL_ALIAS,
+                max_attempts=5, base_delay=0.5, max_delay=8.0,
+                total_timeout=60.0, proc=proc, root=root)
+            break
+        except ServerError:
+            runtime.stop_managed(root)
+            if attempt < max_attempts and _is_port_bind_conflict(root):
+                cur_port = runtime.pick_port(manifest.DEFAULT_HOST, None)
+                warn("端口绑定冲突，换端口 %d 重试启动（%d/%d）..."
+                     % (cur_port, attempt + 1, max_attempts))
+                continue
+            raise
+        except BaseException:
+            runtime.stop_managed(root)
+            raise
+
+    try:
+        if kind != "cpu":
             real_gpu, offloaded = runtime.verify_offload(root, mode, kind, gpu_name)
             text = runtime.test_translate(api_base)
-        except ServerError:
-            runtime.stop_managed(root)
-            raise
-        info("卸载验证通过：%s 层在 GPU%s" % (offloaded, ("（%s）" % real_gpu) if real_gpu else ""))
-        info("短试译通过：%s" % text[:60])
-    else:
-        try:
+            info("卸载验证通过：%s 层在 GPU%s" % (offloaded, ("（%s）" % real_gpu) if real_gpu else ""))
+            info("短试译通过：%s" % text[:60])
+        else:
             text = runtime.test_translate(api_base)
-        except ServerError:
-            runtime.stop_managed(root)
-            raise
-        real_gpu, offloaded = None, None
-        info("CPU 模式：不涉及 GPU 卸载。短试译通过：%s" % text[:60])
+            real_gpu, offloaded = None, None
+            info("CPU 模式：不涉及 GPU 卸载。短试译通过：%s" % text[:60])
+    except BaseException:
+        runtime.stop_managed(root)
+        raise
+
     device_label = real_gpu or gpu_name or devices.mode_label(mode)
     contract = store.build_contract(
         mode=mode, device_label=device_label, host=manifest.DEFAULT_HOST,
-        port=port, ngl=ngl, ctx=ctx, parallel=manifest.DEFAULT_PARALLEL,
+        port=cur_port, ngl=ngl, ctx=ctx, parallel=manifest.DEFAULT_PARALLEL,
         kind=kind, llama_tag=manifest.LLAMA_TAG,
         server_path=server_path, model_path=model_path,
         gpu_name=real_gpu, offloaded=offloaded)
