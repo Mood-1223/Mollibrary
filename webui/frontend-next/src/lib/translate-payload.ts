@@ -12,6 +12,7 @@ export interface TranslateFormState {
   temperature: number
   profile: TranslationProfile
   segmentChars: number
+  singleSentence: boolean
   order: TranslateOrder
   glossary: boolean
   useContext: boolean
@@ -62,6 +63,7 @@ export function buildTranslatePayload(form: TranslateFormState): TaskStartPayloa
     temperature: form.temperature,
     translation_profile: form.profile,
     max_segment_chars: clampSegmentChars(form.segmentChars),
+    single_sentence: form.singleSentence,
     single_translate: form.order === 'single',
     translation_first: form.order === 'translation_first',
     glossary: form.glossary,

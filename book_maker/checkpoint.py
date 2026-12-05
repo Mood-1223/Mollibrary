@@ -143,12 +143,13 @@ def build_config_fingerprint(
     exclude_filelist: str = "",
     allow_navigable_strings: bool = False,
     single_translate: bool = False,
+    single_sentence: bool = False,
 ) -> dict[str, Any]:
     """Build a canonical task configuration fingerprint for resume validation."""
     src_lang = (source_language or "").strip() or None
     if src_lang and src_lang.lower() == "auto":
         src_lang = None
-    return {
+    fingerprint = {
         "model": str(model or ""),
         "language": str(language or ""),
         "source_language": src_lang,
@@ -162,6 +163,11 @@ def build_config_fingerprint(
         "allow_navigable_strings": bool(allow_navigable_strings),
         "single_translate": bool(single_translate),
     }
+    # Omit the default False value so existing checkpoints keep their exact
+    # fingerprint; True is explicit and cannot resume under a different splitter.
+    if single_sentence:
+        fingerprint["single_sentence"] = True
+    return fingerprint
 
 
 def diff_config_fingerprints(

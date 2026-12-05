@@ -32,7 +32,7 @@ const verifying = ref(false)
 const pageError = ref('')
 const modelError = ref('')
 const notice = ref('')
-const segmentChoice = ref<'160' | '320' | '640' | 'custom' | 'off'>('320')
+const segmentChoice = ref<'160' | '320' | '640' | 'custom' | 'off' | 'sentence'>('320')
 
 const form = reactive<ModelSettingsForm>({
   modelSource: 'cloud',
@@ -44,6 +44,7 @@ const form = reactive<ModelSettingsForm>({
   temperature: 1,
   profile: 'standard',
   segmentChars: 320,
+  singleSentence: false,
   glossary: false,
   useContext: false,
   prompt: '',
@@ -64,9 +65,11 @@ function readConfig(value: AppConfig): void {
     ? value.translation_profile
     : 'standard'
   form.segmentChars = Math.max(0, Math.min(5000, Math.trunc(value.max_segment_chars ?? 320)))
-  segmentChoice.value = [160, 320, 640].includes(form.segmentChars)
-    ? String(form.segmentChars) as typeof segmentChoice.value
-    : form.segmentChars > 0 ? 'custom' : 'off'
+  form.singleSentence = !!value.single_sentence
+  segmentChoice.value = form.singleSentence ? 'sentence'
+    : [160, 320, 640].includes(form.segmentChars)
+      ? String(form.segmentChars) as typeof segmentChoice.value
+      : form.segmentChars > 0 ? 'custom' : 'off'
   form.glossary = !!value.glossary
   form.useContext = !!value.use_context
   form.prompt = value.prompt || ''
@@ -90,6 +93,8 @@ async function load(): Promise<void> {
 
 function setSegmentChoice(choice: typeof segmentChoice.value): void {
   segmentChoice.value = choice
+  form.singleSentence = choice === 'sentence'
+  if (choice === 'sentence') return
   if (choice === 'off') form.segmentChars = 0
   else if (choice !== 'custom') form.segmentChars = Number(choice)
   else if (form.segmentChars === 0 || [160, 320, 640].includes(form.segmentChars)) form.segmentChars = 480
@@ -302,11 +307,12 @@ onMounted(load)
             <div class="space-y-2">
               <label class="block text-sm font-medium text-ink">{{ t('models.segmentation') }}</label>
               <div class="flex flex-wrap gap-2">
-                <Button v-for="choice in ['160','320','640','custom','off'] as const" :key="choice" type="button" size="sm" :variant="segmentChoice === choice ? 'default' : 'outline'" :disabled="loading || busy" @click="setSegmentChoice(choice)">
-                  {{ choice === 'off' ? t('models.segmentOff') : choice === 'custom' ? t('models.segmentCustom') : choice }}
+                <Button v-for="choice in ['160','320','640','custom','off','sentence'] as const" :key="choice" type="button" size="sm" :variant="segmentChoice === choice ? 'default' : 'outline'" :disabled="loading || busy" @click="setSegmentChoice(choice)">
+                  {{ choice === 'sentence' ? t('models.segmentSentence') : choice === 'off' ? t('models.segmentOff') : choice === 'custom' ? t('models.segmentCustom') : choice }}
                 </Button>
               </div>
               <input v-if="segmentChoice === 'custom'" v-model.number="form.segmentChars" type="number" min="1" max="5000" class="w-full max-w-56 rounded-md border border-line bg-panel px-3 py-2 text-sm" :aria-label="t('models.segmentLength')" :disabled="loading || busy" />
+              <p v-if="segmentChoice === 'sentence'" class="text-xs text-ink-soft">{{ t('models.segmentSentenceHint') }}</p>
             </div>
             <label class="block space-y-1.5 text-sm text-ink">
               <span>{{ t('models.temperature') }} · {{ form.temperature.toFixed(1) }}</span>

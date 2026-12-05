@@ -16,7 +16,7 @@ from pathlib import Path
 
 from book_fixtures import build_epub
 from book_maker.loader.epub_loader import EPUBBookLoader
-from book_maker.text_segmenter import join_segments, split_long_text
+from book_maker.text_segmenter import join_segments, split_long_text, split_sentences
 
 
 class FakeModel:
@@ -128,6 +128,23 @@ def test_zero_limit_and_empty_inputs():
     assert split_long_text("一句话", 320) == ["一句话"]
 
 
+def test_sentence_mode_splits_without_merging_or_breaking_sentences():
+    english = "Dr. Smith wrote e.g. this note. Then he left."
+    chinese = "这是第一句。第二句！“第三句？”"
+    long_sentence = "This is one unusually long sentence, " * 30 + "and it stays intact."
+
+    assert split_sentences(english) == [
+        "Dr. Smith wrote e.g. this note.", "Then he left.",
+    ]
+    assert split_sentences(chinese) == ["这是第一句。", "第二句！", "“第三句？”"]
+    assert join_segments(split_sentences(english)) == english
+    assert join_segments(split_sentences(chinese)) == chinese
+    assert split_long_text("One. Two. Three.", 640, single_sentence=True) == [
+        "One.", "Two.", "Three.",
+    ]
+    assert split_long_text(long_sentence, 12, single_sentence=True) == [long_sentence]
+
+
 # ---------------------------------------------------------------------------
 # EPUB 对齐：切段的原文/译文成对合回原位
 # ---------------------------------------------------------------------------
@@ -177,6 +194,18 @@ def test_unsplit_paragraph_stays_one_pair(tmp_path):
     paras = read_chapter_paragraphs(tmp_path / "book_bilingual.epub")
     expected = [v for s in sentences for v in (s, "ZH：" + s)]
     assert paras == expected
+
+
+def test_epub_single_sentence_mode_keeps_short_sentences_separate(tmp_path):
+    text = "第一句很短。第二句也很短！最后一句。"
+    src = tmp_path / "book.epub"
+    build_cjk_epub(src, [text])
+
+    loader = make_loader(src, tmp_path, max_segment_chars=640, single_sentence=True)
+    loader.make_bilingual_book()
+
+    segments = ["第一句很短。", "第二句也很短！", "最后一句。"]
+    assert read_chapter_paragraphs(tmp_path / "book_bilingual.epub") == paired(segments)
 
 
 def test_tagged_paragraph_splits_with_inline_format(tmp_path):

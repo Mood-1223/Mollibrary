@@ -251,6 +251,24 @@ def test_v2_checkpoint_records_fingerprint_hashes_and_spans(tmp_path):
         assert entry["translations"] == [f"ZH：{s}" for s in entry["source_segments"]]
 
 
+def test_single_sentence_mode_is_fingerprinted_without_changing_legacy_default():
+    common = {
+        "model": "RecordingModel",
+        "language": "simplified chinese",
+        "source_language": None,
+        "max_segment_chars": 320,
+    }
+    default = ckpt_mod.build_config_fingerprint(**common)
+    sentence_mode = ckpt_mod.build_config_fingerprint(**common, single_sentence=True)
+
+    assert "single_sentence" not in default
+    assert sentence_mode["single_sentence"] is True
+    assert ckpt_mod.diff_config_fingerprints(default, sentence_mode)
+    assert not ckpt_mod.diff_config_fingerprints(
+        sentence_mode, ckpt_mod.build_config_fingerprint(**common, single_sentence=True)
+    )
+
+
 # ---------------------------------------------------------------------------
 # 2. 27/136 Interruption + Resume without Retranslation
 # ---------------------------------------------------------------------------

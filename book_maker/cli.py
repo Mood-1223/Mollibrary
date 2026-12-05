@@ -97,6 +97,9 @@ def apply_config(options, cfg):
     if "max_segment_chars" in cfg and options.max_segment_chars == 320:
         options.max_segment_chars = int(cfg["max_segment_chars"])
 
+    if cfg.get("single_sentence") and not options.single_sentence:
+        options.single_sentence = True
+
     # single_translate
     if "single_translate" in cfg and not options.single_translate:
         options.single_translate = bool(cfg["single_translate"])
@@ -302,6 +305,11 @@ def main():
         type=int,
         default=320,
         help="split long plain EPUB paragraphs near this many characters; 0 disables",
+    )
+    parser.add_argument(
+        "--single-sentence",
+        action="store_true",
+        help="translate each EPUB sentence as a separate segment",
     )
     parser.add_argument(
         "--language",
@@ -606,24 +614,23 @@ So you are close to reaching the limit. You have to choose your own value, there
         # ollama default api_base
         model_api_base = "http://localhost:11434/v1"
 
-    e = book_loader(
-        options.book_name,
-        translate_model,
-        API_KEY,
-        options.resume,
-        language=language,
-        model_api_base=model_api_base,
-        is_test=options.test,
-        test_num=options.test_num,
-        prompt_config=parse_prompt_arg(options.prompt_arg),
-        single_translate=options.single_translate,
-        context_flag=options.context_flag,
-        temperature=options.temperature,
-        translation_first=options.translation_first,
-        translation_profile=options.translation_profile,
-        max_segment_chars=options.max_segment_chars,
-        source_language=source_language,
-    )
+    loader_kwargs = {
+        "language": language,
+        "model_api_base": model_api_base,
+        "is_test": options.test,
+        "test_num": options.test_num,
+        "prompt_config": parse_prompt_arg(options.prompt_arg),
+        "single_translate": options.single_translate,
+        "context_flag": options.context_flag,
+        "temperature": options.temperature,
+        "translation_first": options.translation_first,
+        "translation_profile": options.translation_profile,
+        "max_segment_chars": options.max_segment_chars,
+        "source_language": source_language,
+    }
+    if book_type == "epub":
+        loader_kwargs["single_sentence"] = options.single_sentence
+    e = book_loader(options.book_name, translate_model, API_KEY, options.resume, **loader_kwargs)
     # other options
     if options.allow_navigable_strings:
         e.allow_navigable_strings = True

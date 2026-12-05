@@ -163,6 +163,7 @@ function taskPayloadForBook(book: string) {
     temperature: defaults.temperature ?? 1,
     profile: newTask.modelSource === 'local' ? profile : 'standard',
     segmentChars: defaults.max_segment_chars ?? 320,
+    singleSentence: !!defaults.single_sentence,
     order: defaults.single_translate ? 'single' : defaults.translation_first ? 'translation_first' : 'original_first',
     glossary: !!defaults.glossary,
     useContext: !!defaults.use_context,

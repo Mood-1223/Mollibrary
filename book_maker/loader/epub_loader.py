@@ -196,6 +196,7 @@ class EPUBBookLoader(BaseBookLoader):
         translation_first=False,
         translation_profile="standard",
         max_segment_chars=320,
+        single_sentence=False,
         source_language=None,
     ):
         self.epub_name = epub_name
@@ -230,6 +231,7 @@ class EPUBBookLoader(BaseBookLoader):
         self.context_flag = context_flag
         self.translation_first = translation_first
         self.max_segment_chars = max(0, int(max_segment_chars or 0))
+        self.single_sentence = bool(single_sentence)
         self.helper = EPUBBookLoaderHelper(
             self.translate_model,
             self.accumulated_num,
@@ -303,6 +305,7 @@ class EPUBBookLoader(BaseBookLoader):
             exclude_filelist=self.exclude_filelist,
             allow_navigable_strings=self.allow_navigable_strings,
             single_translate=self.single_translate,
+            single_sentence=self.single_sentence,
         )
 
     def _get_active_config_fingerprint(self):
@@ -432,7 +435,8 @@ class EPUBBookLoader(BaseBookLoader):
                         if [tuple(s) for s in saved_spans] != spans:
                             reasons.append(f"paragraph {i}: segment_spans mismatch")
                             break
-                    cur_segments = split_long_text(cur_text, self.max_segment_chars)
+                    cur_segments = split_long_text(
+                        cur_text, self.max_segment_chars, single_sentence=self.single_sentence)
                     if cur_segments != saved_segments:
                         reasons.append(
                             f"paragraph {i}: segmentation changed "
@@ -449,7 +453,8 @@ class EPUBBookLoader(BaseBookLoader):
                     reasons.append(f"paragraph {i}: empty legacy translation entry")
                     break
                 if not self.batch_use_flag:
-                    cur_segments = split_long_text(cur_text, self.max_segment_chars)
+                    cur_segments = split_long_text(
+                        cur_text, self.max_segment_chars, single_sentence=self.single_sentence)
                     if len(cur_segments) > 1:
                         reasons.append(
                             f"paragraph {i}: legacy unsplit entry cannot align to "
@@ -766,7 +771,8 @@ class EPUBBookLoader(BaseBookLoader):
             elif self.batch_use_flag:
                 t_text = self.translate_model.batch_translate(index)
             else:
-                source_segments = split_long_text(new_p.text, self.max_segment_chars)
+                source_segments = split_long_text(
+                    new_p.text, self.max_segment_chars, single_sentence=self.single_sentence)
                 if not source_segments:
                     raise ValueError(f"第 {index + 1} 段原文为空，已保留此前的翻译进度")
                 translations = []
