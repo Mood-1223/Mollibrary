@@ -18,6 +18,7 @@ function form(overrides: Partial<ModelSettingsForm> = {}): ModelSettingsForm {
     temperature: 1,
     profile: 'standard',
     segmentChars: 320,
+    singleSentence: false,
     glossary: false,
     useContext: false,
     prompt: '',
@@ -29,7 +30,12 @@ describe('model settings payload', () => {
   it('leaves the saved key untouched when the key field is blank', () => {
     const payload = buildConfigUpdate(form())
     expect(payload.cloud).not.toHaveProperty('api_key')
+    expect(payload.single_sentence).toBe(false)
     expect(payload.cloud).toMatchObject({ api_base: 'https://example.test/v1', model_name: 'model-a' })
+  })
+
+  it('persists the single sentence segmentation default', () => {
+    expect(buildConfigUpdate(form({ singleSentence: true })).single_sentence).toBe(true)
   })
 
   it('sends a replacement or explicit removal only when requested', () => {

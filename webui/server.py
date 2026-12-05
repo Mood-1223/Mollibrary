@@ -998,6 +998,8 @@ class TaskManager:
             cfg["temperature"] = float(payload["temperature"])
         cfg["translation_profile"] = payload.get("translation_profile") or "standard"
         cfg["max_segment_chars"] = max(0, int(payload.get("max_segment_chars") or 0))
+        if payload.get("single_sentence") and Path(payload.get("book", "")).suffix.lower() == ".epub":
+            cfg["single_sentence"] = True
         if payload.get("single_translate"):
             cfg["single_translate"] = True
         if payload.get("glossary"):
@@ -2167,6 +2169,7 @@ class StartPayload(BaseModel):
     temperature: Optional[float] = 1.0
     translation_profile: str = "standard"
     max_segment_chars: int = 320
+    single_sentence: bool = False
     single_translate: bool = False
     glossary: bool = False
     glossary_refresh: bool = False

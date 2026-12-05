@@ -14,7 +14,7 @@ import { useTaskStore } from '../stores/task'
 import { formatTimestamp } from '../utils/format'
 
 type ResumeChoice = 'auto' | 'force' | 'fresh'
-type SegmentChoice = '160' | '320' | '640' | 'custom' | 'off'
+type SegmentChoice = '160' | '320' | '640' | 'custom' | 'off' | 'sentence'
 type OrderChoice = 'original_first' | 'translation_first' | 'single'
 type ProfileChoice = 'standard' | 'hymt_fast' | 'hymt_literary'
 
@@ -86,6 +86,7 @@ const modelSummary = computed(() => {
 
 function setSegmentChoice(choice: SegmentChoice): void {
   form.segment_choice = choice
+  if (choice === 'sentence') return
   if (choice === 'off') form.max_segment_chars = 0
   else if (choice !== 'custom') form.max_segment_chars = Number(choice)
   else if (form.max_segment_chars === 0 || [160, 320, 640].includes(form.max_segment_chars)) {
@@ -102,9 +103,10 @@ function applyConfig(value: AppConfig): void {
     form.translation_profile = value.translation_profile as ProfileChoice
   }
   form.max_segment_chars = value.max_segment_chars ?? 320
-  form.segment_choice = [160, 320, 640].includes(form.max_segment_chars)
-    ? String(form.max_segment_chars) as SegmentChoice
-    : form.max_segment_chars > 0 ? 'custom' : 'off'
+  form.segment_choice = value.single_sentence ? 'sentence'
+    : [160, 320, 640].includes(form.max_segment_chars)
+      ? String(form.max_segment_chars) as SegmentChoice
+      : form.max_segment_chars > 0 ? 'custom' : 'off'
   form.order = value.single_translate ? 'single'
     : value.translation_first ? 'translation_first' : 'original_first'
   form.glossary = !!value.glossary
@@ -163,7 +165,14 @@ async function checkLocalHealth(): Promise<void> {
   }
 }
 
-watch(() => form.book, (name) => { void loadMeta(name) })
+watch(() => form.book, (name) => {
+  void loadMeta(name)
+  if (!isEpub.value && form.segment_choice === 'sentence') {
+    form.segment_choice = [160, 320, 640].includes(form.max_segment_chars)
+      ? String(form.max_segment_chars) as SegmentChoice
+      : form.max_segment_chars > 0 ? 'custom' : 'off'
+  }
+})
 watch(() => route.query.book, (name) => {
   if (typeof name === 'string' && books.value.some((book) => book.name === name)) form.book = name
 })
@@ -187,6 +196,7 @@ function buildPayload(): TaskStartPayload {
     temperature: form.temperature,
     profile: form.translation_profile,
     segmentChars: form.max_segment_chars,
+    singleSentence: isEpub.value && form.segment_choice === 'sentence',
     order: form.order,
     glossary: form.glossary,
     useContext: form.use_context,
@@ -333,8 +343,8 @@ function statusTime(value: number | null | undefined): string {
             <div class="space-y-2">
               <label class="block text-sm font-medium text-ink">{{ t('studio.segmentation') }}</label>
               <div class="flex flex-wrap gap-2">
-                <Button v-for="choice in ['160','320','640','custom','off'] as SegmentChoice[]" :key="choice" type="button" size="sm" :variant="form.segment_choice === choice ? 'default' : 'outline'" @click="setSegmentChoice(choice)">
-                  {{ choice === 'off' ? t('studio.segmentOff') : choice === 'custom' ? t('studio.segmentCustom') : `${choice}` }}
+                <Button v-for="choice in ['160','320','640','custom','off','sentence'] as SegmentChoice[]" :key="choice" type="button" size="sm" :variant="form.segment_choice === choice ? 'default' : 'outline'" :disabled="choice === 'sentence' && !isEpub" @click="setSegmentChoice(choice)">
+                  {{ choice === 'sentence' ? t('studio.segmentSentence') : choice === 'off' ? t('studio.segmentOff') : choice === 'custom' ? t('studio.segmentCustom') : `${choice}` }}
                 </Button>
               </div>
               <label v-if="form.segment_choice === 'custom'" class="block max-w-56 space-y-1.5 text-sm text-ink">
@@ -342,6 +352,7 @@ function statusTime(value: number | null | undefined): string {
                 <input v-model.number="form.max_segment_chars" type="number" min="1" max="5000" class="w-full rounded-md border border-line bg-panel px-3 py-2" />
               </label>
               <p class="text-xs text-ink-soft">{{ t('studio.segmentHint') }}</p>
+              <p v-if="form.segment_choice === 'sentence'" class="text-xs text-ink-soft">{{ t('studio.segmentSentenceHint') }}</p>
             </div>
 
             <div class="grid gap-3 sm:grid-cols-2">

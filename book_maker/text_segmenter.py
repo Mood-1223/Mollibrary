@@ -505,24 +505,46 @@ def _split_with_tier(text: str, tier: SegmentTier) -> SplitResult:
     return SplitResult([seg for seg in segments if seg], notes)
 
 
-def split_long_text_verbose(text: str, max_chars: int = 320) -> SplitResult:
+def split_long_text_verbose(
+    text: str, max_chars: int = 320, *, single_sentence: bool = False
+) -> SplitResult:
     """带诊断说明的分段（开发者工具用）。"""
     text = (text or "").strip()
     if not text:
         return SplitResult([])
+    if single_sentence:
+        return SplitResult(split_sentences(text))
     tier = resolve_tier(max_chars)
     if tier is None:
         return SplitResult([text])
     return _split_with_tier(text, tier)
 
 
-def split_long_text(text: str, max_chars: int = 320) -> list[str]:
+def split_sentences(text: str) -> list[str]:
+    """按已有句界识别器拆分，每个返回片段恰好对应一个句子 span。
+
+    不合并相邻短句，也不按长度切开单句；此模式优先保持句子边界，
+    很长的单句仍会作为一个片段交给翻译模型。
+    """
+    text = (text or "").strip()
+    if not text:
+        return []
+    return [text[lo:hi].strip() for lo, hi in _sentence_spans(text)
+            if text[lo:hi].strip()]
+
+
+def split_long_text(
+    text: str, max_chars: int = 320, *, single_sentence: bool = False
+) -> list[str]:
     """把长段落按语义边界切成长度贴近档位目标的分段。
 
     ``max_chars`` 是档位目标长度（160/320/640 对应紧凑/标准/宽松预设），
-    0 表示不分段。结果用 join_segments 拼回后与原文一致（接缝空白归一化）。
+    0 表示不分段。``single_sentence`` 为真时每句独立成段，不合并短句。
+    结果用 join_segments 拼回后与原文一致（接缝空白归一化）。
     """
-    return split_long_text_verbose(text, max_chars).segments
+    return split_long_text_verbose(
+        text, max_chars, single_sentence=single_sentence
+    ).segments
 
 
 # --------------------------------------------------------------------------

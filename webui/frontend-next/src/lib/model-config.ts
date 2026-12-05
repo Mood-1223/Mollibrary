@@ -18,6 +18,7 @@ export interface ModelSettingsForm {
   temperature: number
   profile: 'standard' | 'hymt_fast' | 'hymt_literary'
   segmentChars: number
+  singleSentence: boolean
   glossary: boolean
   useContext: boolean
   prompt: string
@@ -40,6 +41,7 @@ export function buildConfigUpdate(form: ModelSettingsForm): ConfigUpdatePayload 
     temperature: form.temperature,
     translation_profile: form.profile,
     max_segment_chars: Math.min(5000, Math.max(0, Math.trunc(form.segmentChars || 0))),
+    single_sentence: form.singleSentence,
     glossary: form.glossary,
     use_context: form.useContext,
     prompt: form.prompt,

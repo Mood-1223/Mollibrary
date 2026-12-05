@@ -51,6 +51,7 @@ describe('translation task API', () => {
       book: 'fixture.epub', model_source: 'cloud' as const, model_name: '', api_key: '', api_base: '',
       language: 'zh-hans', source_language: 'auto', temperature: 1,
       translation_profile: 'standard' as const, max_segment_chars: 320,
+      single_sentence: false,
       single_translate: false, translation_first: false, glossary: false, glossary_refresh: false,
       use_context: false, prompt: '', translate_tags: 'p', translation_style: '',
       test: false, test_num: 10, proxy: '', only_filelist: '', resume: null,

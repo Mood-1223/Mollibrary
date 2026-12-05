@@ -187,6 +187,7 @@ export interface AppConfig {
   temperature?: number
   translation_profile?: string
   max_segment_chars?: number
+  single_sentence?: boolean
   single_translate?: boolean
   translation_first?: boolean
   glossary?: boolean
@@ -211,6 +212,7 @@ export interface TaskStartPayload {
   temperature: number
   translation_profile: 'standard' | 'hymt_fast' | 'hymt_literary'
   max_segment_chars: number
+  single_sentence: boolean
   single_translate: boolean
   translation_first: boolean
   glossary: boolean
@@ -242,6 +244,7 @@ export interface ConfigUpdatePayload {
   prompt?: string
   translation_profile?: 'standard' | 'hymt_fast' | 'hymt_literary'
   max_segment_chars?: number
+  single_sentence?: boolean
   glossary?: boolean
   use_context?: boolean
   single_translate?: boolean

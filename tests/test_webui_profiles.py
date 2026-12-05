@@ -369,6 +369,29 @@ def test_build_command_never_puts_key_on_command_line(cloud_env, monkeypatch, tm
     assert cfg["source_language"] == "ja" and cfg["api_key"] == CLOUD_KEY
 
 
+def test_build_command_passes_sentence_mode_only_to_epub(cloud_env, monkeypatch, tmp_path):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    monkeypatch.setattr(server, "RUNS_DIR", runs)
+    _, epub_config = server.TaskManager.build_command({
+        "book": "book.epub", "single_sentence": True,
+    }, resume=False)
+    epub_task_config = json.loads(Path(epub_config).read_text(encoding="utf-8"))
+    _, txt_config = server.TaskManager.build_command({
+        "book": "book.txt", "single_sentence": True,
+    }, resume=False)
+
+    assert epub_task_config["single_sentence"] is True
+    assert "single_sentence" not in json.loads(Path(txt_config).read_text(encoding="utf-8"))
+
+
+def test_single_sentence_default_is_saved_and_returned(cloud_env):
+    result = asyncio.run(server.put_config({"single_sentence": True}))
+
+    assert result["single_sentence"] is True
+    assert json.loads(Path(cloud_env).read_text(encoding="utf-8"))["single_sentence"] is True
+
+
 # ---------------------------------------------------------------------------
 # ChatGPTAPI 提示模板：auto 绝不当作语言，明确源语言进入提示
 # ---------------------------------------------------------------------------

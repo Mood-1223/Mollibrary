@@ -15,6 +15,7 @@ function form(overrides: Partial<TranslateFormState> = {}): TranslateFormState {
     temperature: 1,
     profile: 'standard',
     segmentChars: 320,
+    singleSentence: false,
     order: 'original_first',
     glossary: false,
     useContext: false,
@@ -50,6 +51,10 @@ describe('translation task payload', () => {
       translation_profile: 'hymt_fast', test: true, test_num: 4,
       only_filelist: 'OPS/chapter2.xhtml', resume: false,
     })
+  })
+
+  it('sends the per-task single sentence mode', () => {
+    expect(buildTranslatePayload(form({ singleSentence: true })).single_sentence).toBe(true)
   })
 
   it('treats empty or complete chapter selection as all chapters and clamps segment size', () => {
