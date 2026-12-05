@@ -5,6 +5,7 @@ import { BookOpen, RotateCcw, Save, Trash2 } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import EpubReaderPanel from '../components/EpubReaderPanel.vue'
 import {
   cloneLayoutSettings,
   createLayoutPreset,
@@ -228,5 +229,7 @@ function resetDraft(): void {
         </CardContent>
       </Card>
     </div>
+
+    <EpubReaderPanel :settings="draft" />
   </div>
 </template>
