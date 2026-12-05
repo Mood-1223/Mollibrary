@@ -101,6 +101,28 @@ export interface TaskProgressEvent {
   pct: number | null
 }
 
+export type ScheduleQueueTask = Omit<TaskStartPayload, 'api_key' | 'resume'> & {
+  provider?: string
+  api_style?: string
+  context_paragraph_limit?: number
+  accumulated_num?: number
+  exclude_filelist?: string
+}
+
+export interface ScheduleQueueItem extends ScheduleQueueTask {
+  state: 'completed' | 'current' | 'pending'
+}
+
+export interface ScheduleUpdatePayload {
+  enabled?: boolean
+  start?: string
+  end?: string
+  auto_resume?: boolean
+  queue?: ScheduleQueueTask[]
+  /** Legacy single-task binding; queue is preferred. */
+  task?: TaskStartPayload
+}
+
 export interface ScheduleStatus {
   enabled: boolean
   start: string
@@ -116,7 +138,10 @@ export interface ScheduleStatus {
   next_action: string
   next_at: string
   countdown: number
-  timezone: string
+  timezone: { name: string; offset: string; label: string }
+  queue_index: number
+  queue_length: number
+  queue: ScheduleQueueItem[]
   events: string[]
 }
 

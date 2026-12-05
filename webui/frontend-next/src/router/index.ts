@@ -4,6 +4,7 @@ import LibraryView from '../views/LibraryView.vue'
 import BookDetailView from '../views/BookDetailView.vue'
 import TranslationStudioView from '../views/TranslationStudioView.vue'
 import ModelCenterView from '../views/ModelCenterView.vue'
+import ScheduleQueueView from '../views/ScheduleQueueView.vue'
 
 export const router = createRouter({
   history: createWebHistory('/next/'),
@@ -12,6 +13,7 @@ export const router = createRouter({
     { path: '/library', name: 'library', component: LibraryView },
     { path: '/translate', name: 'translation', component: TranslationStudioView },
     { path: '/models', name: 'models', component: ModelCenterView },
+    { path: '/schedule', name: 'schedule', component: ScheduleQueueView },
     { path: '/books/:name', name: 'book-detail', component: BookDetailView, props: true },
     { path: '/:pathMatch(.*)*', redirect: { name: 'dashboard' } },
   ],

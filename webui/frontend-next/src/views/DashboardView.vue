@@ -19,7 +19,7 @@ import { Progress } from '@/components/ui/progress'
 import { api, downloadUrl, type DocTaskStatus, type LocalModelHealth, type OutputRow, type ScheduleStatus, type ServerInfo } from '../api'
 import { errorMessage } from '../stores/library'
 import { useTaskStore } from '../stores/task'
-import { formatIsoTime, formatSize, formatTimestamp } from '../utils/format'
+import { formatServerTime, formatSize, formatTimestamp } from '../utils/format'
 
 const { t } = useI18n()
 const task = useTaskStore()
@@ -248,7 +248,7 @@ function docStateVariant(state: string | null): 'default' | 'secondary' | 'destr
                 {{ t('dashboard.scheduleWindow') }}: {{ schedule.start }} – {{ schedule.end }}
                 <Badge v-if="schedule.in_window" variant="default">{{ t('dashboard.scheduleInWindow') }}</Badge>
               </p>
-              <p class="text-xs text-ink-soft">{{ schedule.next_action }} · {{ formatIsoTime(schedule.next_at) }}</p>
+              <p class="text-xs text-ink-soft">{{ schedule.next_action }} · {{ formatServerTime(schedule.next_at) }} · {{ schedule.timezone.label }}</p>
               <p class="text-xs text-ink-soft">
                 {{ t('dashboard.scheduleBook') }}: {{ schedule.task_book ?? t('dashboard.scheduleNone') }}
               </p>

@@ -277,6 +277,25 @@ def test_schedule_persists_and_reloads(tmp_path, monkeypatch):
     assert data["start"] == "22:30" and data["enabled"] is True
 
 
+def test_legacy_single_task_loads_as_one_item_queue(tmp_path, monkeypatch):
+    path = tmp_path / "schedule.json"
+    path.write_text(json.dumps({
+        "task": {"book": "book.epub", "api_key": "legacy-secret",
+                 "api_base": "https://user:pass@api.example.test/v1"},
+        "completed": False,
+    }), encoding="utf-8")
+    monkeypatch.setattr(server, "SCHEDULE_PATH", path)
+
+    manager = server.ScheduleManager()
+
+    assert manager.queue[0]["book"] == "book.epub"
+    assert "api_key" not in manager.queue[0]
+    assert "user:pass@" not in manager.queue[0]["api_base"]
+    assert manager.queue_index == 0
+    assert manager.task["book"] == "book.epub"
+    assert "legacy-secret" not in json.dumps(manager.status())
+
+
 def test_put_schedule_validates_time_format(tmp_path, monkeypatch):
     make_env(tmp_path, monkeypatch)
     monkeypatch.setattr(server, "SCHEDULER", server.ScheduleManager())
@@ -317,3 +336,152 @@ def test_put_schedule_binds_task_and_resets_completed(tmp_path, monkeypatch):
     assert mgr.revision == revision_before + 1
     # 任务里的 key 与 resume 标志不入档
     assert "api_key" not in mgr.task and "resume" not in mgr.task
+
+
+def test_put_schedule_saves_sanitized_ordered_queue(tmp_path, monkeypatch):
+    make_env(tmp_path, monkeypatch)
+    (tmp_path / "books" / "book2.epub").write_bytes(b"x")
+    mgr = server.ScheduleManager()
+    monkeypatch.setattr(server, "SCHEDULER", mgr)
+
+    status = asyncio.run(server.put_schedule(server.SchedulePayload(queue=[
+        {"book": "book.epub", "api_key": "secret", "proxy": "http://user:pass@proxy.test:8080"},
+        {"book": "book2.epub", "api_key": "secret-2"},
+    ])))
+
+    assert [item["book"] for item in mgr.queue] == ["book.epub", "book2.epub"]
+    assert mgr.queue_index == 0
+    assert status["queue_length"] == 2
+    assert status["queue"][0]["state"] == "current"
+    assert status["queue"][1]["state"] == "pending"
+    assert "secret" not in json.dumps(status)
+    serialized = json.dumps(json.loads((tmp_path / "schedule.json").read_text(encoding="utf-8")))
+    assert "secret" not in serialized
+    assert "user:pass@" not in serialized
+
+
+def test_put_schedule_preserves_completed_books_when_queue_order_changes(tmp_path, monkeypatch):
+    make_env(tmp_path, monkeypatch)
+    books = tmp_path / "books"
+    (books / "book2.epub").write_bytes(b"x")
+    (books / "book3.epub").write_bytes(b"x")
+    mgr = server.ScheduleManager()
+    monkeypatch.setattr(server, "SCHEDULER", mgr)
+    asyncio.run(server.put_schedule(server.SchedulePayload(queue=[
+        {"book": "book.epub"}, {"book": "book2.epub"},
+    ])))
+    mgr.completed_books.add("book.epub")
+    mgr.queue_index = 1
+    mgr.task = mgr.queue[1]
+    mgr.save()
+
+    status = asyncio.run(server.put_schedule(server.SchedulePayload(queue=[
+        {"book": "book2.epub"}, {"book": "book.epub"}, {"book": "book3.epub"},
+    ])))
+
+    assert mgr.queue_index == 0
+    assert [item["state"] for item in status["queue"]] == ["current", "completed", "pending"]
+    assert status["completed"] is False
+
+
+def test_put_schedule_rejects_book_with_existing_bilingual_output(tmp_path, monkeypatch):
+    make_env(tmp_path, monkeypatch)
+    books = tmp_path / "books"
+    (books / "book_bilingual.epub").write_bytes(b"finished")
+    monkeypatch.setattr(server, "SCHEDULER", server.ScheduleManager())
+
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(server.put_schedule(server.SchedulePayload(queue=[{"book": "book.epub"}])))
+
+    assert exc.value.status_code == 409
+
+
+def test_put_schedule_allows_reordering_completed_book_with_existing_output(tmp_path, monkeypatch):
+    make_env(tmp_path, monkeypatch)
+    books = tmp_path / "books"
+    (books / "book_bilingual.epub").write_bytes(b"finished")
+    (books / "book2.epub").write_bytes(b"source")
+    mgr = server.ScheduleManager()
+    monkeypatch.setattr(server, "SCHEDULER", mgr)
+    mgr.queue = [{"book": "book.epub"}, {"book": "book2.epub"}]
+    mgr.completed_books = {"book.epub"}
+    mgr.queue_index = 1
+    mgr.task = mgr.queue[1]
+    mgr.save()
+
+    status = asyncio.run(server.put_schedule(server.SchedulePayload(queue=[
+        {"book": "book2.epub"}, {"book": "book.epub"},
+    ])))
+
+    assert [item["book"] for item in mgr.queue] == ["book2.epub", "book.epub"]
+    assert [item["state"] for item in status["queue"]] == ["current", "completed"]
+
+
+def test_put_schedule_rejects_duplicate_books(tmp_path, monkeypatch):
+    make_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(server, "SCHEDULER", server.ScheduleManager())
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(server.put_schedule(server.SchedulePayload(queue=[
+            {"book": "book.epub"}, {"book": "book.epub"},
+        ])))
+    assert exc.value.status_code == 400
+
+
+def test_put_schedule_queue_cannot_be_replaced_while_scheduled_task_runs(tmp_path, monkeypatch):
+    make_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(server, "SCHEDULER", server.ScheduleManager())
+    server.TASK.state = "running"
+    server.TASK.started_by_scheduler = True
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(server.put_schedule(server.SchedulePayload(queue=[])))
+    assert exc.value.status_code == 409
+
+
+def test_scheduler_advances_queue_after_each_success(tmp_path, monkeypatch):
+    manager = make_env(tmp_path, monkeypatch)
+    (tmp_path / "books" / "book2.epub").write_bytes(b"x")
+    manager.queue = [{"book": "book.epub", "model_source": "cloud"},
+                     {"book": "book2.epub", "model_source": "cloud"}]
+    manager.queue_index = 0
+    manager.task = manager.queue[0]
+    manager.enabled = True
+    set_now(day(23, 0))
+
+    asyncio.run(manager.tick())
+    first = server.TASK.starts[-1]
+    assert first["payload"]["book"] == "book.epub"
+    first["on_complete"]()
+    assert manager.queue_index == 1 and manager.completed is False
+    recovered = server.ScheduleManager()
+    assert recovered.queue_index == 1
+    assert recovered.task["book"] == "book2.epub"
+    assert recovered.completed_books == {"book.epub"}
+
+    server.TASK.state = "completed"
+    asyncio.run(manager.tick())
+    second = server.TASK.starts[-1]
+    assert second["payload"]["book"] == "book2.epub"
+    second["on_complete"]()
+    assert manager.completed is True
+
+
+def test_scheduler_skips_existing_output_without_overwriting_it(tmp_path, monkeypatch):
+    manager = make_env(tmp_path, monkeypatch)
+    books = tmp_path / "books"
+    (books / "book_bilingual.epub").write_bytes(b"keep me")
+    (books / "book2.epub").write_bytes(b"source")
+    manager.queue = [{"book": "book.epub"}, {"book": "book2.epub"}]
+    manager.queue_index = 0
+    manager.task = manager.queue[0]
+    manager.enabled = True
+    set_now(day(23, 0))
+
+    asyncio.run(manager.tick())
+
+    assert manager.completed_books == {"book.epub"}
+    assert manager.queue_index == 1
+    assert (books / "book_bilingual.epub").read_bytes() == b"keep me"
+    assert server.TASK.starts == []
+
+    asyncio.run(manager.tick())
+    assert server.TASK.starts[-1]["payload"]["book"] == "book2.epub"
