@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, UnavailableError, request } from '../src/api/client'
+import { api } from '../src/api'
 import {
   createTaskStream,
   type EventSourceLike,
@@ -36,6 +37,31 @@ describe('API request errors', () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('offline')))
 
     await expect(request('/api/books')).rejects.toBeInstanceOf(UnavailableError)
+  })
+})
+
+describe('translation task API', () => {
+  it('posts the typed task payload to the existing start endpoint', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ state: 'running' }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    const payload = {
+      book: 'fixture.epub', model_source: 'cloud' as const, model_name: '', api_key: '', api_base: '',
+      language: 'zh-hans', source_language: 'auto', temperature: 1,
+      translation_profile: 'standard' as const, max_segment_chars: 320,
+      single_translate: false, translation_first: false, glossary: false, glossary_refresh: false,
+      use_context: false, prompt: '', translate_tags: 'p', translation_style: '',
+      test: false, test_num: 10, proxy: '', only_filelist: '', resume: null,
+    }
+
+    await api.startTask(payload)
+
+    expect(fetchMock).toHaveBeenCalledWith('/api/task/start', expect.objectContaining({
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }))
   })
 })
 

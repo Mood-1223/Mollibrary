@@ -10,6 +10,7 @@ import {
   ExternalLink,
   FolderOpen,
   Loader2,
+  Languages,
   Trash2,
 } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
@@ -177,6 +178,11 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
               <Badge v-else-if="book.bin_done !== null && book.bin_done > 0" variant="secondary">{{ t('library.badgeCheckpoint') }}</Badge>
             </div>
             <div class="flex flex-wrap gap-2 pt-1">
+              <Button variant="default" size="sm" as-child>
+                <RouterLink :to="{ name: 'translation', query: { book: book.name } }" class="flex items-center gap-1.5">
+                  <Languages class="size-3.5" />{{ t('detail.translate') }}
+                </RouterLink>
+              </Button>
               <Button variant="outline" size="sm" as-child>
                 <a :href="downloadUrl('/api/download', { name: book.name })" class="flex items-center gap-1.5">
                   <Download class="size-3.5" />{{ t('common.download') }}

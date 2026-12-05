@@ -1,5 +1,6 @@
 import { del, get, post, uploadFile } from './client'
 import type {
+  AppConfig,
   BookMeta,
   BookRow,
   DeleteBookResult,
@@ -11,6 +12,8 @@ import type {
   OutputRow,
   ScheduleStatus,
   ServerInfo,
+  TaskLogsResult,
+  TaskStartPayload,
   TaskStatus,
   VersionRow,
 } from './types'
@@ -35,6 +38,10 @@ export const api = {
   bookMeta: (name: string) => get<BookMeta>('/api/books/toc', { name }),
 
   taskStatus: () => get<TaskStatus>('/api/task/status'),
+  taskLogs: (limit = 400) => get<TaskLogsResult>('/api/task/logs', { limit }),
+  startTask: (payload: TaskStartPayload) => post<TaskStatus>('/api/task/start', payload),
+  stopTask: () => post<TaskStatus>('/api/task/stop'),
+  config: () => get<AppConfig>('/api/config'),
   localModelHealth: () => get<LocalModelHealth>('/api/local-model/health'),
   schedule: () => get<ScheduleStatus>('/api/schedule'),
   docStatus: () => get<DocTaskStatus>('/api/doc/status'),

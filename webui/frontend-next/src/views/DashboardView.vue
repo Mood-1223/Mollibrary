@@ -7,6 +7,7 @@ import {
   Clock3,
   Cpu,
   FileText,
+  Languages,
   Library as LibraryIcon,
   RefreshCw,
   Upload,
@@ -109,6 +110,11 @@ function docStateVariant(state: string | null): 'default' | 'secondary' | 'destr
         <Button as-child variant="outline">
           <RouterLink to="/library" class="flex items-center gap-1.5">
             <LibraryIcon class="size-4" />{{ t('dashboard.quickLibrary') }}
+          </RouterLink>
+        </Button>
+        <Button as-child variant="outline">
+          <RouterLink to="/translate" class="flex items-center gap-1.5">
+            <Languages class="size-4" />{{ t('dashboard.quickTranslate') }}
           </RouterLink>
         </Button>
       </div>

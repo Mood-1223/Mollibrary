@@ -93,7 +93,7 @@ Phase 2 — 新前端、概览与书库（基础实现进行中）。
 - Phase 2：已建立 Vue 3 + TypeScript + Vite 新前端并接入 `/next/` 并行入口；实现可折叠桌面导航、移动端抽屉、响应布局、中文与英文文案、概览、书库、书籍详情、封面读取 API，以及 API/SSE 客户端与任务状态管理。旧前端仍保留。
   - 实测通过：`npm run typecheck`、`npm test`（Vitest：1 个文件、4 项通过）、`npm run build`；最新折叠导航改动后的 `npm run typecheck` 和 `npm run build` 也通过。后端 `tests/test_webui_books_flow.py` 通过轻量 ASGI app 挂载生产路由，以合成 EPUB 验证 multipart 上传→列表→元数据/目录→封面和缓存、同名及并发同名上传不覆盖、同秒同大小源书更改后缓存失效，**7 passed / 8 warnings**；`tests/test_webui_epub_cover.py tests/test_webui_frontend_next.py` 为 **5 passed / 1 warning**；相关 Python 文件 `py_compile` 与 `git diff --check` 通过。ASGI 测试使用新建 `/tmp` 目录运行，未启动主应用调度器。
   - 尚未验收：390×844、768×1024、1366×768、1920×1080 四种真实浏览器视口；用户界面连接真实运行中的后端后上传并查看详情。临时预览服务可以启动，但 Chrome 在沙箱中因 crashpad 权限退出，Firefox 启动被系统 Snap 限制拦截，应用内浏览器初始化超时；当前不以构建或合成 API 测试代替浏览器验收。
-  - Phase 2 基础改动已本地提交为 `9c861ac`，浏览器视口与真实服务验收仍待完成。工作区核查于 2026-12-05：`git worktree list --porcelain` 仅有本仓库 main 一个工作树；Phase 1 提交 `d78dc29` 已在其后本地落盘。
+  - Phase 2 基础改动已本地提交为 `93c9d14`，浏览器视口与真实服务验收仍待完成。工作区核查于 2026-12-05：`git worktree list --porcelain` 仅有本仓库 main 一个工作树；Phase 1 提交 `d78dc29` 已在其后本地落盘。
 
 ## Phase 1.3 缺口核查
 
@@ -107,6 +107,14 @@ Phase 2 — 新前端、概览与书库（基础实现进行中）。
   因仓库测试书籍和模型密钥不可用。是否增加归一化应先取得可复现的目标语言样本，
   避免误改专名、引用和原文保留内容。
 
+## Phase 3.1 翻译工作台（进行中）
+
+- `webui/frontend-next/` 新增翻译工作台：选择书籍和语言、云端/本地来源、三种现有策略、原译文顺序、智能分段、术语库/上下文、Prompt 与样式、高级代理、断点续译及快速试译（段落数和 EPUB 章节范围）；展示任务状态、进度、停止控制与 SSE 日志。书籍详情和概览已提供入口。
+- 复用现有 `/api/config`、`/api/languages`、`/api/books`、`/api/books/toc`、`/api/local-model/health`、`/api/task/*`。浏览器不读取或回传明文云端密钥；任务请求中的 `api_key`、`api_base`、`model_name` 均为空，由服务端按所选来源解析配置。
+- `.gitignore` 的 `lib/` 规则改为仅匹配仓库根目录 `/lib/`，避免忽略新前端必需的 `src/lib/` 源码。
+- 本次验证：`npm run typecheck` 通过；`npm test` 为 **2 个文件、8 项通过**；`npm run build` 通过（Vite 生成生产包）。尚未通过真实浏览器验证交互/响应式，也未连接运行中的后端执行真实试译或正式翻译；不能以构建与单测替代这些验收。
+- 下一步：完成模型中心、顺序队列与现有定时调度器接入，然后以可用的合成 EPUB 验证后端试译接口；具备真实模型时记录真实试译/续传结果。
+
 ## 阻塞 / 待验收
 
 - Claude Code 委托：前端 scaffold 阶段三次 GLM 调用均以 `error_max_turns` 结束，已知成本
@@ -116,5 +124,7 @@ Phase 2 — 新前端、概览与书库（基础实现进行中）。
   测试及上传保护改动，主控审查后自行运行验收。所有调用使用用户批准的沙箱外权限与
   `--permission-mode acceptEdits`。`cc-delegate` 技能要求的版本化 runner `tools/cc_delegate.py`
   不在此工作区；不重复询问沙箱外授权，也不重试相同的宽泛任务。
+  Phase 3.1 的一次翻译工作台委托以 `error_max_turns` 结束（已知 `$0.776545`），续跑调用
+  240 秒超时且无结构化结果/成本记录；主控审查并补齐现有实现后完成上述前端验证，不重发同一宽泛任务。
 - Kindle 实机试读、EPUBCheck、Calibre AZW3 转换：无设备/依赖未实测，
   待环境具备后按 Phase 4/6 验收，不以浏览器或离线工具冒充实机结果。
