@@ -8,6 +8,7 @@ import sys
 import time
 from copy import copy
 from pathlib import Path
+from urllib.parse import unquote, urldefrag, urlsplit
 
 from bs4 import BeautifulSoup as bs
 from bs4 import Tag
@@ -239,6 +240,9 @@ class EPUBBookLoader(BaseBookLoader):
         self.retranslate = None
         self.exclude_filelist = ""
         self.only_filelist = ""
+        # --only_filelist 试译时实际保留在输出书中的文档集合
+        # （选中章节 + 内部链接依赖），None 表示非 only_filelist 模式
+        self._only_filelist_retained_docs = None
         self.single_translate = single_translate
         self.block_size = -1
         self.batch_use_flag = False
@@ -508,6 +512,167 @@ class EPUBBookLoader(BaseBookLoader):
         new_book.spine = book.spine
         new_book.toc = book.toc
         return new_book
+
+    def _linked_document_names(self, item):
+        """Return in-book document file names referenced by ``item``'s links.
+
+        Only cross-document ``<a>``/``<area>`` hrefs matter (--only_filelist
+        keeps every non-document resource, so images/CSS/fonts need no
+        tracking). The EPUB 3 nav document is excluded: its content is
+        regenerated from the pruned TOC at write time, and following its
+        links would pull the whole book back into the trial output.
+        """
+        if isinstance(item, epub.EpubNav):
+            return set()
+        names = set()
+        try:
+            soup = _parse_xhtml(item.content)
+        except Exception:
+            return names
+        base_dir = posixpath.dirname(item.file_name or "")
+        for tag in soup.find_all(["a", "area"]):
+            href = tag.get("href") or ""
+            path_part = urldefrag(href)[0]
+            if not path_part.strip() or urlsplit(path_part).scheme:
+                continue
+            names.add(
+                posixpath.normpath(posixpath.join(base_dir, unquote(path_part)))
+            )
+        return names
+
+    @staticmethod
+    def _resolve_toc_doc_name(href, doc_items):
+        """Resolve a TOC/guide href to a known document file name, or None."""
+        if not href:
+            return None
+        path_part = urldefrag(str(href))[0]
+        if not path_part.strip() or urlsplit(path_part).scheme:
+            return None
+        path = unquote(path_part)
+        candidates = [posixpath.normpath(path)]
+        if path.startswith("/"):
+            candidates.append(posixpath.normpath(path.lstrip("/")))
+        while candidates[-1].startswith("../"):
+            candidates.append(posixpath.normpath(candidates[-1][3:]))
+        for candidate in candidates:
+            if candidate in doc_items:
+                return candidate
+        return None
+
+    def _toc_entry_doc_name(self, entry, doc_items):
+        if isinstance(entry, (epub.Link, epub.Section)):
+            return self._resolve_toc_doc_name(entry.href, doc_items)
+        file_name = getattr(entry, "file_name", None)
+        return file_name if file_name in doc_items else None
+
+    def _prune_toc_list(self, toc, retained, doc_items):
+        """Keep only entries whose target document is retained.
+
+        A section whose own target was cropped but which still has surviving
+        children is flattened: its children are hoisted one level up. This
+        keeps both nav and NCX generation valid (NCX forbids empty content
+        src), never leaves a TOC link pointing at a dropped document.
+        """
+        kept = []
+        for entry in toc:
+            if isinstance(entry, (list, tuple)):
+                head, children = entry[0], entry[1]
+                kept_children = self._prune_toc_list(children or [], retained, doc_items)
+                if self._toc_entry_doc_name(head, doc_items) in retained:
+                    kept.append((head, kept_children))
+                elif kept_children:
+                    kept.extend(kept_children)
+            elif self._toc_entry_doc_name(entry, doc_items) in retained:
+                kept.append(entry)
+        return kept
+
+    def _prune_new_book_to_only_filelist(self, new_book):
+        """Align spine / TOC(nav+NCX) / manifest with --only_filelist output.
+
+        ``process_item`` already decides which documents get translated and
+        added to ``new_book``; this method fixes the rest of the package:
+        documents linked from selected chapters (footnotes, adjacent
+        chapters, ...) are kept verbatim so no internal link dangles, the
+        EPUB 3 nav document is re-attached (regenerated from the pruned TOC
+        at write time), and spine / toc entries referencing cropped
+        documents are removed. The origin book itself is never mutated.
+        """
+        selected = {f for f in self.only_filelist.split(",") if f}
+        doc_items = {}
+        for item in self.origin_book.get_items_of_type(ITEM_DOCUMENT):
+            doc_items[item.file_name] = item
+        retained = {f for f in selected if f in doc_items}
+        if not retained:
+            # 文件名都不匹配：不做任何裁剪，让产后校验按整书对比如实报错
+            return
+
+        # 内部链接依赖做传递闭包（脚注页、相邻章节等），保证不留断链
+        queue = [doc_items[f] for f in retained]
+        while queue:
+            for name in self._linked_document_names(queue.pop()):
+                if name in doc_items and name not in retained:
+                    retained.add(name)
+                    queue.append(doc_items[name])
+        self._only_filelist_retained_docs = retained
+
+        # 未选中但被引用的依赖文档原样加入新书（不翻译），保证链接可用
+        for name in sorted(retained - selected):
+            new_book.add_item(doc_items[name])
+
+        # EPUB 3 的 nav.xhtml 必须随书保留：往新书挂一份导航副本，原书对象
+        # 保持只读。写盘时 _get_nav 会按裁剪后的 book.toc 重新生成 nav 内容
+        # （item.content 不落盘），所以双语样式链接要挂到副本的 links 上，
+        # 由 _get_nav 渲染进 <head>；样式内容仍经 _ensure_bilingual_styling
+        # 与其他章节保持一致
+        for item in self.origin_book.get_items():
+            if isinstance(item, epub.EpubNav) and item.file_name not in selected:
+                nav_copy = epub.EpubNav(
+                    uid=item.id, file_name=item.file_name, title=item.title
+                )
+                nav_copy.lang = item.lang
+                nav_copy.direction = item.direction
+                nav_copy.content = item.content
+                try:
+                    soup = _parse_xhtml(nav_copy.content)
+                    self._ensure_bilingual_styling(new_book, soup, nav_copy)
+                    nav_copy.content = soup.encode()
+                except Exception:
+                    pass
+                # 仅当双语样式确实进了新书（默认双语模式）才在 nav <head>
+                # 里引用它，避免遗留模式/解析失败时留下悬空样式链接
+                if any(
+                    getattr(i, "file_name", None) == BILINGUAL_CSS_FILE_NAME
+                    for i in new_book.get_items()
+                ):
+                    nav_copy.links.append(
+                        {
+                            "href": posixpath.relpath(
+                                BILINGUAL_CSS_FILE_NAME,
+                                posixpath.dirname(item.file_name or ""),
+                            ),
+                            "type": "text/css",
+                            "rel": "stylesheet",
+                        }
+                    )
+                new_book.add_item(nav_copy)
+                break
+
+        # spine：只保留选中章节，保持原有顺序与 linear 属性
+        kept_spine = []
+        for entry in new_book.spine:
+            idref = entry[0] if isinstance(entry, tuple) else entry
+            target = self.origin_book.get_item_with_id(idref)
+            if target is not None and getattr(target, "file_name", None) in selected:
+                kept_spine.append(entry)
+        new_book.spine = kept_spine
+
+        # toc（nav 与 NCX 的共同来源）与 guide：删掉指向被裁文档的条目
+        new_book.toc = self._prune_toc_list(new_book.toc, retained, doc_items)
+        new_book.guide = [
+            g
+            for g in new_book.guide
+            if self._resolve_toc_doc_name(g.get("href"), doc_items) in retained
+        ]
 
     @staticmethod
     def _is_already_translated(p):
@@ -1093,6 +1258,8 @@ class EPUBBookLoader(BaseBookLoader):
             self.translate_model.set_glossary(terms)
         self.batch_init_then_wait()
         new_book = self._make_new_book(self.origin_book)
+        if self.only_filelist:
+            self._prune_new_book_to_only_filelist(new_book)
         all_items = list(self.origin_book.get_items())
         trans_taglist = self.translate_tags.split(",")
         all_p_length = sum(
@@ -1169,6 +1336,7 @@ class EPUBBookLoader(BaseBookLoader):
                         source_epub_path=self.epub_name,
                         single_translate=self.single_translate,
                         translation_style=self.translation_style,
+                        keep_only_docs=self._only_filelist_retained_docs,
                     )
                     self.last_validation_report = report
                     print(report.summary())
