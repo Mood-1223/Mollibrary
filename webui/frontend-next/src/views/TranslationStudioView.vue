@@ -1,0 +1,486 @@
+<script setup lang="ts">
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
+import { useI18n } from 'vue-i18n'
+import { BookOpen, Languages, Play, Square, Wifi, WifiOff } from 'lucide-vue-next'
+import { Button } from '@/components/ui/button'
+import { Badge } from '@/components/ui/badge'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Progress } from '@/components/ui/progress'
+import { api, type AppConfig, type BookMeta, type BookRow, type LanguageRow, type LocalModelHealth, type TaskStartPayload } from '../api'
+import { buildOnlyFilelist, buildTranslatePayload } from '../lib/translate-payload'
+import { errorMessage } from '../stores/library'
+import { useTaskStore } from '../stores/task'
+import { formatTimestamp } from '../utils/format'
+
+type ResumeChoice = 'auto' | 'force' | 'fresh'
+type SegmentChoice = '160' | '320' | '640' | 'custom' | 'off'
+type OrderChoice = 'original_first' | 'translation_first' | 'single'
+type ProfileChoice = 'standard' | 'hymt_fast' | 'hymt_literary'
+
+const route = useRoute()
+const { t } = useI18n()
+const task = useTaskStore()
+
+const books = ref<BookRow[]>([])
+const languages = ref<LanguageRow[]>([])
+const config = ref<AppConfig | null>(null)
+const localHealth = ref<LocalModelHealth | null>(null)
+const localHealthLoading = ref(false)
+const meta = ref<BookMeta | null>(null)
+const metaError = ref<string | null>(null)
+const loading = ref(true)
+const busy = ref(false)
+const pageError = ref<string | null>(null)
+const selectedChapters = ref<string[]>([])
+let metaRequest = 0
+
+const form = reactive({
+  book: '',
+  model_source: 'cloud' as 'cloud' | 'local',
+  language: 'zh-hans',
+  source_language: 'auto',
+  temperature: 1,
+  translation_profile: 'standard' as ProfileChoice,
+  max_segment_chars: 320,
+  segment_choice: '320' as SegmentChoice,
+  order: 'original_first' as OrderChoice,
+  glossary: false,
+  use_context: false,
+  translate_tags: 'p',
+  translation_style: '',
+  prompt: '',
+  proxy: '',
+  trial: false,
+  test_num: 10,
+  resume: 'auto' as ResumeChoice,
+})
+
+const selectedBook = computed(() => books.value.find((book) => book.name === form.book) ?? null)
+const isEpub = computed(() => selectedBook.value?.type.toLowerCase() === 'epub')
+const running = computed(() => ['running', 'stopping'].includes(task.status?.state ?? ''))
+const taskPct = computed(() => {
+  if (task.status?.state === 'completed') return 100
+  if (task.status?.pct !== null && task.status?.pct !== undefined) return task.status.pct
+  const total = task.status?.total ?? 0
+  return total > 0 ? Math.min(100, (task.status?.done ?? 0) / total * 100) : 0
+})
+const stateLabel = computed(() => {
+  const keys: Record<string, string> = {
+    idle: 'studio.taskIdle', running: 'studio.taskRunning', stopping: 'studio.taskStopping',
+    completed: 'studio.taskCompleted', failed: 'studio.taskFailed',
+  }
+  const state = task.status?.state ?? 'idle'
+  return t(keys[state] ?? 'common.unavailable')
+})
+const startDisabled = computed(() =>
+  loading.value || busy.value || running.value || localHealthLoading.value || !form.book ||
+  (form.model_source === 'local' && (!localHealth.value?.available || !localHealth.value?.healthy)),
+)
+const modelSummary = computed(() => {
+  if (form.model_source === 'local') {
+    return localHealth.value?.model_name || config.value?.local?.model_name || '—'
+  }
+  return config.value?.cloud?.model_name || t('studio.defaultModel')
+})
+
+function setSegmentChoice(choice: SegmentChoice): void {
+  form.segment_choice = choice
+  if (choice === 'off') form.max_segment_chars = 0
+  else if (choice !== 'custom') form.max_segment_chars = Number(choice)
+  else if (form.max_segment_chars === 0 || [160, 320, 640].includes(form.max_segment_chars)) {
+    form.max_segment_chars = 480
+  }
+}
+
+function applyConfig(value: AppConfig): void {
+  form.model_source = value.model_source === 'local' ? 'local' : 'cloud'
+  form.language = value.language || 'zh-hans'
+  form.source_language = value.source_language || 'auto'
+  if (value.temperature != null) form.temperature = value.temperature
+  if (value.translation_profile && ['standard', 'hymt_fast', 'hymt_literary'].includes(value.translation_profile)) {
+    form.translation_profile = value.translation_profile as ProfileChoice
+  }
+  form.max_segment_chars = value.max_segment_chars ?? 320
+  form.segment_choice = [160, 320, 640].includes(form.max_segment_chars)
+    ? String(form.max_segment_chars) as SegmentChoice
+    : form.max_segment_chars > 0 ? 'custom' : 'off'
+  form.order = value.single_translate ? 'single'
+    : value.translation_first ? 'translation_first' : 'original_first'
+  form.glossary = !!value.glossary
+  form.use_context = !!value.use_context
+  form.translate_tags = value.translate_tags || 'p'
+  form.prompt = value.prompt || ''
+  form.translation_style = value.translation_style || ''
+}
+
+async function loadData(): Promise<void> {
+  loading.value = true
+  pageError.value = null
+  const [bookResult, languageResult, configResult] = await Promise.allSettled([
+    api.listBooks(), api.languages(), api.config(),
+  ])
+  if (bookResult.status === 'fulfilled') books.value = bookResult.value
+  else pageError.value = errorMessage(bookResult.reason)
+  if (languageResult.status === 'fulfilled') languages.value = languageResult.value
+  else if (!pageError.value) pageError.value = errorMessage(languageResult.reason)
+  if (configResult.status === 'fulfilled') {
+    config.value = configResult.value
+    applyConfig(configResult.value)
+  } else if (!pageError.value) pageError.value = errorMessage(configResult.reason)
+
+  const routeBook = typeof route.query.book === 'string' ? route.query.book : ''
+  form.book = books.value.some((book) => book.name === routeBook)
+    ? routeBook
+    : books.value.some((book) => book.name === form.book) ? form.book : (books.value[0]?.name ?? '')
+  loading.value = false
+  if (form.book) await loadMeta(form.book)
+  if (form.model_source === 'local') await checkLocalHealth()
+}
+
+async function loadMeta(bookName: string): Promise<void> {
+  const requestId = ++metaRequest
+  meta.value = null
+  metaError.value = null
+  selectedChapters.value = []
+  if (!bookName || !books.value.some((book) => book.name === bookName && book.type.toLowerCase() === 'epub')) return
+  try {
+    const result = await api.bookMeta(bookName)
+    if (requestId === metaRequest) meta.value = result
+  } catch (err) {
+    if (requestId === metaRequest) metaError.value = errorMessage(err)
+  }
+}
+
+async function checkLocalHealth(): Promise<void> {
+  localHealthLoading.value = true
+  try {
+    localHealth.value = await api.localModelHealth()
+  } catch (err) {
+    localHealth.value = { available: false, healthy: false, probe: 'error', models: [], hint: errorMessage(err) }
+  } finally {
+    localHealthLoading.value = false
+  }
+}
+
+watch(() => form.book, (name) => { void loadMeta(name) })
+watch(() => route.query.book, (name) => {
+  if (typeof name === 'string' && books.value.some((book) => book.name === name)) form.book = name
+})
+watch(() => form.model_source, (source) => {
+  if (source === 'local') void checkLocalHealth()
+  if (source === 'cloud' && form.translation_profile !== 'standard') form.translation_profile = 'standard'
+})
+
+onMounted(loadData)
+task.useStreamLifetime()
+
+function buildPayload(): TaskStartPayload {
+  const onlyFilelist = form.trial && isEpub.value
+    ? buildOnlyFilelist(selectedChapters.value, meta.value?.chapters.length ?? 0)
+    : ''
+  return buildTranslatePayload({
+    book: form.book,
+    modelSource: form.model_source,
+    language: form.language,
+    sourceLanguage: form.source_language,
+    temperature: form.temperature,
+    profile: form.translation_profile,
+    segmentChars: form.max_segment_chars,
+    order: form.order,
+    glossary: form.glossary,
+    useContext: form.use_context,
+    translateTags: form.translate_tags,
+    translationStyle: form.translation_style,
+    prompt: form.prompt,
+    proxy: form.proxy,
+    trial: form.trial,
+    trialNum: form.test_num,
+    resume: form.resume === 'auto' ? null : form.resume === 'force',
+    onlyFilelist,
+  })
+}
+
+async function startTask(): Promise<void> {
+  if (!form.book || startDisabled.value) return
+  busy.value = true
+  pageError.value = null
+  task.clearLogs()
+  try {
+    const status = await api.startTask(buildPayload())
+    task.status = status
+    await task.hydrateLogs()
+  } catch (err) {
+    pageError.value = errorMessage(err)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function stopTask(): Promise<void> {
+  if (!running.value || busy.value) return
+  busy.value = true
+  pageError.value = null
+  try {
+    task.status = await api.stopTask()
+    await task.refreshOnce()
+  } catch (err) {
+    pageError.value = errorMessage(err)
+  } finally {
+    busy.value = false
+  }
+}
+
+function statusTime(value: number | null | undefined): string {
+  return value ? formatTimestamp(value) : '—'
+}
+</script>
+
+<template>
+  <div class="mx-auto max-w-6xl space-y-5">
+    <header>
+      <h2 class="text-lg font-semibold text-ink">{{ t('studio.title') }}</h2>
+      <p class="text-sm text-ink-soft">{{ t('studio.subtitle') }}</p>
+    </header>
+
+    <div v-if="pageError" class="rounded-lg border border-danger/40 bg-danger/10 px-4 py-3 text-sm text-danger" role="alert">
+      {{ pageError }}
+    </div>
+
+    <div class="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1.35fr)_minmax(280px,0.9fr)]">
+      <div class="min-w-0 space-y-4">
+        <Card>
+          <CardHeader>
+            <CardTitle class="flex items-center gap-2 text-base"><BookOpen class="size-4 text-pine" />{{ t('studio.bookAndModel') }}</CardTitle>
+            <CardDescription>{{ t('studio.bookAndModelHint') }}</CardDescription>
+          </CardHeader>
+          <CardContent class="space-y-4">
+            <label class="block space-y-1.5 text-sm font-medium text-ink">
+              <span>{{ t('studio.book') }}</span>
+              <select v-model="form.book" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm" :disabled="loading || books.length === 0">
+                <option value="" disabled>{{ books.length ? t('studio.chooseBook') : t('studio.noBooks') }}</option>
+                <option v-for="book in books" :key="book.name" :value="book.name">{{ book.name }}</option>
+              </select>
+            </label>
+            <p v-if="!books.length && !loading" class="text-sm text-ink-soft">
+              {{ t('studio.noBooks') }} · <RouterLink to="/library" class="text-pine hover:underline">{{ t('studio.openLibrary') }}</RouterLink>
+            </p>
+
+            <fieldset class="space-y-2">
+              <legend class="text-sm font-medium text-ink">{{ t('studio.modelSource') }}</legend>
+              <div class="flex flex-wrap gap-2">
+                <Button type="button" size="sm" :variant="form.model_source === 'cloud' ? 'default' : 'outline'" @click="form.model_source = 'cloud'">{{ t('studio.cloud') }}</Button>
+                <Button type="button" size="sm" :variant="form.model_source === 'local' ? 'default' : 'outline'" @click="form.model_source = 'local'">{{ t('studio.local') }}</Button>
+              </div>
+              <div v-if="form.model_source === 'cloud'" class="rounded-md border border-line bg-panel-soft px-3 py-2 text-xs text-ink-soft">
+                <p>{{ t('studio.model') }}: <span class="text-ink">{{ modelSummary }}</span></p>
+                <p>{{ t(config?.cloud?.api_key_set ? 'studio.cloudKeyReady' : 'studio.cloudKeyMissing') }}</p>
+                <p v-if="config?.cloud?.api_base" class="break-all">{{ config.cloud.api_base }}</p>
+              </div>
+              <div v-else class="rounded-md border border-line bg-panel-soft px-3 py-2 text-xs text-ink-soft" role="status">
+                <p class="flex items-center gap-1.5">
+                  <Badge :tone="localHealth?.healthy ? 'green' : 'amber'">{{ localHealth?.healthy ? t('studio.localReady') : t('studio.localUnavailable') }}</Badge>
+                  <span>{{ modelSummary }}</span>
+                </p>
+                <p v-if="localHealthLoading" class="mt-1">{{ t('studio.checkingLocal') }}</p>
+                <p v-else-if="localHealth?.hint" class="mt-1">{{ localHealth.hint }}</p>
+              </div>
+            </fieldset>
+
+            <div class="grid gap-3 sm:grid-cols-2">
+              <label class="block space-y-1.5 text-sm font-medium text-ink">
+                <span>{{ t('studio.sourceLanguage') }}</span>
+                <select v-model="form.source_language" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm">
+                  <option value="auto">{{ t('studio.autoLanguage') }}</option>
+                  <option v-for="lang in languages" :key="`source-${lang.code}`" :value="lang.code">{{ lang.code }} · {{ lang.name }}</option>
+                </select>
+              </label>
+              <label class="block space-y-1.5 text-sm font-medium text-ink">
+                <span>{{ t('studio.targetLanguage') }}</span>
+                <select v-model="form.language" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm">
+                  <option v-for="lang in languages" :key="`target-${lang.code}`" :value="lang.code">{{ lang.code }} · {{ lang.name }}</option>
+                </select>
+              </label>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle class="flex items-center gap-2 text-base"><Languages class="size-4 text-pine" />{{ t('studio.translationOptions') }}</CardTitle>
+          </CardHeader>
+          <CardContent class="space-y-4">
+            <div class="grid gap-3 sm:grid-cols-2">
+              <label class="block space-y-1.5 text-sm font-medium text-ink">
+                <span>{{ t('studio.profile') }}</span>
+                <select v-model="form.translation_profile" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm">
+                  <option value="standard">{{ t('studio.profileStandard') }}</option>
+                  <option v-if="form.model_source === 'local'" value="hymt_fast">{{ t('studio.profileFast') }}</option>
+                  <option v-if="form.model_source === 'local'" value="hymt_literary">{{ t('studio.profileLiterary') }}</option>
+                </select>
+                <span v-if="form.model_source === 'local'" class="block text-xs font-normal text-ink-soft">{{ t('studio.localProfilesHint') }}</span>
+              </label>
+              <label class="block space-y-1.5 text-sm font-medium text-ink">
+                <span>{{ t('studio.order') }}</span>
+                <select v-model="form.order" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm">
+                  <option value="original_first">{{ t('studio.originalFirst') }}</option>
+                  <option value="translation_first">{{ t('studio.translationFirst') }}</option>
+                  <option value="single">{{ t('studio.onlyTranslation') }}</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="space-y-2">
+              <label class="block text-sm font-medium text-ink">{{ t('studio.segmentation') }}</label>
+              <div class="flex flex-wrap gap-2">
+                <Button v-for="choice in ['160','320','640','custom','off'] as SegmentChoice[]" :key="choice" type="button" size="sm" :variant="form.segment_choice === choice ? 'default' : 'outline'" @click="setSegmentChoice(choice)">
+                  {{ choice === 'off' ? t('studio.segmentOff') : choice === 'custom' ? t('studio.segmentCustom') : `${choice}` }}
+                </Button>
+              </div>
+              <label v-if="form.segment_choice === 'custom'" class="block max-w-56 space-y-1.5 text-sm text-ink">
+                <span>{{ t('studio.segmentLength') }}</span>
+                <input v-model.number="form.max_segment_chars" type="number" min="1" max="5000" class="w-full rounded-md border border-line bg-panel px-3 py-2" />
+              </label>
+              <p class="text-xs text-ink-soft">{{ t('studio.segmentHint') }}</p>
+            </div>
+
+            <div class="grid gap-3 sm:grid-cols-2">
+              <label class="block space-y-1.5 text-sm text-ink">
+                <span>{{ t('studio.temperature') }} · {{ form.temperature.toFixed(1) }}</span>
+                <input v-model.number="form.temperature" type="range" min="0" max="2" step="0.1" class="w-full accent-pine" />
+              </label>
+              <label class="block space-y-1.5 text-sm font-medium text-ink">
+                <span>{{ t('studio.translateTags') }}</span>
+                <input v-model="form.translate_tags" type="text" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm" placeholder="p,blockquote" />
+              </label>
+            </div>
+
+            <div class="flex flex-wrap gap-x-6 gap-y-3 text-sm text-ink">
+              <label class="inline-flex items-center gap-2"><input v-model="form.glossary" type="checkbox" class="accent-pine" />{{ t('studio.glossary') }}</label>
+              <label class="inline-flex items-center gap-2"><input v-model="form.use_context" type="checkbox" class="accent-pine" />{{ t('studio.context') }}</label>
+            </div>
+            <p class="-mt-2 text-xs text-ink-soft">{{ t('studio.glossaryHint') }}</p>
+
+            <details class="rounded-md border border-line px-3 py-2">
+              <summary class="cursor-pointer text-sm font-medium text-ink">{{ t('studio.advanced') }}</summary>
+              <div class="mt-3 space-y-3">
+                <label class="block space-y-1.5 text-sm font-medium text-ink">
+                  <span>{{ t('studio.translationStyle') }}</span>
+                  <input v-model="form.translation_style" type="text" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm" placeholder="color:#808080;font-style:italic" />
+                </label>
+                <label class="block space-y-1.5 text-sm font-medium text-ink">
+                  <span>{{ t('studio.proxy') }}</span>
+                  <input v-model="form.proxy" type="url" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm" placeholder="http://127.0.0.1:7890" />
+                </label>
+                <label class="block space-y-1.5 text-sm font-medium text-ink">
+                  <span>{{ t('studio.prompt') }}</span>
+                  <textarea v-model="form.prompt" rows="4" class="w-full rounded-md border border-line bg-panel px-3 py-2 font-mono text-xs" placeholder="{text} · {language}" />
+                </label>
+                <p class="text-xs text-ink-soft">{{ t('studio.promptHint') }}</p>
+              </div>
+            </details>
+          </CardContent>
+        </Card>
+      </div>
+
+      <div class="min-w-0 space-y-4">
+        <Card>
+          <CardHeader>
+            <CardTitle class="text-base">{{ t('studio.startControl') }}</CardTitle>
+            <CardDescription>{{ t('studio.startHint') }}</CardDescription>
+          </CardHeader>
+          <CardContent class="space-y-4">
+            <label class="block space-y-1.5 text-sm font-medium text-ink">
+              <span>{{ t('studio.resume') }}</span>
+              <select v-model="form.resume" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm">
+                <option value="auto">{{ t('studio.resumeAuto') }}</option>
+                <option value="force">{{ t('studio.resumeForce') }}</option>
+                <option value="fresh">{{ t('studio.resumeFresh') }}</option>
+              </select>
+            </label>
+
+            <label class="flex items-start gap-2 rounded-md border border-line p-3 text-sm text-ink">
+              <input v-model="form.trial" type="checkbox" class="mt-0.5 accent-pine" />
+              <span><b>{{ t('studio.trial') }}</b><span class="mt-0.5 block text-xs font-normal text-ink-soft">{{ t('studio.trialHint') }}</span></span>
+            </label>
+            <template v-if="form.trial">
+              <label class="block max-w-56 space-y-1.5 text-sm font-medium text-ink">
+                <span>{{ t('studio.trialParagraphs') }}</span>
+                <input v-model.number="form.test_num" type="number" min="1" class="w-full rounded-md border border-line bg-panel px-3 py-2" />
+              </label>
+              <label v-if="isEpub && meta?.chapters.length" class="block space-y-1.5 text-sm font-medium text-ink">
+                <span>{{ t('studio.trialChapters') }}</span>
+                <select v-model="selectedChapters" multiple size="5" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm" :aria-label="t('studio.trialChapters')">
+                  <option v-for="chapter in meta.chapters" :key="chapter.file_name" :value="chapter.file_name">{{ chapter.title || chapter.file_name }}</option>
+                </select>
+                <span class="block text-xs font-normal text-ink-soft">{{ t('studio.chapterSelectionHint') }}</span>
+              </label>
+              <p v-if="isEpub && metaError" class="text-xs text-warn">{{ t('studio.metaError') }}: {{ metaError }}</p>
+              <p class="text-xs text-ink-soft">{{ t('studio.trialOutputHint') }}</p>
+            </template>
+
+            <div class="rounded-md bg-panel-soft p-3 text-xs text-ink-soft">
+              <p>{{ t('studio.model') }}: <span class="text-ink">{{ modelSummary }}</span></p>
+              <p>{{ t('studio.languagePair') }}: {{ form.source_language === 'auto' ? t('studio.autoLanguage') : form.source_language }} → {{ form.language }}</p>
+              <p>{{ t('studio.output') }}: {{ form.trial ? t('studio.previewOutput') : t('studio.fullOutput') }}</p>
+            </div>
+
+            <div class="flex flex-wrap gap-2">
+              <Button class="flex-1" :disabled="startDisabled" @click="void startTask()">
+                <Play class="size-4" />{{ busy ? t('studio.starting') : t('studio.start') }}
+              </Button>
+              <Button variant="outline" :disabled="!running || busy" @click="void stopTask()">
+                <Square class="size-4" />{{ t('studio.stop') }}
+              </Button>
+            </div>
+            <p v-if="form.model_source === 'local' && !localHealth?.healthy" class="text-xs text-warn">
+              {{ localHealth?.hint || t('studio.localUnavailable') }}
+            </p>
+            <p v-if="!form.book" class="text-center text-xs text-ink-soft">
+              {{ t('studio.chooseBook') }} · <RouterLink to="/library" class="text-pine hover:underline">{{ t('studio.openLibrary') }}</RouterLink>
+            </p>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle class="flex items-center justify-between gap-2 text-base">
+              <span>{{ t('studio.taskStatus') }}</span>
+              <Badge :variant="running ? 'default' : task.status?.state === 'failed' ? 'destructive' : 'secondary'">{{ stateLabel }}</Badge>
+            </CardTitle>
+            <CardDescription class="flex items-center gap-1.5">
+              <Wifi v-if="task.connected" class="size-3.5" aria-hidden="true" />
+              <WifiOff v-else class="size-3.5" aria-hidden="true" />
+              {{ task.connected ? t('studio.streamConnected') : t('studio.streamDisconnected') }}
+            </CardDescription>
+          </CardHeader>
+          <CardContent class="space-y-3 text-sm">
+            <div class="flex items-center justify-between text-xs text-ink-soft"><span>{{ t('studio.progress') }}</span><span>{{ Math.round(taskPct) }}%</span></div>
+            <Progress :model-value="taskPct" aria-label="Task progress" />
+            <div class="grid grid-cols-2 gap-2 text-xs">
+              <p>{{ t('studio.done') }}: {{ task.status?.done ?? 0 }} / {{ task.status?.total ?? '—' }}</p>
+              <p>{{ t('studio.speed') }}: {{ task.status?.speed != null ? `${task.status.speed} ${t('studio.speedUnit')}` : '—' }}</p>
+              <p>{{ t('studio.eta') }}: {{ task.status?.eta || '—' }}</p>
+              <p>{{ t('studio.startedAt') }}: {{ statusTime(task.status?.started_at) }}</p>
+            </div>
+            <p v-if="task.status?.error_summary" class="rounded-md border border-danger/30 bg-danger/10 p-2 text-xs text-danger" role="alert">
+              {{ task.status.error_summary }}
+            </p>
+          </CardContent>
+        </Card>
+      </div>
+    </div>
+
+    <Card>
+      <CardHeader>
+        <CardTitle class="text-base">{{ t('studio.logs') }}</CardTitle>
+      </CardHeader>
+      <CardContent>
+        <div v-if="task.logs.length" class="max-h-72 overflow-auto rounded-md bg-ink p-3 font-mono text-xs leading-relaxed text-paper" role="log" aria-live="polite">
+          <p v-for="(line, index) in task.logs.slice(-100)" :key="`${index}-${line}`" class="whitespace-pre-wrap break-words">{{ line }}</p>
+        </div>
+        <p v-else class="text-sm text-ink-soft">{{ t('studio.logsEmpty') }}</p>
+      </CardContent>
+    </Card>
+  </div>
+</template>

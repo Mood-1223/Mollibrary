@@ -15,6 +15,7 @@ const sidebarCollapsed = ref(false)
 const navItems = [
   { name: 'dashboard', to: '/', icon: LayoutDashboard, labelKey: 'shell.navDashboard' },
   { name: 'library', to: '/library', icon: Library, labelKey: 'shell.navLibrary' },
+  { name: 'translation', to: '/translate', icon: Languages, labelKey: 'shell.navTranslation' },
 ] as const
 
 watch(

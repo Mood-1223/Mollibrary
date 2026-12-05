@@ -78,13 +78,13 @@ export interface TaskStatus {
   pid: number | null
   book: string | null
   resume_used: boolean
-  started_at: string | null
-  finished_at: string | null
+  started_at: number | null
+  finished_at: number | null
   done: number
-  total: number
+  total: number | null
   pct: number | null
   rate: number | null
-  speed: string | null
+  speed: number | null
   eta: string | null
   exit_code: number | null
   started_by_scheduler: boolean
@@ -128,6 +128,81 @@ export interface LocalModelHealth {
   hint: string
   api_base?: string
   model_name?: string
+}
+
+export interface CloudConfig {
+  api_base: string
+  model_name: string
+  api_key: string
+  api_key_set: boolean
+  api_style: string
+}
+
+export interface LocalModelState {
+  available: boolean
+  active: boolean
+  api_base: string
+  model_name: string
+  device_label: string
+  verified_at: string
+  healthy: boolean | null
+  probe: string
+}
+
+/** GET /api/config：平铺设置 + cloud/local 摘要；api_key 恒为掩码，不得展示。 */
+export interface AppConfig {
+  cloud: CloudConfig
+  local: LocalModelState
+  model_source: 'cloud' | 'local'
+  api_key: string
+  api_key_set: boolean
+  api_style: string
+  language?: string
+  source_language?: string
+  temperature?: number
+  translation_profile?: string
+  max_segment_chars?: number
+  single_translate?: boolean
+  translation_first?: boolean
+  glossary?: boolean
+  use_context?: boolean
+  translate_tags?: string
+  translation_style?: string
+  prompt?: string
+  proxy?: string
+}
+
+/** POST /api/task/start 请求体：与后端 StartPayload 一一对应。
+ * 云端模式 api_key/api_base/model_name 传空，由服务端回落已保存配置；
+ * 本地模式同样传空，服务端按实时本地状态解析。绝不透传掩码密钥。 */
+export interface TaskStartPayload {
+  book: string
+  model_source: 'cloud' | 'local'
+  model_name: string
+  api_key: string
+  api_base: string
+  language: string
+  source_language: string
+  temperature: number
+  translation_profile: 'standard' | 'hymt_fast' | 'hymt_literary'
+  max_segment_chars: number
+  single_translate: boolean
+  translation_first: boolean
+  glossary: boolean
+  glossary_refresh: boolean
+  use_context: boolean
+  prompt: string
+  translate_tags: string
+  translation_style: string
+  test: boolean
+  test_num: number
+  proxy: string
+  only_filelist: string
+  resume: boolean | null
+}
+
+export interface TaskLogsResult {
+  lines: string[]
 }
 
 export interface DocTaskStatus {
