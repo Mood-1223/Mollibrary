@@ -205,6 +205,64 @@ export interface TaskLogsResult {
   lines: string[]
 }
 
+export interface ConfigUpdatePayload {
+  model_source?: 'cloud' | 'local'
+  cloud?: {
+    api_base?: string
+    model_name?: string
+    api_key?: string
+    api_style?: 'auto' | 'openai' | 'anthropic'
+  }
+  temperature?: number
+  prompt?: string
+  translation_profile?: 'standard' | 'hymt_fast' | 'hymt_literary'
+  max_segment_chars?: number
+  glossary?: boolean
+  use_context?: boolean
+  single_translate?: boolean
+  translation_first?: boolean
+  translate_tags?: string
+  translation_style?: string
+}
+
+export interface ModelsFetchResult {
+  ok: boolean
+  models?: string[]
+  error?: string
+  warnings?: string[]
+}
+
+export interface ModelVerificationResult {
+  ok: boolean
+  model_list_ok: boolean | null
+  translate_ok: boolean
+  model_source: 'cloud' | 'local'
+  api_style: 'openai' | 'anthropic'
+  model_name: string
+  api_base: string
+  language: string
+  language_code: string
+  source_text: string
+  result_text: string | null
+  ms: number
+  warnings: string[]
+  stages: {
+    models: { ok: boolean; ms: number; count: number | null; models: string[]; error: string | null }
+    translate: { ok: boolean; ms: number; text: string | null; error: string | null }
+  }
+}
+
+export interface ModelVerificationPayload {
+  model_source: 'cloud' | 'local'
+  api_key: string
+  api_base: string
+  model_name: string
+  api_style: '' | 'openai' | 'anthropic'
+  translation_profile: 'standard' | 'hymt_fast' | 'hymt_literary'
+  language: string
+  source_language: string
+}
+
 export interface DocTaskStatus {
   state: string | null
   doc_id: string | null

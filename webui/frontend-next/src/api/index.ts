@@ -1,13 +1,17 @@
-import { del, get, post, uploadFile } from './client'
+import { del, get, post, put, uploadFile } from './client'
 import type {
   AppConfig,
   BookMeta,
   BookRow,
+  ConfigUpdatePayload,
   DeleteBookResult,
   DocTaskStatus,
   ExportResult,
   LanguageRow,
   LocalModelHealth,
+  ModelVerificationPayload,
+  ModelVerificationResult,
+  ModelsFetchResult,
   OutputLocation,
   OutputRow,
   ScheduleStatus,
@@ -42,7 +46,12 @@ export const api = {
   startTask: (payload: TaskStartPayload) => post<TaskStatus>('/api/task/start', payload),
   stopTask: () => post<TaskStatus>('/api/task/stop'),
   config: () => get<AppConfig>('/api/config'),
+  saveConfig: (payload: ConfigUpdatePayload) => put<AppConfig>('/api/config', payload),
   localModelHealth: () => get<LocalModelHealth>('/api/local-model/health'),
+  fetchModels: (api_base: string, api_key: string, api_style: '' | 'openai' | 'anthropic') =>
+    post<ModelsFetchResult>('/api/models/fetch', { api_base, api_key, api_style }),
+  verifyModel: (payload: ModelVerificationPayload) =>
+    post<ModelVerificationResult>('/api/model/verify', payload),
   schedule: () => get<ScheduleStatus>('/api/schedule'),
   docStatus: () => get<DocTaskStatus>('/api/doc/status'),
 

@@ -65,6 +65,31 @@ describe('translation task API', () => {
   })
 })
 
+describe('model settings API', () => {
+  it('uses the existing settings, model-list, and verification endpoints', async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ ok: true, models: [] }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await api.saveConfig({ model_source: 'cloud', cloud: { api_base: 'https://example.test/v1' } })
+    await api.fetchModels('https://example.test/v1', '****masked', 'openai')
+    await api.verifyModel({
+      model_source: 'local', api_key: '', api_base: '', model_name: '', api_style: '',
+      translation_profile: 'standard', language: 'zh-hans', source_language: 'auto',
+    })
+
+    expect(fetchMock.mock.calls.map(([url, init]) => [url, (init as RequestInit).method])).toEqual([
+      ['/api/config', 'PUT'],
+      ['/api/models/fetch', 'POST'],
+      ['/api/model/verify', 'POST'],
+    ])
+    expect(JSON.parse(fetchMock.mock.calls[1]![1]!.body as string)).toMatchObject({ api_key: '****masked' })
+    expect(JSON.parse(fetchMock.mock.calls[2]![1]!.body as string)).toMatchObject({ model_source: 'local', api_key: '' })
+  })
+})
+
 class FakeEventSource implements EventSourceLike {
   static instances: FakeEventSource[] = []
   readonly listeners = new Map<string, (event: MessageEvent) => void>()

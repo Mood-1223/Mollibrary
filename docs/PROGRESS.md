@@ -113,7 +113,14 @@ Phase 2 — 新前端、概览与书库（基础实现进行中）。
 - 复用现有 `/api/config`、`/api/languages`、`/api/books`、`/api/books/toc`、`/api/local-model/health`、`/api/task/*`。浏览器不读取或回传明文云端密钥；任务请求中的 `api_key`、`api_base`、`model_name` 均为空，由服务端按所选来源解析配置。
 - `.gitignore` 的 `lib/` 规则改为仅匹配仓库根目录 `/lib/`，避免忽略新前端必需的 `src/lib/` 源码。
 - 本次验证：`npm run typecheck` 通过；`npm test` 为 **2 个文件、8 项通过**；`npm run build` 通过（Vite 生成生产包）。尚未通过真实浏览器验证交互/响应式，也未连接运行中的后端执行真实试译或正式翻译；不能以构建与单测替代这些验收。
-- 下一步：完成模型中心、顺序队列与现有定时调度器接入，然后以可用的合成 EPUB 验证后端试译接口；具备真实模型时记录真实试译/续传结果。
+- 翻译工作台的下一步验收仍是浏览器交互、后端真实试译、正式翻译与续传；模型中心初版另见 Phase 3.2。
+
+## Phase 3.2 模型中心（进行中）
+
+- 新增 `/models` 云端/本地设置页，复用 `/api/config`、`/api/local-model/health`、`/api/models/fetch` 与 `/api/model/verify`。支持云端 API Base、协议和模型名称、保存/显式删除云端密钥、本地健康状态与启动命令，以及共享翻译默认策略、分段长度、温度、术语库、上下文和 Prompt。
+- 读取配置时密钥始终为空输入框；只显示“已保存”状态。仅在用户键入替换密钥或勾选删除时写入 `api_key`；浏览器请求复用服务端掩码标记来调用云端模型列表，不读取明文已存密钥。本地验证请求不带云端凭据。自动协议按 API Base 路径推导，避免旧存储覆盖用户当前选择。
+- 本次验证：`npm run typecheck` 通过；`npm test` 为 **3 个文件、14 项通过**；`npm run build` 通过；翻译键审计无缺项。模型/配置后端契约套件 `tests/test_webui_profiles.py tests/test_webui_api_style.py tests/test_webui_server_endpoints.py tests/test_webui_proxy_logging.py` 在隔离 `/tmp` 路径和假客户端下 **137 passed / 15 warnings**；`git diff --check` 通过。未连接真实运行中的服务，也未调用云端/本地模型或浏览器验证页面交互。
+- 下一步：接入顺序队列与现有定时调度器，再用合成 EPUB 验证工作台的试译接口；真实模型/续传验收仍待可用配置。
 
 ## 阻塞 / 待验收
 
