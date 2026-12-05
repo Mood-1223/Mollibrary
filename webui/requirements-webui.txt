@@ -3,5 +3,6 @@
 fastapi>=0.110
 uvicorn>=0.29
 python-multipart>=0.0.9
+psutil>=5.9
 # SOCKS 系统代理支持（httpx 的 socks5 传输需要；缺失时代理请求会降级直连）
 socksio>=1.0

@@ -1,6 +1,7 @@
 import { del, get, post, put, uploadFile } from './client'
 import type {
   AppConfig,
+  CacheInventory,
   BookMeta,
   BookRow,
   ConfigUpdatePayload,
@@ -9,6 +10,7 @@ import type {
   ExportResult,
   LanguageRow,
   LocalModelHealth,
+  LogLinesResult,
   ModelVerificationPayload,
   ModelVerificationResult,
   ModelsFetchResult,
@@ -17,16 +19,29 @@ import type {
   ScheduleStatus,
   ScheduleUpdatePayload,
   ServerInfo,
+  SystemMetrics,
   TaskLogsResult,
   TaskStartPayload,
   TaskStatus,
   VersionRow,
 } from './types'
+import type { LayoutSettings } from '../lib/layout-presets'
 
 export { ApiError, UnavailableError, downloadUrl } from './client'
 export * from './types'
-export { createTaskStream } from './sse'
+export { createTaskStream, createDocumentStream } from './sse'
 export type { TaskStreamHandle, TaskStreamHandlers } from './sse'
+export { documentApi } from './documents'
+export type {
+  DocumentBlock,
+  DocumentOutput,
+  DocumentPage,
+  DocumentPageBlocks,
+  DocumentReviewPages,
+  DocumentRow,
+  DocumentStartPayload,
+  DocumentTaskStatus,
+} from './documents'
 
 export function coverUrl(name: string): string {
   return `/api/books/cover?name=${encodeURIComponent(name)}`
@@ -55,14 +70,27 @@ export const api = {
     post<ModelVerificationResult>('/api/model/verify', payload),
   schedule: () => get<ScheduleStatus>('/api/schedule'),
   saveSchedule: (payload: ScheduleUpdatePayload) => put<ScheduleStatus>('/api/schedule', payload),
+  cache: () => get<CacheInventory>('/api/cache'),
+  clearCache: (params: { name?: string; all?: boolean }) =>
+    del<CacheInventory>('/api/cache', { name: params.name, all: params.all ? 1 : undefined }),
+  revealDirectory: (directory: 'books' | 'runs' | 'documents') =>
+    post<{ ok: boolean; directory: string; path: string }>('/api/directories/reveal', { directory }),
   docStatus: () => get<DocTaskStatus>('/api/doc/status'),
+  systemMetrics: () => get<SystemMetrics>('/api/system/metrics'),
+  serverLogs: (limit = 300) => get<LogLinesResult>('/api/server/logs', { limit }),
+  localModelLogs: (limit = 300) => get<LogLinesResult>('/api/local-model/logs', { limit }),
 
   outputs: () => get<OutputRow[]>('/api/outputs'),
   versions: (book: string) => get<{ versions: VersionRow[] }>('/api/versions', { book }),
   exportOutput: (name: string, format: string) =>
     post<ExportResult>('/api/outputs/export', { name, format }),
+  exportLayout: (name: string, settings: LayoutSettings) =>
+    post<ExportResult>('/api/outputs/layout', { name, settings }),
   outputLocation: (name: string) =>
     get<OutputLocation>('/api/outputs/location', { kind: 'translation', name }),
-  revealOutput: (name: string) =>
-    post<{ ok: boolean }>('/api/outputs/reveal', { kind: 'translation', name }),
+  docOutputLocation: (doc_id: string, fmt: string) =>
+    get<OutputLocation>('/api/outputs/location', { kind: 'doc', doc_id, fmt }),
+  revealOutput: (nameOrPayload: string | { kind: 'translation' | 'doc'; name?: string; doc_id?: string; fmt?: string }) =>
+    post<{ ok: boolean }>('/api/outputs/reveal', typeof nameOrPayload === 'string'
+      ? { kind: 'translation', name: nameOrPayload } : nameOrPayload),
 }

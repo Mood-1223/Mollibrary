@@ -483,6 +483,60 @@ def test_reveal_disabled_in_container(books, monkeypatch):
     assert e.value.status_code == 403
 
 
+def test_reveal_directory_opens_only_allowlisted_fixed_path(tmp_path, desktop, monkeypatch):
+    target = tmp_path / "books"
+    target.mkdir()
+    monkeypatch.setattr(server, "BOOKS_DIR", target)
+    recorded = {}
+
+    def fake_popen(args, **kw):
+        recorded["args"] = args
+        recorded["kw"] = kw
+        return types.SimpleNamespace(pid=1)
+
+    monkeypatch.setattr(server.subprocess, "Popen", fake_popen)
+    result = asyncio.run(server.reveal_directory(
+        server.DirectoryRevealPayload(directory="books"), FakeRequest()))
+
+    assert result == {"ok": True, "directory": "books", "path": str(target)}
+    assert recorded["args"] == ["/stub/xdg-open", str(target)]
+    assert recorded["kw"].get("shell") in (None, False)
+
+
+def test_reveal_directory_rejects_unknown_path_and_remote_client(tmp_path, desktop, monkeypatch):
+    target = tmp_path / "books"
+    target.mkdir()
+    monkeypatch.setattr(server, "BOOKS_DIR", target)
+
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(server.reveal_directory(
+            server.DirectoryRevealPayload(directory="../../etc"), FakeRequest()))
+    assert e.value.status_code == 400
+
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(server.reveal_directory(
+            server.DirectoryRevealPayload(directory="books"), FakeRequest(host="192.168.1.8")))
+    assert e.value.status_code == 403
+
+
+def test_reveal_directory_rejects_foreign_origin_and_disabled_local_open(tmp_path, desktop, monkeypatch):
+    target = tmp_path / "books"
+    target.mkdir()
+    monkeypatch.setattr(server, "BOOKS_DIR", target)
+
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(server.reveal_directory(
+            server.DirectoryRevealPayload(directory="books"),
+            FakeRequest(origin="http://evil.example")))
+    assert e.value.status_code == 403
+
+    monkeypatch.setenv(server.LOCAL_OPEN_ENV, "0")
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(server.reveal_directory(
+            server.DirectoryRevealPayload(directory="books"), FakeRequest()))
+    assert e.value.status_code == 403
+
+
 # ---------------------------------------------------------------------------
 # 成品命名口径：_bilingual / _bilingual_temp / _bilingual_preview 才算成品
 # ---------------------------------------------------------------------------
@@ -493,6 +547,11 @@ def test_translation_output_accepts_all_editions(books):
         (books / name).write_bytes(b"x")
         r = asyncio.run(server.outputs_location(kind="translation", name=name))
         assert r["ok"] and r["name"] == name
+
+    layout_name = "book_bilingual_layout_a1b2c3d4e5f6.epub"
+    (books / layout_name).write_bytes(b"layout")
+    r = asyncio.run(server.outputs_location(kind="translation", name=layout_name))
+    assert r["ok"] and r["name"] == layout_name
 
     # 大写扩展名按小写口径接受
     (books / "upper_bilingual.EPUB").write_bytes(b"x")

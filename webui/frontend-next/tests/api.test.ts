@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, UnavailableError, request } from '../src/api/client'
 import { api } from '../src/api'
+import { documentApi } from '../src/api/documents'
+import { ORIGINAL_DEFAULT_PRESET } from '../src/lib/layout-presets'
 import {
   createTaskStream,
+  createDocumentStream,
   type EventSourceLike,
   type TaskStreamHandlers,
 } from '../src/api/sse'
@@ -38,6 +41,19 @@ describe('API request errors', () => {
 
     await expect(request('/api/books')).rejects.toBeInstanceOf(UnavailableError)
   })
+
+  it('rejects an HTML SPA fallback even when the server returns HTTP 200', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('<!doctype html><html></html>', {
+      status: 200,
+      headers: { 'Content-Type': 'text/html; charset=utf-8' },
+    })))
+
+    await expect(request('/api/system/metrics')).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 200,
+      message: 'API endpoint returned HTML instead of JSON.',
+    })
+  })
 })
 
 describe('translation task API', () => {
@@ -66,6 +82,31 @@ describe('translation task API', () => {
   })
 })
 
+describe('document processing API', () => {
+  it('keeps document processing actions on their independent API paths', async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ state: 'running' }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    const task = { doc_id: 'doc-123', formats: ['epub'], processing_profile: 'auto' }
+
+    await documentApi.start(task)
+    await documentApi.stop('doc-123')
+    await documentApi.resume('doc-123')
+    await documentApi.saveCorrections('doc-123', [{ page_number: 0, block_id: 'p0b0', text: 'corrected' }])
+
+    expect(fetchMock.mock.calls.map(([url, init]) => [url, (init as RequestInit).method])).toEqual([
+      ['/api/doc/start', 'POST'],
+      ['/api/doc/stop?id=doc-123', 'POST'],
+      ['/api/doc/resume?id=doc-123', 'POST'],
+      ['/api/doc/corrections', 'POST'],
+    ])
+    expect(JSON.parse(fetchMock.mock.calls[0]![1]!.body as string)).toEqual(task)
+    expect(JSON.parse(fetchMock.mock.calls[3]![1]!.body as string)).toMatchObject({ doc_id: 'doc-123' })
+  })
+})
+
 describe('model settings API', () => {
   it('uses the existing settings, model-list, and verification endpoints', async () => {
     const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ ok: true, models: [] }), {
@@ -90,6 +131,26 @@ describe('model settings API', () => {
     ])
     expect(JSON.parse(fetchMock.mock.calls[1]![1]!.body as string)).toMatchObject({ api_key: '****masked' })
     expect(JSON.parse(fetchMock.mock.calls[2]![1]!.body as string)).toMatchObject({ model_source: 'local', api_key: '' })
+  })
+})
+
+describe('layout export API', () => {
+  it('posts the selected EPUB and shared layout settings', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      ok: true, name: 'book_bilingual_layout_a1b2c3d4e5f6.epub',
+    }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    const settings = ORIGINAL_DEFAULT_PRESET.settings
+
+    await api.exportLayout('book_bilingual.epub', settings)
+
+    expect(fetchMock).toHaveBeenCalledWith('/api/outputs/layout', expect.objectContaining({
+      method: 'POST',
+      body: JSON.stringify({ name: 'book_bilingual.epub', settings }),
+    }))
   })
 })
 
@@ -154,5 +215,24 @@ describe('task event stream', () => {
     stream.close()
     await vi.advanceTimersByTimeAsync(1000)
     expect(FakeEventSource.instances).toHaveLength(1)
+  })
+})
+
+describe('document event stream', () => {
+  afterEach(() => {
+    FakeEventSource.instances = []
+  })
+
+  it('uses the independent stream and hydrates the document task snapshot', () => {
+    const states: unknown[] = []
+    const stream = createDocumentStream({ onStatus: (state) => states.push(state) }, FakeEventSource)
+    const source = FakeEventSource.instances[0]!
+
+    expect(source.url).toBe('/api/doc/stream')
+    source.emit('hello', { state: 'awaiting_review', doc_id: 'doc-123' })
+    expect(states).toEqual([{ state: 'awaiting_review', doc_id: 'doc-123' }])
+
+    stream.close()
+    expect(source.closed).toBe(true)
   })
 })

@@ -82,8 +82,12 @@ function flash(kind: 'ok' | 'fail', text: string): void {
 }
 
 const exportable = computed(
-  () => (bookOutputs.value ?? []).filter((o) => o.canonical && !o.temp && !o.preview),
+  () => (bookOutputs.value ?? []).filter((o) => (o.canonical || o.layout) && !o.temp && !o.preview),
 )
+
+function canConvertOutput(output: OutputRow): boolean {
+  return !output.temp && !output.preview && (output.canonical || output.layout)
+}
 
 async function exportOutput(o: OutputRow, fmt: string): Promise<void> {
   actionBusy.value = true
@@ -105,11 +109,13 @@ async function exportOutput(o: OutputRow, fmt: string): Promise<void> {
 async function openFolder(): Promise<void> {
   actionBusy.value = true
   try {
-    const loc = await api.outputLocation(props.name)
+    const outputName = exportable.value[0]?.name
+    if (!outputName) return
+    const loc = await api.outputLocation(outputName)
     if (!loc.local_open) {
       flash('fail', t('detail.localOpenDisabled'))
     } else {
-      await api.revealOutput(props.name)
+      await api.revealOutput(outputName)
       flash('ok', t('detail.revealOk'))
     }
   } catch (err) {
@@ -263,6 +269,7 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
               <Badge v-if="o.canonical">{{ t('detail.badgeCanonical') }}</Badge>
               <Badge v-if="o.temp" variant="secondary">{{ t('detail.badgeTemp') }}</Badge>
               <Badge v-if="o.preview" variant="outline">{{ t('detail.badgePreview') }}</Badge>
+              <Badge v-if="o.layout" variant="secondary">{{ t('detail.badgeLayout') }}</Badge>
               <a
                 :href="downloadUrl('/api/download', { name: o.name })"
                 class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-pine hover:bg-accent-soft"
@@ -274,8 +281,8 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
                 :key="fmt"
                 variant="ghost"
                 size="xs"
-                :disabled="actionBusy || !o.canonical"
-                :title="o.canonical ? t('detail.exportAs', { fmt }) : t('detail.exportOnlyCanonical')"
+                :disabled="actionBusy || !canConvertOutput(o)"
+                :title="canConvertOutput(o) ? t('detail.exportAs', { fmt }) : t('detail.exportOnlyCanonical')"
                 @click="void exportOutput(o, fmt)"
               >
                 <ExternalLink class="size-3" />{{ fmt.toUpperCase() }}

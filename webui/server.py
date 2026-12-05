@@ -82,8 +82,10 @@ from book_maker.utils import (  # noqa: E402
     safe_httpx_kwargs,
     safe_proxy_desc,
 )
+from book_maker.layout_export import LayoutExportError, export_layout_epub  # noqa: E402
 from webui.routers.epub_cover import epub_cover_bytes  # noqa: E402
 from webui.routers.frontend_next import register_frontend_next  # noqa: E402
+from webui.routers.system_monitor import router as system_monitor_router  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # 持久化日志：webui/logs/server.log（轮转），运行时排错用，绝不写 dist/缓存目录
@@ -91,6 +93,7 @@ from webui.routers.frontend_next import register_frontend_next  # noqa: E402
 
 LOG_DIR = Path(os.environ.get("BBM_WEBUI_LOG_DIR", HERE / "logs"))
 LOG_FILE = LOG_DIR / "server.log"
+SERVER_LOG_TAIL_MAX_BYTES = 256 * 1024  # /api/server/logs 只读末尾有界字节，禁止整文件 read_text()
 LOG = logging.getLogger("webui")
 
 
@@ -809,9 +812,10 @@ def local_open_state() -> dict:
 def _translation_output_path(name: str) -> Path:
     """翻译成品定位：只认书库内 _bilingual* 命名模式的真实文件，不接受任意路径。"""
     p = safe_book_path(name)
-    if (not p.stem.endswith(("_bilingual", "_bilingual_temp", "_bilingual_preview"))
+    output_stem = _strip_layout_tails(p.stem)
+    if (not output_stem.endswith(("_bilingual", "_bilingual_temp", "_bilingual_preview"))
             or p.suffix.lower().lstrip(".") not in SUPPORTED_EXT):
-        raise HTTPException(400, "只支持定位译文成品（*_bilingual.* / *_bilingual_temp.* / *_bilingual_preview.*）")
+        raise HTTPException(400, "只支持定位双语成品及其排版版本")
     if not p.is_file():
         raise HTTPException(404, "成品文件不存在")
     return p.resolve()
@@ -867,14 +871,16 @@ def _resolve_output(kind: str, name: Optional[str],
 
 
 def _open_folder(path: Path) -> None:
-    """在本机打开文件所在文件夹（Windows/macOS 尽量选中该文件）。
+    """在本机打开文件所在文件夹，或直接打开固定目录。
     固定 argv、不经过 shell，只使用解析后的可信路径。"""
     opener = _folder_opener()
     if opener is None:
         raise HTTPException(500, "系统里没有可用的文件夹打开器")
     path = path.resolve()
     try:
-        if IS_WINDOWS:
+        if path.is_dir():
+            args = [opener, str(path)]
+        elif IS_WINDOWS:
             args = [opener, "/select,", str(path)]
         elif sys.platform == "darwin":
             args = [opener, "-R", str(path)]
@@ -1770,13 +1776,16 @@ async def _unhandled_exception(request: Request, exc: Exception) -> JSONResponse
 
 @app.get("/api/info")
 async def info() -> dict:
+    open_state = local_open_state()
     return {
         "version": "1.0.0", "books_dir": str(BOOKS_DIR),
+        "runs_dir": str(RUNS_DIR),
         "providers": PROVIDERS,
         "python": sys.version.split()[0],
         "time": now_str(),
         "timezone": server_timezone(),
-        "local_open": local_open_state()["enabled"],
+        "local_open": open_state["enabled"],
+        "local_open_reason": open_state["reason"],
         "calibre": dict(_calibre_probe()),
     }
 
@@ -1795,13 +1804,24 @@ async def languages() -> list[dict]:
 @app.get("/api/server/logs")
 async def server_logs(limit: int = 200) -> dict:
     """返回持久化服务日志（webui/logs/server.log）的尾部，供运行时排错。
-    日志由服务端统一脱敏（密钥/代理凭据），此处不透传任何请求参数。"""
+    只 seek 读取末尾 SERVER_LOG_TAIL_MAX_BYTES 字节（O(1) 内存，与 local_llm
+    的 log_tail 同一纪律）；日志由服务端统一脱敏（密钥/代理凭据），此处不透传
+    任何请求参数。"""
     limit = max(1, min(int(limit), 1000))
     try:
-        text = LOG_FILE.read_text(encoding="utf-8", errors="replace")
+        with LOG_FILE.open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            start_pos = max(0, size - SERVER_LOG_TAIL_MAX_BYTES)
+            f.seek(start_pos)
+            text = f.read().decode("utf-8", errors="replace")
     except OSError:
         return {"file": str(LOG_FILE), "exists": False, "lines": []}
-    return {"file": str(LOG_FILE), "exists": True, "lines": text.splitlines()[-limit:]}
+    lines = text.splitlines()
+    if start_pos > 0 and lines:
+        # 末尾窗口边界切在行中间时，丢弃可能被截断的第一行半截内容
+        lines = lines[1:]
+    return {"file": str(LOG_FILE), "exists": True, "lines": lines[-limit:]}
 
 
 # ---------------- 书库 ----------------
@@ -2232,6 +2252,9 @@ async def task_status() -> dict:
 
 @app.get("/api/task/logs")
 async def task_logs(limit: int = 300) -> dict:
+    # deque 本身有界（maxlen），这里只需把 limit 夹到正数区间，防负数切片
+    # 从队列头部误取内容；行文本已在 push_log 处统一脱敏。
+    limit = max(1, min(int(limit), 1000))
     return {"lines": list(TASK.logs)[-limit:]}
 
 
@@ -2832,6 +2855,13 @@ async def fetch_models(p: FetchModelsPayload) -> dict:
 # ---------------- 成品 / 导出 / 版本 ----------------
 
 _BILINGUAL_TAIL = re.compile(r"_bilingual(_temp|_preview)?$")
+_LAYOUT_TAIL = re.compile(r"_layout_[0-9a-f]{12}$")
+
+
+def _strip_layout_tails(stem: str) -> str:
+    while _LAYOUT_TAIL.search(stem):
+        stem = _LAYOUT_TAIL.sub("", stem)
+    return stem
 
 
 def _runs_output_map() -> dict[str, str]:
@@ -2850,10 +2880,13 @@ async def outputs() -> list[dict]:
     run_map = _runs_output_map()
     rows = []
     for p in BOOKS_DIR.iterdir():
-        if p.is_file() and p.stem.endswith(("_bilingual", "_bilingual_temp", "_bilingual_preview")):
-            temp = p.stem.endswith("_bilingual_temp")
-            preview = p.stem.endswith("_bilingual_preview")
-            src_stem = _BILINGUAL_TAIL.sub("", p.stem)
+        layout = bool(_LAYOUT_TAIL.search(p.stem))
+        classified_stem = _strip_layout_tails(p.stem) if layout else p.stem
+        if p.is_file() and classified_stem.endswith(
+                ("_bilingual", "_bilingual_temp", "_bilingual_preview")):
+            temp = classified_stem.endswith("_bilingual_temp")
+            preview = classified_stem.endswith("_bilingual_preview")
+            src_stem = _BILINGUAL_TAIL.sub("", classified_stem)
             # 源书显示名：书库里存在的同 stem 源文件优先（epub/txt/srt 任一）；
             # 源书已删除时按输出扩展名回落。转换产物（如 *_bilingual.pdf）据此归到 epub 源书。
             src_name, src_ext = None, p.suffix.lower()
@@ -2864,12 +2897,14 @@ async def outputs() -> list[dict]:
                     break
             if src_name is None:
                 src_name = f"{src_stem}{src_ext}"
-            canonical = (not temp and not preview and p.stem.endswith("_bilingual")
+            canonical = (not layout and not temp and not preview
+                         and classified_stem.endswith("_bilingual")
                          and p.suffix.lower() == src_ext)
             rows.append({"name": p.name, "size": p.stat().st_size,
                          "mtime": p.stat().st_mtime,
                          "temp": temp,
                          "preview": preview,
+                         "layout": layout,
                          "book": src_name,
                          "format": p.suffix.lower().lstrip("."),
                          "canonical": canonical,
@@ -2886,6 +2921,11 @@ EXPORT_FORMATS = ("pdf", "mobi", "azw3", "epub", "txt")
 class ExportPayload(BaseModel):
     name: str
     format: str
+
+
+class LayoutExportPayload(BaseModel):
+    name: str
+    settings: dict[str, Any]
 
 
 def _export_fail(error: str, cause: str, status: int = 200,
@@ -2907,8 +2947,11 @@ async def outputs_export(p: ExportPayload) -> JSONResponse:
     src = safe_book_path(p.name)
     if not src.is_file():
         return _export_fail("成品文件不存在", "unsupported_conversion", 404)
-    if not src.stem.endswith("_bilingual"):
-        return _export_fail("只支持导出双语正本（*_bilingual.*）；temp/preview 文件不可转换",
+    is_layout = bool(_LAYOUT_TAIL.search(src.stem))
+    base_stem = _strip_layout_tails(src.stem) if is_layout else src.stem
+    if not (base_stem.endswith("_bilingual")
+            or (is_layout and base_stem.endswith("_bilingual_preview"))):
+        return _export_fail("只支持导出双语正本或排版版本；temp/preview 文件不可转换",
                             "unsupported_conversion", 400)
     src_fmt = src.suffix.lower().lstrip(".")
     if fmt == src_fmt:
@@ -2963,6 +3006,40 @@ async def outputs_export(p: ExportPayload) -> JSONResponse:
         "duration_ms": int((time.time() - started) * 1000)})
 
 
+@app.post("/api/outputs/layout")
+async def outputs_layout(p: LayoutExportPayload) -> JSONResponse:
+    """Create a validated immutable layout sibling from a bilingual EPUB."""
+    src = safe_book_path(p.name)
+    if not src.is_file():
+        return _export_fail("成品文件不存在", "source_unavailable", 404)
+    source_stem = _strip_layout_tails(src.stem)
+    if src.suffix.lower() != ".epub" or not source_stem.endswith(
+            ("_bilingual", "_bilingual_preview")):
+        return _export_fail("排版来源必须是书库内双语 EPUB 成品", "source_unavailable", 400)
+
+    loop = asyncio.get_running_loop()
+    try:
+        result = await loop.run_in_executor(
+            None, lambda: export_layout_epub(src, BOOKS_DIR, p.settings))
+    except LayoutExportError as exc:
+        status = {
+            "source_unavailable": 404,
+            "source_changed": 409,
+            "invalid_layout": 400,
+            "unknown_layout": 422,
+            "input_validation_failed": 422,
+            "validation_failed": 422,
+        }.get(exc.cause, 400)
+        return JSONResponse(status_code=status, content={
+            "ok": False, "error": str(exc), "cause": exc.cause,
+            "issues": exc.issues,
+        })
+    except Exception as exc:  # noqa: BLE001 - keep the API response structured
+        LOG.exception("layout export failed name=%s", src.name)
+        return _export_fail(f"排版导出失败：{exc}", "layout_failed", 500)
+    return JSONResponse(content={"ok": True, **result})
+
+
 # ---------------- 版本快照 ----------------
 
 @app.get("/api/versions")
@@ -2993,6 +3070,40 @@ async def version_download(version_id: str) -> FileResponse:
 
 
 # ---------------- 成品位置（复制目录 / 本机打开） ----------------
+
+class DirectoryRevealPayload(BaseModel):
+    directory: str  # books | runs | documents
+
+
+def _known_directory_paths() -> dict[str, Path]:
+    """Only expose fixed server-managed directories; never accept a client path."""
+    paths = {"books": BOOKS_DIR, "runs": RUNS_DIR}
+    if doc_router is not None:
+        try:
+            from document_processing.config import DocConfig
+            paths["documents"] = Path(DocConfig().resolved_doc_root())
+        except Exception:  # noqa: BLE001 - optional subsystem may not initialize
+            pass
+    return {key: path.expanduser().resolve() for key, path in paths.items()}
+
+
+@app.post("/api/directories/reveal")
+async def reveal_directory(p: DirectoryRevealPayload, request: Request) -> dict:
+    """Open one allowlisted local folder. Remote clients and arbitrary paths are refused."""
+    path = _known_directory_paths().get(str(p.directory or ""))
+    if path is None:
+        raise HTTPException(400, "未知目录；只支持书库、运行数据和文档库")
+    if not path.is_dir():
+        raise HTTPException(404, "目录尚不存在")
+    state = local_open_state()
+    if not state["enabled"]:
+        raise HTTPException(403, state["reason"] or "本机打开已禁用")
+    if (request.client is None or request.client.host not in LOOPBACK_HOSTS
+            or request.url.hostname not in LOOPBACK_HOSTS
+            or request.headers.get("origin") not in (None, str(request.base_url).rstrip("/"))):
+        raise HTTPException(403, "只能从本机 WebUI 打开服务器目录")
+    _open_folder(path)
+    return {"ok": True, "directory": p.directory, "path": str(path)}
 
 class RevealPayload(BaseModel):
     kind: str = "translation"  # translation | doc
@@ -3115,6 +3226,9 @@ if doc_router is not None:
     #   （``@app.get("/{full_path:path}``)）之前，否则 /api/doc/* 会被 catch-all 吞掉、
     #   返回 index.html 而不是 JSON。
     app.include_router(doc_router)
+
+# Read-only host metrics and bounded local-model log tail for the system console.
+app.include_router(system_monitor_router)
 
 
 @app.on_event("startup")

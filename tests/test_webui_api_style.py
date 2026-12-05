@@ -732,6 +732,8 @@ def test_info_includes_calibre(monkeypatch):
     monkeypatch.setattr(server, "_calibre_probe", lambda: {"available": True, "version": "7.16"})
     out = asyncio.run(server.info())
     assert out["calibre"] == {"available": True, "version": "7.16"}
+    assert out["runs_dir"] == str(server.RUNS_DIR)
+    assert out["local_open_reason"] == server.local_open_state()["reason"]
 
 
 def test_calibre_probe_missing_binary(monkeypatch):

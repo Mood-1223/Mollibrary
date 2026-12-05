@@ -12,6 +12,12 @@ export interface TaskStreamHandle {
   close: () => void
 }
 
+export interface DocumentStreamHandlers {
+  onStatus: (status: import('./documents').DocumentTaskStatus) => void
+  onLog?: (event: Record<string, unknown>) => void
+  onOpen?: () => void
+}
+
 type EventSourceCtor = new (url: string) => EventSourceLike
 
 export interface EventSourceLike {
@@ -77,6 +83,58 @@ export function createTaskStream(
 
   connect()
 
+  return {
+    close() {
+      closed = true
+      if (timer !== null) clearTimeout(timer)
+      es?.close()
+      es = null
+    },
+  }
+}
+
+/** /api/doc/stream is independent from translation progress and carries the document task snapshot. */
+export function createDocumentStream(
+  handlers: DocumentStreamHandlers,
+  eventSourceImpl?: EventSourceCtor,
+): TaskStreamHandle {
+  const ES: EventSourceCtor = eventSourceImpl ?? (globalThis.EventSource as EventSourceCtor)
+  let es: EventSourceLike | null = null
+  let closed = false
+  let attempt = 0
+  let timer: ReturnType<typeof setTimeout> | null = null
+  const backoff = [1000, 2000, 4000, 8000, 15000]
+
+  function parse(ev: MessageEvent): Record<string, unknown> {
+    try {
+      const value: unknown = JSON.parse(String(ev.data))
+      return value && typeof value === 'object' ? value as Record<string, unknown> : {}
+    } catch {
+      return {}
+    }
+  }
+
+  function connect(): void {
+    if (closed) return
+    es = new ES('/api/doc/stream')
+    es.onopen = () => { attempt = 0; handlers.onOpen?.() }
+    const status = (ev: MessageEvent) => handlers.onStatus(parse(ev) as unknown as import('./documents').DocumentTaskStatus)
+    es.addEventListener('hello', status)
+    es.addEventListener('status', status)
+    for (const name of ['log', 'progress', 'stage', 'page', 'qc', 'result', 'await_review', 'finished', 'fatal']) {
+      es.addEventListener(name, (ev) => handlers.onLog?.({ type: name, ...parse(ev) }))
+    }
+    es.onerror = () => {
+      es?.close()
+      es = null
+      if (closed) return
+      const delay = backoff[Math.min(attempt, backoff.length - 1)]!
+      attempt += 1
+      timer = setTimeout(connect, delay)
+    }
+  }
+
+  connect()
   return {
     close() {
       closed = true

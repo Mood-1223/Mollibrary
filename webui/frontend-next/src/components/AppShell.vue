@@ -2,7 +2,7 @@
 import { ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { BookOpen, CalendarClock, ChevronLeft, ChevronRight, Languages, LayoutDashboard, Library, Menu, Moon, Settings, Sun, X } from 'lucide-vue-next'
+import { Activity, BookOpen, CalendarClock, ChevronLeft, ChevronRight, FileText, Languages, LayoutDashboard, Library, Menu, Moon, Settings, Sun, X } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import { useUiStore } from '../stores/ui'
 
@@ -11,6 +11,7 @@ const route = useRoute()
 const { t } = useI18n()
 const sidebarOpen = ref(false)
 const sidebarCollapsed = ref(false)
+const isNavActive = (name: string) => route.name === name || (name === 'documents' && route.name === 'document-review')
 
 const navItems = [
   { name: 'dashboard', to: '/', icon: LayoutDashboard, labelKey: 'shell.navDashboard' },
@@ -18,7 +19,10 @@ const navItems = [
   { name: 'translation', to: '/translate', icon: Languages, labelKey: 'shell.navTranslation' },
   { name: 'models', to: '/models', icon: Settings, labelKey: 'shell.navModels' },
   { name: 'schedule', to: '/schedule', icon: CalendarClock, labelKey: 'shell.navSchedule' },
+  { name: 'documents', to: '/documents', icon: FileText, labelKey: 'shell.navDocuments' },
   { name: 'layout', to: '/layout', icon: BookOpen, labelKey: 'shell.navLayout' },
+  { name: 'monitor', to: '/monitor', icon: Activity, labelKey: 'shell.navMonitor' },
+  { name: 'settings', to: '/settings', icon: Settings, labelKey: 'shell.navSettings' },
 ] as const
 
 watch(
@@ -40,7 +44,7 @@ watch(
 
     <!-- 桌面侧栏 -->
     <aside
-      class="sticky top-0 hidden h-dvh shrink-0 flex-col border-r border-line bg-panel transition-[width] duration-150 md:flex"
+      class="sticky top-0 hidden h-dvh shrink-0 flex-col border-r border-line bg-panel transition-[width] duration-150 lg:flex"
       :class="sidebarCollapsed ? 'w-16' : 'w-56'"
     >
       <div class="flex items-center gap-2 px-4 py-4" :class="sidebarCollapsed ? 'justify-center px-2' : ''">
@@ -60,13 +64,13 @@ watch(
           class="flex items-center gap-2.5 rounded-md px-3 py-2 text-sm font-medium transition-colors"
           :class="
             [
-              route.name === item.name
+              isNavActive(item.name)
                 ? 'bg-accent-soft text-pine'
                 : 'text-ink-soft hover:bg-panel-soft hover:text-ink',
               sidebarCollapsed ? 'justify-center px-2' : 'gap-2.5 px-3',
             ]
           "
-          :aria-current="route.name === item.name ? 'page' : undefined"
+          :aria-current="isNavActive(item.name) ? 'page' : undefined"
           :aria-label="sidebarCollapsed ? t(item.labelKey) : undefined"
           :title="sidebarCollapsed ? t(item.labelKey) : undefined"
         >
@@ -81,7 +85,7 @@ watch(
 
     <!-- 移动端抽屉 -->
     <Teleport to="body">
-      <div v-if="sidebarOpen" class="fixed inset-0 z-50 md:hidden">
+      <div v-if="sidebarOpen" class="fixed inset-0 z-50 lg:hidden">
         <div
           class="absolute inset-0 bg-ink/40"
           aria-hidden="true"
@@ -103,7 +107,7 @@ watch(
             :to="item.to"
             class="flex items-center gap-2.5 rounded-md px-4 py-2.5 text-sm font-medium"
             :class="
-              route.name === item.name
+              isNavActive(item.name)
                 ? 'bg-accent-soft text-pine'
                 : 'text-ink-soft hover:bg-panel-soft hover:text-ink'
             "
@@ -122,7 +126,7 @@ watch(
         <Button
           variant="ghost"
           size="icon-sm"
-          class="hidden md:inline-flex"
+          class="hidden lg:inline-flex"
           :aria-label="sidebarCollapsed ? t('shell.expandNav') : t('shell.collapseNav')"
           :aria-expanded="!sidebarCollapsed"
           @click="sidebarCollapsed = !sidebarCollapsed"
@@ -133,15 +137,15 @@ watch(
         <Button
           variant="ghost"
           size="icon-sm"
-          class="md:hidden"
+          class="lg:hidden"
           :aria-label="t('shell.openMenu')"
           @click="sidebarOpen = true"
         >
           <Menu />
         </Button>
         <h1 class="min-w-0 flex-1 truncate text-sm font-semibold text-ink md:text-base">
-          <span class="md:hidden">{{ t('shell.appTitle') }}</span>
-          <span class="hidden md:inline">{{ t('shell.phaseNote') }}</span>
+          <span class="lg:hidden">{{ t('shell.appTitle') }}</span>
+          <span class="hidden lg:inline">{{ t('shell.phaseNote') }}</span>
         </h1>
         <Button
           variant="ghost"

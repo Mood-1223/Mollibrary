@@ -8,6 +8,8 @@
 
 Mollibrary is an AI bilingual book translation tool, built as a modified fork of [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker) (MIT). It keeps the full command-line power of the original and adds a ready-to-use **WebUI console** (FastAPI + Vue 3): book library, translation tasks, scheduled run windows, model settings, and document processing — all from your browser.
 
+The new Vue 3 workspace currently runs alongside the existing interface. After starting the service, open **http://127.0.0.1:8723/next/** to preview the dashboard, library, translation, layout reader, PDF documents, model hub, system monitor, and settings. The root path `/` continues to open the existing interface.
+
 Translation accepts `epub` / `txt` / `srt` input and works with any **OpenAI-compatible endpoint** (OpenAI, DeepSeek, Ollama, one-api relays, …), plus Claude, Gemini, DeepL, Groq, Tencent TranSmart, Caiyun, xAI and more. It can also set up a **local translation model** (llama.cpp + Tencent Hy-MT2-1.8B) on CPU, Vulkan GPU, or Apple Metal with one command.
 
 The repository also ships a document-processing subsystem that is **fully isolated** from the translation system: **PDF (including scans) → reflowable EPUB**, which can then be translated and converted to **AZW3** via Calibre. See [PDF → reflowable EPUB → translate → AZW3](#8-pdf--reflowable-epub--translate--azw3).
@@ -45,6 +47,7 @@ The repository also ships a document-processing subsystem that is **fully isolat
 - **Glossary**: optional AI pre-scan builds a book-wide glossary for consistent naming, editable on the Task page
 - **Local translation model**: a built-in launcher for llama.cpp + Tencent Hy-MT2-1.8B — download, checksum, and service start are automated per device
 - **Document processing (independent subsystem)**: PDF → EPUB/AZW3/MOBI/TXT via a ten-stage pipeline with on-demand OCR, page-level caching, interrupt/resume anywhere, and a quality report
+- **Parallel UI 2.0 preview**: use the new Vue 3 workspace at `/next/`; it has not replaced the default root page
 - **CLI fully preserved**: every original command-line usage still works
 
 ## 2. Workflow
@@ -323,6 +326,7 @@ To host the WebUI on a remote server and reach it from your other devices, prefe
 Issues and PRs are welcome:
 
 - Frontend: `cd webui/frontend && npm install && npm run dev` (proxies `/api` to 127.0.0.1:8723); builds output to `frontend/dist` (committed to git and served by the backend), so run `npm run build` after changes
+- UI 2.0: `cd webui/frontend-next && npm install && npm run dev`; the `/next/` dev page proxies `/api` to 127.0.0.1:8723. `npm run build` writes `frontend-next/dist`, served by the backend at `/next/`; the root page remains the existing UI.
 - Python: install deps into the launcher-maintained `.venv` and run the tests from section 11
 - Keep changes focused and include reproduction steps; the document subsystem's design specs live in [document_processing/DESIGN.md](./document_processing/DESIGN.md) and [document_processing/CONTRACT.md](./document_processing/CONTRACT.md)
 
