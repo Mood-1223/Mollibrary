@@ -18,6 +18,7 @@ const navItems = [
   { name: 'translation', to: '/translate', icon: Languages, labelKey: 'shell.navTranslation' },
   { name: 'models', to: '/models', icon: Settings, labelKey: 'shell.navModels' },
   { name: 'schedule', to: '/schedule', icon: CalendarClock, labelKey: 'shell.navSchedule' },
+  { name: 'layout', to: '/layout', icon: BookOpen, labelKey: 'shell.navLayout' },
 ] as const
 
 watch(
