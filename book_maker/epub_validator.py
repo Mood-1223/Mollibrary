@@ -604,6 +604,7 @@ def validate_epub(
     source_epub_path: str | Path | None = None,
     single_translate: bool = False,
     translation_style: str = "",
+    keep_only_docs: set[str] | None = None,
 ) -> EpubValidationReport:
     """Validate structural integrity of a generated EPUB file.
 
@@ -622,6 +623,12 @@ def validate_epub(
     translation_style:
         Legacy ``--translation_style`` marker string, if used, so inserted
         translation paragraphs can be excluded when checking source text.
+    keep_only_docs:
+        OPF-relative document names intentionally kept by a cropped trial run
+        (``--only_filelist``); source documents outside this set skip the
+        MISSING_DOCUMENT and whole-book comparison checks. The output's own
+        internal-link checks still cover every remaining document. ``None``
+        (default) compares the whole source book as before.
     """
     epub_path = Path(epub_path)
     out_info = _inspect_epub_zip(epub_path)
@@ -684,6 +691,10 @@ def validate_epub(
         for src_doc, src_root in src_info.roots.items():
             if src_doc in src_info.nav_paths:
                 continue
+            if keep_only_docs is not None:
+                src_rel = src_info.opf_rel_by_doc.get(src_doc)
+                if src_rel not in keep_only_docs:
+                    continue
             out_doc = _match_source_doc(src_doc, src_info, out_info)
             if out_doc is None:
                 issues.append(

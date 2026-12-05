@@ -647,7 +647,10 @@ def test_keepawake_windows_acquire_and_release(monkeypatch):
     """任务开始（start）持有 ES_CONTINUOUS|ES_SYSTEM_REQUIRED；
     任务结束（stop）只留 ES_CONTINUOUS 清除其余标志；全程无 ES_DISPLAY_REQUIRED。"""
     _FakeKernel32.instances.clear()
-    monkeypatch.setattr(ctypes, "WinDLL", _FakeKernel32)
+    # 跨平台：Linux/macOS 上 ctypes 没有 WinDLL 属性（raising=False 才能打桩），
+    # 且需强制 keep_awake 走 Windows 分支（与下方 darwin/linux 用例同一手法）
+    monkeypatch.setattr(ka.sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "WinDLL", _FakeKernel32, raising=False)
     k = ka.KeepAwake()
     k.start()
     assert k._handle is True
@@ -671,7 +674,8 @@ def test_keepawake_start_failure_never_breaks_translation(monkeypatch):
             self.SetThreadExecutionState.argtypes = None
             self.SetThreadExecutionState.restype = None
 
-    monkeypatch.setattr(ctypes, "WinDLL", _FailK32)
+    monkeypatch.setattr(ka.sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "WinDLL", _FailK32, raising=False)
     k = ka.KeepAwake()
     k.start()  # 不应抛
     assert k._handle is None
@@ -756,7 +760,8 @@ def test_keepawake_linux_dbus_inhibitor_fd_held_and_released(monkeypatch):
 def test_keepawake_power_held_for_whole_task_scope(monkeypatch):
     """with KeepAwake() 作用域 = 任务执行期：进入获取、退出（含异常）释放。"""
     _FakeKernel32.instances.clear()
-    monkeypatch.setattr(ctypes, "WinDLL", _FakeKernel32)
+    monkeypatch.setattr(ka.sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "WinDLL", _FakeKernel32, raising=False)
     with ka.KeepAwake() as power:
         assert power._handle is True
     acquired = _FakeKernel32.instances[0].calls
