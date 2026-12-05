@@ -34,6 +34,13 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
   let body: unknown = null
   const text = await res.text()
+  const contentType = (res.headers.get('content-type') || '').split(';', 1)[0].trim().toLowerCase()
+  const looksLikeHtml = /^\s*(?:<!doctype\s+html|<html\b)/i.test(text)
+  if (res.ok && (contentType === 'text/html' || (!contentType && looksLikeHtml))) {
+    // Some server-side SPA catch-alls respond with index.html and status 200
+    // for API paths. Treat that as an API failure instead of fulfilled data.
+    throw new ApiError(res.status, 'API endpoint returned HTML instead of JSON.')
+  }
   if (text) {
     try {
       body = JSON.parse(text)

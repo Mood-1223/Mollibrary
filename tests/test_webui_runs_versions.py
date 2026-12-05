@@ -508,6 +508,18 @@ def test_export_rejects_invalid_requests(canonical_book, monkeypatch):
     resp = asyncio.run(server.outputs_export(server.ExportPayload(
         name="ghost_bilingual.epub", format="pdf")))
     assert resp.status_code == 404 and body(resp)["ok"] is False
+    # 排版版可以进入 Calibre 转换；临时排版版仍拒绝。
+    layout = canonical_book.parent / "book_bilingual_layout_a1b2c3d4e5f6.epub"
+    layout.write_bytes(b"layout")
+    monkeypatch.setattr(server.shutil, "which", lambda name: None)
+    resp = asyncio.run(server.outputs_export(server.ExportPayload(
+        name=layout.name, format="azw3")))
+    assert resp.status_code == 200 and body(resp)["cause"] == "calibre_missing"
+    temp_layout = canonical_book.parent / "book_bilingual_temp_layout_a1b2c3d4e5f6.epub"
+    temp_layout.write_bytes(b"temporary layout")
+    resp = asyncio.run(server.outputs_export(server.ExportPayload(
+        name=temp_layout.name, format="azw3")))
+    assert resp.status_code == 400 and body(resp)["cause"] == "unsupported_conversion"
 
 
 # ---------------------------------------------------------------------------
@@ -519,6 +531,7 @@ def test_outputs_rows_extended(tmp_path, monkeypatch):
     (server.BOOKS_DIR / "book_bilingual.epub").write_bytes(b"x")
     (server.BOOKS_DIR / "book_bilingual.pdf").write_bytes(b"x")     # 转换产物（源为 epub）
     (server.BOOKS_DIR / "book_bilingual_temp.epub").write_bytes(b"x")
+    (server.BOOKS_DIR / "book_bilingual_layout_a1b2c3d4e5f6.epub").write_bytes(b"layout")
     server.upsert_run_entry({
         "run_id": "r20260101-000000-b", "book": str(server.BOOKS_DIR / "book.epub"),
         "book_name": "book.epub", "start_payload": {}, "model_source": "cloud",
@@ -538,6 +551,8 @@ def test_outputs_rows_extended(tmp_path, monkeypatch):
     assert rows["book_bilingual.pdf"]["run_id"] is None
     assert rows["book_bilingual_temp.epub"]["canonical"] is False
     assert rows["book_bilingual_temp.epub"]["temp"] is True
+    assert rows["book_bilingual_layout_a1b2c3d4e5f6.epub"]["layout"] is True
+    assert rows["book_bilingual_layout_a1b2c3d4e5f6.epub"]["canonical"] is False
     # 既有字段保留
     for row in rows.values():
         assert {"name", "size", "mtime", "temp", "preview"} <= set(row)

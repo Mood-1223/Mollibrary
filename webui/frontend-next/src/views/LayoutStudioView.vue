@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { BookOpen, RotateCcw, Save, Trash2 } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { api, type OutputRow } from '../api'
 import EpubReaderPanel from '../components/EpubReaderPanel.vue'
 import {
   cloneLayoutSettings,
@@ -22,6 +23,14 @@ const selectedId = ref(ORIGINAL_DEFAULT_ID)
 const draft = reactive<LayoutSettings>(cloneLayoutSettings(presets.value[0]!.settings))
 const presetName = ref('')
 const notice = ref('')
+const sourceOutputs = ref<OutputRow[]>([])
+const selectedSourceName = ref('')
+const exportingLayout = ref(false)
+const readerKey = ref(0)
+
+const layoutSources = computed(() => sourceOutputs.value.filter((output) =>
+  output.format.toLowerCase() === 'epub' && !output.temp
+  && (output.canonical || output.preview || output.layout)))
 
 const selectedPreset = computed(() => presets.value.find((preset) => preset.id === selectedId.value)
   ?? presets.value[0]!)
@@ -44,6 +53,48 @@ function choosePreset(): void {
 }
 
 watch(selectedId, choosePreset)
+
+async function loadLayoutSources(): Promise<void> {
+  try {
+    sourceOutputs.value = await api.outputs()
+    if (!layoutSources.value.some((output) => output.name === selectedSourceName.value)) {
+      selectedSourceName.value = layoutSources.value[0]?.name ?? ''
+    }
+  } catch {
+    sourceOutputs.value = []
+    selectedSourceName.value = ''
+  }
+}
+
+onMounted(loadLayoutSources)
+
+function sourceLabel(output: OutputRow): string {
+  const kind = output.layout
+    ? t('layout.readerLayout')
+    : output.preview ? t('layout.readerTrial') : t('layout.readerFinal')
+  return `${output.book} · ${kind}`
+}
+
+async function exportLayout(): Promise<void> {
+  if (!selectedSourceName.value || exportingLayout.value) return
+  exportingLayout.value = true
+  try {
+    const result = await api.exportLayout(selectedSourceName.value, cloneLayoutSettings(draft))
+    if (!result.ok || !result.name) {
+      notice.value = `${t('layout.exportFailed')}${result.error ? `: ${result.error}` : ''}`
+      return
+    }
+    notice.value = t('layout.exportSuccess', { name: result.name })
+    selectedSourceName.value = result.name
+    await loadLayoutSources()
+    selectedSourceName.value = result.name
+    readerKey.value += 1
+  } catch (error) {
+    notice.value = `${t('layout.exportFailed')}: ${error instanceof Error ? error.message : String(error)}`
+  } finally {
+    exportingLayout.value = false
+  }
+}
 
 function fontFamily(side: 'source' | 'translation'): string {
   const family = draft[side].fontFamily
@@ -230,6 +281,30 @@ function resetDraft(): void {
       </Card>
     </div>
 
-    <EpubReaderPanel :settings="draft" />
+    <Card>
+      <CardHeader>
+        <CardTitle class="text-base">{{ t('layout.exportTitle') }}</CardTitle>
+        <CardDescription>{{ t('layout.exportHint') }}</CardDescription>
+      </CardHeader>
+      <CardContent class="flex flex-wrap items-end gap-3">
+        <p v-if="layoutSources.length === 0" class="w-full text-sm text-ink-soft">
+          {{ t('layout.noLayoutSources') }}
+        </p>
+        <label class="grid min-w-64 flex-1 gap-1.5 text-sm">
+          <span>{{ t('layout.chooseLayoutSource') }}</span>
+          <select v-model="selectedSourceName" class="w-full rounded-md border border-line bg-panel px-3 py-2">
+            <option value="" disabled>{{ t('layout.readerChooseBook') }}</option>
+            <option v-for="output in layoutSources" :key="output.name" :value="output.name">
+              {{ sourceLabel(output) }} · {{ output.name }}
+            </option>
+          </select>
+        </label>
+        <Button type="button" :disabled="!selectedSourceName || exportingLayout" @click="void exportLayout">
+          {{ exportingLayout ? t('layout.exportingLayout') : t('layout.exportLayout') }}
+        </Button>
+      </CardContent>
+    </Card>
+
+    <EpubReaderPanel :key="readerKey" :settings="draft" />
   </div>
 </template>

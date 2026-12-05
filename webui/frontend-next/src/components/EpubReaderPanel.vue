@@ -25,7 +25,8 @@ const rightContainer = ref<HTMLDivElement | null>(null)
 const epubOutputs = computed(() => outputs.value.filter((output) =>
   output.format.toLowerCase() === 'epub' && output.name.toLowerCase().endsWith('.epub')))
 const outputLabel = (output: OutputRow): string => {
-  const kind = output.preview ? t('layout.readerTrial') : output.canonical ? t('layout.readerFinal') : output.name
+  const kind = output.layout ? t('layout.readerLayout')
+    : output.preview ? t('layout.readerTrial') : output.canonical ? t('layout.readerFinal') : output.name
   return `${output.book} · ${kind}`
 }
 

@@ -1,11 +1,39 @@
 export interface ServerInfo {
   version: string
   books_dir: string
+  runs_dir: string
   python: string
   time: string
   timezone: string
   local_open: boolean
+  local_open_reason?: string
   calibre: Record<string, unknown>
+}
+
+export interface SystemMetrics {
+  sampled_at: number
+  server_uptime_seconds: number | null
+  cpu_percent: number | null
+  memory: { used_bytes: number; total_bytes: number; available_bytes: number; percent: number } | null
+  disk: { path: string; used_bytes: number; total_bytes: number; free_bytes: number; percent: number } | null
+  gpu: {
+    available: boolean
+    reason: string
+    devices: Array<{
+      name: string
+      utilization_percent: number | null
+      memory_used_bytes: number | null
+      memory_total_bytes: number | null
+      temperature_c: number | null
+    }>
+  }
+  metrics_error: string
+}
+
+export interface LogLinesResult {
+  file?: string
+  exists?: boolean
+  lines: string[]
 }
 
 export interface LanguageRow {
@@ -55,6 +83,7 @@ export interface OutputRow {
   mtime: number
   temp: boolean
   preview: boolean
+  layout: boolean
   book: string
   format: string
   canonical: boolean
@@ -121,6 +150,17 @@ export interface ScheduleUpdatePayload {
   queue?: ScheduleQueueTask[]
   /** Legacy single-task binding; queue is preferred. */
   task?: TaskStartPayload
+}
+
+export interface CacheInventory {
+  books: Array<{
+    name: string
+    bin?: { name: string; size: number } | null
+    terms?: { name: string; size: number } | null
+    temp: Array<{ name: string; size: number }>
+    total: number
+  }>
+  grand_total: number
 }
 
 export interface ScheduleStatus {
@@ -234,6 +274,8 @@ export interface TaskLogsResult {
 
 export interface ConfigUpdatePayload {
   model_source?: 'cloud' | 'local'
+  language?: string
+  source_language?: string
   cloud?: {
     api_base?: string
     model_name?: string
@@ -303,6 +345,8 @@ export interface DocTaskStatus {
   pct: number | null
   eta: string | null
   msg: string | null
+  rate?: number | null
+  speed?: number | null
 }
 
 export interface ExportResult {
@@ -314,6 +358,10 @@ export interface ExportResult {
   error?: string
   cause?: string
   log_hint?: string
+  issues?: Array<{ code: string; severity: string; file_name: string; message: string }>
+  source_sha256?: string
+  bilingual_pairs?: number
+  reordered_pairs?: number
 }
 
 export interface OutputLocation {

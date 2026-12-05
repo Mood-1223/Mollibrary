@@ -8,6 +8,8 @@
 
 Mollibrary 是一个 AI 双语图书翻译工具，基于 [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker)（MIT）改造而来。它完整保留原项目的命令行能力，并新增一套开箱即用的 **WebUI 控制台**（FastAPI + Vue 3）：书库、翻译任务、定时计划、模型设置、文档处理，全部在浏览器里完成。
 
+新 Vue 3 工作台目前与现有界面并行提供：服务运行后访问 **http://127.0.0.1:8723/next/** 可预览概览、书库、翻译、排版阅读、PDF 文档、模型中心、监控和设置页面；根路径 `/` 继续打开现有界面。
+
 翻译支持 `epub` / `txt` / `srt` 输入，可对接任意 **OpenAI 兼容接口**（OpenAI、DeepSeek、Ollama、one-api 中转等），以及 Claude、Gemini、DeepL、Groq、腾讯交互翻译、彩云小译、xAI 等后端；也可以一键配置**本地翻译模型**（llama.cpp + 腾讯 Hy-MT2-1.8B，支持 CPU / Vulkan GPU / Apple Metal）。
 
 仓库另附带一套**与翻译系统完全隔离**的文档处理子系统：**PDF（含扫描版）→ 可重排 EPUB**，再送入翻译、最后经 Calibre 产出 **AZW3**，详见 [PDF → 可重排 EPUB → 翻译 → AZW3](#8-pdf--可重排-epub--翻译--azw3)。
@@ -45,6 +47,7 @@ Mollibrary 是一个 AI 双语图书翻译工具，基于 [bilingual_book_maker]
 - **术语库**：翻译前可先 AI 预扫描生成全书术语库，保证译名一致，任务页可直接编辑
 - **本地翻译模型**：内置 llama.cpp + 腾讯 Hy-MT2-1.8B 一键启动器，按设备自动下载、校验、拉起服务
 - **文档处理（独立子系统）**：PDF → EPUB/AZW3/MOBI/TXT，十阶段流水线、按需 OCR、页面级缓存、随时中断续跑、质量报告
+- **UI 2.0 并行预览**：通过 `/next/` 使用 Vue 3 新工作台；尚未替换根路径默认界面
 - **CLI 完整保留**：原项目全部命令行用法照常可用
 
 ## 2. 工作流
@@ -324,6 +327,7 @@ Mollibrary 通过统一网络策略模块（`book_maker/network_policy.py`）管
 欢迎 Issue 与 PR：
 
 - 前端开发：`cd webui/frontend && npm install && npm run dev`（自动代理 `/api` 到 127.0.0.1:8723）；构建产物输出到 `frontend/dist`（已提交进 git，由后端直接托管），改动后需 `npm run build`
+- UI 2.0 开发：`cd webui/frontend-next && npm install && npm run dev`；开发服务器的 `/next/` 页面会将 `/api` 代理到 127.0.0.1:8723。运行 `npm run build` 后，新前端输出到 `frontend-next/dist`，由后端在 `/next/` 提供；根路径默认入口仍是旧界面。
 - Python 侧：用启动器维护的 `.venv` 安装依赖，跑第 11 节的测试
 - 提交请保持改动聚焦，附复现步骤；文档处理子系统的设计规格见 [document_processing/DESIGN.md](./document_processing/DESIGN.md) 与 [document_processing/CONTRACT.md](./document_processing/CONTRACT.md)
 

@@ -1,21 +1,18 @@
 import { createRouter, createWebHistory } from 'vue-router'
-import DashboardView from '../views/DashboardView.vue'
-import LibraryView from '../views/LibraryView.vue'
-import BookDetailView from '../views/BookDetailView.vue'
-import TranslationStudioView from '../views/TranslationStudioView.vue'
-import ModelCenterView from '../views/ModelCenterView.vue'
-import ScheduleQueueView from '../views/ScheduleQueueView.vue'
-
 export const router = createRouter({
   history: createWebHistory('/next/'),
   routes: [
-    { path: '/', name: 'dashboard', component: DashboardView },
-    { path: '/library', name: 'library', component: LibraryView },
-    { path: '/translate', name: 'translation', component: TranslationStudioView },
-    { path: '/models', name: 'models', component: ModelCenterView },
-    { path: '/schedule', name: 'schedule', component: ScheduleQueueView },
+    { path: '/', name: 'dashboard', component: () => import('../views/DashboardView.vue') },
+    { path: '/library', name: 'library', component: () => import('../views/LibraryView.vue') },
+    { path: '/translate', name: 'translation', component: () => import('../views/TranslationStudioView.vue') },
+    { path: '/models', name: 'models', component: () => import('../views/ModelCenterView.vue') },
+    { path: '/schedule', name: 'schedule', component: () => import('../views/ScheduleQueueView.vue') },
     { path: '/layout', name: 'layout', component: () => import('../views/LayoutStudioView.vue') },
-    { path: '/books/:name', name: 'book-detail', component: BookDetailView, props: true },
+    { path: '/monitor', name: 'monitor', component: () => import('../views/SystemMonitorView.vue') },
+    { path: '/documents', name: 'documents', component: () => import('../views/DocumentsView.vue') },
+    { path: '/documents/:id/review', name: 'document-review', component: () => import('../views/DocumentReviewView.vue'), props: true },
+    { path: '/settings', name: 'settings', component: () => import('../views/SettingsView.vue') },
+    { path: '/books/:name', name: 'book-detail', component: () => import('../views/BookDetailView.vue'), props: true },
     { path: '/:pathMatch(.*)*', redirect: { name: 'dashboard' } },
   ],
 })
