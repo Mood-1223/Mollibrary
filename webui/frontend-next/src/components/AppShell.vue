@@ -2,7 +2,7 @@
 import { ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { BookOpen, ChevronLeft, ChevronRight, Languages, LayoutDashboard, Library, Menu, Moon, Sun, X } from 'lucide-vue-next'
+import { BookOpen, ChevronLeft, ChevronRight, Languages, LayoutDashboard, Library, Menu, Moon, Settings, Sun, X } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import { useUiStore } from '../stores/ui'
 
@@ -16,6 +16,7 @@ const navItems = [
   { name: 'dashboard', to: '/', icon: LayoutDashboard, labelKey: 'shell.navDashboard' },
   { name: 'library', to: '/library', icon: Library, labelKey: 'shell.navLibrary' },
   { name: 'translation', to: '/translate', icon: Languages, labelKey: 'shell.navTranslation' },
+  { name: 'models', to: '/models', icon: Settings, labelKey: 'shell.navModels' },
 ] as const
 
 watch(
