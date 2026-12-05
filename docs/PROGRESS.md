@@ -86,13 +86,31 @@ Phase 1 — 现状盘点与关键修复（收尾）。
 
 ## 下一步
 
-- Phase 1 收尾核查项（MISSION §二/§六 1.3）：简繁输出行为、代理失败报错、
-  本地服务自动恢复的缺口核查（此前可靠性轮次已覆盖大部分，按需补缺）。
-- Phase 2：`frontend-next` 新前端、概览与书库——尚未开始。
+- Phase 1 §1.3 核查已完成：代理失败提示和本地服务健康检查/异常恢复已有实现与回归测试，
+  本次全量测试通过。简体中文目标目前映射为模型提示词 `simplified chinese`，没有
+  后处理归一化；历史可靠性报告记录过简体目标混入繁体的真实样例。本环境缺少私有
+  测试书籍与 API 密钥，无法安全重跑真实模型样例；该项保留为待真实样本验收，不宣称已解决。
+- Phase 2：尚未开始。下一步建立新前端脚手架与概览/书库基础页面；旧前端继续保留。
   （工作区核查于 2026-12-05：`git worktree list --porcelain` 仅有本仓库
-  main 一个工作树，main 与 origin/main 同在 f20cd89，无领先提交。）
+  main 一个工作树；Phase 1 提交 `d78dc29` 已在其后本地落盘。）
+
+## Phase 1.3 缺口核查
+
+- 代理失败路径：`book_maker/errors.py`、EPUB/TXT/SRT 加载器与
+  `tests/test_webui_proxy_logging.py` 覆盖代理错误日志和用户可见恢复信息；全量套件通过。
+- 本地服务恢复：`webui/local_llm/runtime.py`、`webui/local_llm/__init__.py` 与
+  `tests/test_runtime_power.py` 覆盖 `/health`、`/v1/models`、健康状态识别、异常服务
+  阻止任务启动和陈旧运行状态恢复；全量套件通过。
+- 简繁输出：`book_maker/utils.py` 将 `zh-hans` / `zh-hant` 映射为模型语言提示，
+  未发现输出后处理。历史报告含简体目标混入繁体的实测样例；本次未调用真实模型，
+  因仓库测试书籍和模型密钥不可用。是否增加归一化应先取得可复现的目标语言样本，
+  避免误改专名、引用和原文保留内容。
 
 ## 阻塞 / 待验收
 
+- Claude Code 委托：用户已明确授权沙箱外调用，并已记录于 `AGENTS.md`。本次发现
+  `cc-delegate` 技能要求的版本化 runner（`tools/cc_delegate.py`）及相关验收测试
+  不在此工作区；技能说明的两项委托安全门槛也未有本地验收证据。本次未绕过该门槛
+  发起新的 GLM 调用。后续先按可用的安全调用路径确认，不重复询问沙箱外授权。
 - Kindle 实机试读、EPUBCheck、Calibre AZW3 转换：无设备/依赖未实测，
   待环境具备后按 Phase 4/6 验收，不以浏览器或离线工具冒充实机结果。
