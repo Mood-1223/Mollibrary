@@ -1,0 +1,327 @@
+<script setup lang="ts">
+import { computed, onMounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import { useI18n } from 'vue-i18n'
+import {
+  ArrowLeft,
+  BookOpen,
+  Clock3,
+  Download,
+  ExternalLink,
+  FolderOpen,
+  Loader2,
+  Trash2,
+} from 'lucide-vue-next'
+import { Button } from '@/components/ui/button'
+import { Badge } from '@/components/ui/badge'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import UiEmptyState from '../components/UiEmptyState.vue'
+import TocTree from '../components/TocTree.vue'
+import BookCover from '../components/BookCover.vue'
+import { api, ApiError, downloadUrl } from '../api'
+import type { OutputRow, VersionRow } from '../api'
+import { useLibraryStore, errorMessage } from '../stores/library'
+import { formatSize, formatTimestamp, formatIsoTime } from '../utils/format'
+
+const props = defineProps<{ name: string }>()
+const { t } = useI18n()
+const router = useRouter()
+const lib = useLibraryStore()
+
+const outputs = ref<OutputRow[] | null>(null)
+const outputsError = ref<string | null>(null)
+const versions = ref<VersionRow[]>([])
+const versionsLoaded = ref(false)
+const actionBusy = ref(false)
+const notice = ref<{ kind: 'ok' | 'fail'; text: string } | null>(null)
+
+const book = computed(() => lib.books.find((b) => b.name === props.name) ?? null)
+const metaState = computed(() => lib.metaFor(props.name))
+const bookOutputs = computed(() => (outputs.value ?? []).filter((o) => o.book === props.name))
+
+async function load(): Promise<void> {
+  if (lib.books.length === 0 && !lib.loading && !lib.loadError) {
+    void lib.loadBooks()
+  }
+  void lib.loadMeta(props.name)
+  outputsError.value = null
+  try {
+    outputs.value = await api.outputs()
+  } catch (err) {
+    outputsError.value = errorMessage(err)
+  } finally {
+    versionsLoaded.value = false
+    try {
+      const v = await api.versions(props.name)
+      versions.value = v.versions
+    } catch {
+      versions.value = []
+    } finally {
+      versionsLoaded.value = true
+    }
+  }
+}
+
+onMounted(load)
+watch(() => props.name, load)
+
+function flash(kind: 'ok' | 'fail', text: string): void {
+  notice.value = { kind, text }
+  window.setTimeout(() => {
+    if (notice.value?.text === text) notice.value = null
+  }, 4000)
+}
+
+const exportable = computed(
+  () => (bookOutputs.value ?? []).filter((o) => o.canonical && !o.temp && !o.preview),
+)
+
+async function exportOutput(o: OutputRow, fmt: string): Promise<void> {
+  actionBusy.value = true
+  try {
+    const res = await api.exportOutput(o.name, fmt)
+    if (res.ok) {
+      flash('ok', t('detail.exportOk', { name: res.name }))
+      outputs.value = await api.outputs()
+    } else {
+      flash('fail', t('detail.exportFailed') + (res.error ? `: ${res.error}` : ''))
+    }
+  } catch (err) {
+    flash('fail', `${t('detail.exportFailed')}: ${errorMessage(err)}`)
+  } finally {
+    actionBusy.value = false
+  }
+}
+
+async function openFolder(): Promise<void> {
+  actionBusy.value = true
+  try {
+    const loc = await api.outputLocation(props.name)
+    if (!loc.local_open) {
+      flash('fail', t('detail.localOpenDisabled'))
+    } else {
+      await api.revealOutput(props.name)
+      flash('ok', t('detail.revealOk'))
+    }
+  } catch (err) {
+    flash('fail', `${t('detail.revealFailed')}: ${errorMessage(err)}`)
+  } finally {
+    actionBusy.value = false
+  }
+}
+
+// ---- 删除 ----
+const confirmOpen = ref(false)
+const deleting = ref(false)
+const deleteError = ref<string | null>(null)
+
+async function confirmDelete(): Promise<void> {
+  deleting.value = true
+  deleteError.value = null
+  try {
+    await lib.deleteBook(props.name)
+    confirmOpen.value = false
+    void router.push({ name: 'library' })
+  } catch (err) {
+    deleteError.value =
+      err instanceof ApiError && err.status === 409 ? t('library.deleteBlocked') : errorMessage(err)
+  } finally {
+    deleting.value = false
+  }
+}
+
+const metaAuthor = computed(() => (metaState.value.status === 'loaded' ? (metaState.value.meta.author ?? '') : ''))
+const metaLanguage = computed(() => (metaState.value.status === 'loaded' ? (metaState.value.meta.language ?? '') : ''))
+const metaNote = computed(() => (metaState.value.status === 'loaded' ? (metaState.value.meta.note ?? '') : ''))
+const metaParagraphs = computed(() =>
+  metaState.value.status === 'loaded' ? metaState.value.meta.paragraphs : null,
+)
+const metaChapters = computed(() => (metaState.value.status === 'loaded' ? metaState.value.meta.chapters : []))
+const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.value.meta.toc : []))
+</script>
+
+<template>
+  <div class="mx-auto max-w-6xl space-y-4">
+    <Button variant="ghost" size="sm" as-child>
+      <RouterLink to="/library" class="flex items-center gap-1.5">
+        <ArrowLeft class="size-4" />{{ t('detail.back') }}
+      </RouterLink>
+    </Button>
+
+    <div v-if="notice" class="rounded-lg border px-4 py-2.5 text-sm"
+      :class="notice.kind === 'ok' ? 'border-pine/40 bg-accent-soft text-pine' : 'border-danger/40 bg-danger/10 text-danger'"
+      role="status">
+      {{ notice.text }}
+    </div>
+
+    <div class="grid gap-4 lg:grid-cols-[240px_1fr]">
+      <!-- 封面与源书 -->
+      <div class="space-y-3">
+        <BookCover :name="props.name" :title="lib.displayTitle({ name: props.name })" />
+        <Card v-if="book">
+          <CardContent class="space-y-2 text-sm">
+            <p class="truncate text-xs text-ink-soft" :title="book.name">{{ book.name }}</p>
+            <p class="text-ink-soft">{{ formatSize(book.size) }} · {{ formatTimestamp(book.mtime) }}</p>
+            <div class="flex flex-wrap gap-1.5">
+              <Badge v-if="book.has_bilingual">{{ t('library.badgeBilingual') }}</Badge>
+              <Badge v-if="book.has_preview" variant="outline">{{ t('library.badgePreview') }}</Badge>
+              <Badge v-if="book.bin_corrupted" variant="destructive">{{ t('library.checkpointCorrupted') }}</Badge>
+              <Badge v-else-if="book.bin_done !== null && book.bin_done > 0" variant="secondary">{{ t('library.badgeCheckpoint') }}</Badge>
+            </div>
+            <div class="flex flex-wrap gap-2 pt-1">
+              <Button variant="outline" size="sm" as-child>
+                <a :href="downloadUrl('/api/download', { name: book.name })" class="flex items-center gap-1.5">
+                  <Download class="size-3.5" />{{ t('common.download') }}
+                </a>
+              </Button>
+              <Button variant="ghost" size="sm" :aria-label="`${t('common.delete')} ${lib.displayTitle(book)}`" @click="confirmOpen = true">
+                <Trash2 class="size-3.5 text-danger" />{{ t('common.delete') }}
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+
+      <div class="min-w-0 space-y-4">
+        <!-- 元数据 -->
+        <Card>
+          <CardHeader>
+            <CardTitle class="flex items-center gap-2 text-base">
+              <BookOpen class="size-4 text-pine" aria-hidden="true" />{{ t('detail.metaTitle') }}
+            </CardTitle>
+          </CardHeader>
+          <CardContent class="space-y-2 text-sm">
+            <template v-if="metaState.status === 'loaded'">
+              <p class="text-lg font-semibold text-ink">{{ metaState.meta.title || lib.displayTitle({ name: props.name }) }}</p>
+              <p class="text-ink-soft">
+                {{ t('detail.author') }}: {{ metaAuthor || t('detail.unknown') }}
+                · {{ t('detail.language') }}: {{ metaLanguage || t('detail.unknown') }}
+              </p>
+              <p v-if="metaParagraphs !== null" class="text-xs text-ink-soft">
+                {{ t('library.chapters', { n: metaChapters.length }) }} · {{ t('library.paragraphs', { n: metaParagraphs }) }}
+              </p>
+              <p v-if="metaNote" class="text-xs text-warn">{{ metaNote }}</p>
+            </template>
+            <p v-else-if="metaState.status === 'failed'" class="text-ink-soft">
+              {{ t('detail.metaMissing') }}
+              <Button variant="ghost" size="xs" @click="void lib.loadMeta(props.name)">{{ t('common.retry') }}</Button>
+            </p>
+            <p v-else class="flex items-center gap-2 text-ink-soft">
+              <Loader2 class="size-4 animate-spin" aria-hidden="true" />{{ t('common.loading') }}
+            </p>
+          </CardContent>
+        </Card>
+
+        <!-- 目录 -->
+        <Card>
+          <CardHeader>
+            <CardTitle class="text-base">{{ t('detail.tocTitle') }}</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <TocTree v-if="metaToc.length > 0" :entries="metaToc" class="max-h-80 overflow-y-auto pr-1" />
+            <p v-else class="text-sm text-ink-soft">{{ t('detail.tocEmpty') }}</p>
+          </CardContent>
+        </Card>
+      </div>
+    </div>
+
+    <!-- 成品 -->
+    <Card>
+      <CardHeader class="flex-row items-center justify-between">
+        <CardTitle class="text-base">{{ t('detail.outputsTitle') }}</CardTitle>
+        <Button variant="outline" size="sm" :disabled="actionBusy || exportable.length === 0" @click="void openFolder()">
+          <FolderOpen class="size-3.5" />{{ t('common.openFolder') }}
+        </Button>
+      </CardHeader>
+      <CardContent class="space-y-3">
+        <div v-if="outputsError" class="flex items-center gap-3">
+          <p class="text-sm text-danger">{{ outputsError }}</p>
+          <Button variant="outline" size="sm" @click="void load()">{{ t('common.retry') }}</Button>
+        </div>
+        <UiEmptyState v-else-if="bookOutputs.length === 0" :icon="BookOpen" :title="t('detail.outputsEmpty')" />
+        <template v-else>
+          <div v-for="o in bookOutputs" :key="o.name" class="flex flex-wrap items-center gap-2 rounded-md border border-line bg-panel-soft/50 px-3 py-2">
+            <div class="min-w-0 flex-1">
+              <p class="truncate text-sm font-medium text-ink" :title="o.name">{{ o.name }}</p>
+              <p class="text-xs text-ink-soft">{{ formatSize(o.size) }} · {{ formatTimestamp(o.mtime) }}</p>
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <Badge v-if="o.canonical">{{ t('detail.badgeCanonical') }}</Badge>
+              <Badge v-if="o.temp" variant="secondary">{{ t('detail.badgeTemp') }}</Badge>
+              <Badge v-if="o.preview" variant="outline">{{ t('detail.badgePreview') }}</Badge>
+              <a
+                :href="downloadUrl('/api/download', { name: o.name })"
+                class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-pine hover:bg-accent-soft"
+              >
+                <Download class="size-3.5" />{{ o.format.toUpperCase() }}
+              </a>
+              <Button
+                v-for="fmt in ['pdf', 'mobi', 'azw3', 'txt'].filter((f) => f !== o.format)"
+                :key="fmt"
+                variant="ghost"
+                size="xs"
+                :disabled="actionBusy || !o.canonical"
+                :title="o.canonical ? t('detail.exportAs', { fmt }) : t('detail.exportOnlyCanonical')"
+                @click="void exportOutput(o, fmt)"
+              >
+                <ExternalLink class="size-3" />{{ fmt.toUpperCase() }}
+              </Button>
+            </div>
+          </div>
+        </template>
+      </CardContent>
+    </Card>
+
+    <!-- 历史版本 -->
+    <Card>
+      <CardHeader>
+        <CardTitle class="flex items-center gap-2 text-base">
+          <Clock3 class="size-4 text-pine" aria-hidden="true" />{{ t('detail.versionsTitle') }}
+        </CardTitle>
+      </CardHeader>
+      <CardContent class="space-y-2">
+        <p v-if="versionsLoaded && versions.length === 0" class="text-sm text-ink-soft">{{ t('detail.versionsEmpty') }}</p>
+        <p v-else-if="!versionsLoaded" class="text-sm text-ink-soft">{{ t('common.loading') }}</p>
+        <div v-for="v in versions" :key="v.version_id" class="flex flex-wrap items-center gap-2 rounded-md border border-line px-3 py-2">
+          <div class="min-w-0 flex-1">
+            <p class="truncate text-sm font-medium text-ink" :title="v.file_name">{{ v.file_name }}</p>
+            <p class="text-xs text-ink-soft">
+              {{ formatIsoTime(v.created_at) }} · {{ formatSize(v.size) }}
+              <template v-if="v.run_id"> · {{ v.run_id }}</template>
+            </p>
+          </div>
+          <Badge v-if="v.status" variant="secondary">{{ v.status }}</Badge>
+          <a
+            :href="`/api/versions/${encodeURIComponent(v.version_id)}/download`"
+            class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-pine hover:bg-accent-soft"
+          >
+            <Download class="size-3.5" />{{ t('detail.downloadVersion') }}
+          </a>
+        </div>
+      </CardContent>
+    </Card>
+
+    <!-- 删除确认 -->
+    <Dialog :open="confirmOpen" @update:open="(v: boolean) => { if (!v) confirmOpen = false }">
+      <DialogContent class="max-w-md">
+        <DialogHeader>
+          <DialogTitle>{{ t('library.deleteTitle') }}</DialogTitle>
+          <DialogDescription>{{ t('library.deleteBody', { name: lib.displayTitle({ name: props.name }) }) }}</DialogDescription>
+        </DialogHeader>
+        <p v-if="deleteError" class="text-sm text-danger">{{ deleteError }}</p>
+        <DialogFooter class="gap-2">
+          <Button variant="outline" :disabled="deleting" @click="confirmOpen = false">{{ t('common.cancel') }}</Button>
+          <Button variant="destructive" :disabled="deleting" @click="void confirmDelete()">{{ t('common.delete') }}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  </div>
+</template>

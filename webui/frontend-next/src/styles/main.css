@@ -1,0 +1,126 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* 项目调色板：暖纸白 + 墨绿（docs/MISSION.md 视觉要求） */
+:root {
+  --paper: #f7f5ef;
+  --panel: #fffdf8;
+  --panel-soft: #efece2;
+  --ink: #29332d;
+  --ink-soft: #66716a;
+  --line: #ddd7c7;
+  --pine: #42644e;
+  --pine-soft: #648575;
+  --accent-soft: #e6eae2;
+  --danger: #a4402f;
+  --warn: #9a6b1f;
+
+  /* shadcn-vue 语义 token（映射到项目调色板） */
+  --background: var(--paper);
+  --foreground: var(--ink);
+  --card: var(--panel);
+  --card-foreground: var(--ink);
+  --popover: var(--panel);
+  --popover-foreground: var(--ink);
+  --primary: var(--pine);
+  --primary-foreground: #f7f5ef;
+  --secondary: var(--panel-soft);
+  --secondary-foreground: var(--ink);
+  --muted: var(--panel-soft);
+  --muted-foreground: var(--ink-soft);
+  --accent: var(--accent-soft);
+  --accent-foreground: var(--ink);
+  --destructive: var(--danger);
+  --destructive-foreground: #f7f5ef;
+  --border: var(--line);
+  --input: var(--line);
+  --ring: var(--pine-soft);
+  --radius: 0.5rem;
+}
+
+.dark {
+  --paper: #161d19;
+  --panel: #1e2621;
+  --panel-soft: #273029;
+  --ink: #e8e6dc;
+  --ink-soft: #97a09a;
+  --line: #35403a;
+  --pine: #85ac92;
+  --pine-soft: #628574;
+  --accent-soft: #26332b;
+  --danger: #d98a7a;
+  --warn: #d3a75c;
+
+  --background: var(--paper);
+  --foreground: var(--ink);
+  --card: var(--panel);
+  --card-foreground: var(--ink);
+  --popover: var(--panel);
+  --popover-foreground: var(--ink);
+  --primary: var(--pine);
+  --primary-foreground: #161d19;
+  --secondary: var(--panel-soft);
+  --secondary-foreground: var(--ink);
+  --muted: var(--panel-soft);
+  --muted-foreground: var(--ink-soft);
+  --accent: var(--accent-soft);
+  --accent-foreground: var(--ink);
+  --destructive: var(--danger);
+  --destructive-foreground: #161d19;
+  --border: var(--line);
+  --input: var(--line);
+  --ring: var(--pine-soft);
+}
+
+@theme inline {
+  --color-paper: var(--paper);
+  --color-panel: var(--panel);
+  --color-panel-soft: var(--panel-soft);
+  --color-ink: var(--ink);
+  --color-ink-soft: var(--ink-soft);
+  --color-line: var(--line);
+  --color-pine: var(--pine);
+  --color-pine-soft: var(--pine-soft);
+  --color-accent-soft: var(--accent-soft);
+  --color-danger: var(--danger);
+  --color-warn: var(--warn);
+
+  /* shadcn-vue token 映射 */
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+html {
+  background-color: var(--paper);
+  color: var(--ink);
+}
+
+body {
+  font-family:
+    "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system,
+    "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}

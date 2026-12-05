@@ -4,7 +4,7 @@
 
 ## 当前阶段
 
-Phase 1 — 现状盘点与关键修复（收尾）。
+Phase 2 — 新前端、概览与书库（基础实现进行中）。
 
 ## 真实基线（本次实测）
 
@@ -90,9 +90,10 @@ Phase 1 — 现状盘点与关键修复（收尾）。
   本次全量测试通过。简体中文目标目前映射为模型提示词 `simplified chinese`，没有
   后处理归一化；历史可靠性报告记录过简体目标混入繁体的真实样例。本环境缺少私有
   测试书籍与 API 密钥，无法安全重跑真实模型样例；该项保留为待真实样本验收，不宣称已解决。
-- Phase 2：尚未开始。下一步建立新前端脚手架与概览/书库基础页面；旧前端继续保留。
-  （工作区核查于 2026-12-05：`git worktree list --porcelain` 仅有本仓库
-  main 一个工作树；Phase 1 提交 `d78dc29` 已在其后本地落盘。）
+- Phase 2：已建立 Vue 3 + TypeScript + Vite 新前端并接入 `/next/` 并行入口；实现可折叠桌面导航、移动端抽屉、响应布局、中文与英文文案、概览、书库、书籍详情、封面读取 API，以及 API/SSE 客户端与任务状态管理。旧前端仍保留。
+  - 实测通过：`npm run typecheck`、`npm test`（Vitest：1 个文件、4 项通过）、`npm run build`；最新折叠导航改动后的 `npm run typecheck` 和 `npm run build` 也通过。后端 `tests/test_webui_books_flow.py` 通过轻量 ASGI app 挂载生产路由，以合成 EPUB 验证 multipart 上传→列表→元数据/目录→封面和缓存、同名及并发同名上传不覆盖、同秒同大小源书更改后缓存失效，**7 passed / 8 warnings**；`tests/test_webui_epub_cover.py tests/test_webui_frontend_next.py` 为 **5 passed / 1 warning**；相关 Python 文件 `py_compile` 与 `git diff --check` 通过。ASGI 测试使用新建 `/tmp` 目录运行，未启动主应用调度器。
+  - 尚未验收：390×844、768×1024、1366×768、1920×1080 四种真实浏览器视口；用户界面连接真实运行中的后端后上传并查看详情。临时预览服务可以启动，但 Chrome 在沙箱中因 crashpad 权限退出，Firefox 启动被系统 Snap 限制拦截，应用内浏览器初始化超时；当前不以构建或合成 API 测试代替浏览器验收。
+  - Phase 2 基础改动已本地提交为 `9c861ac`，浏览器视口与真实服务验收仍待完成。工作区核查于 2026-12-05：`git worktree list --porcelain` 仅有本仓库 main 一个工作树；Phase 1 提交 `d78dc29` 已在其后本地落盘。
 
 ## Phase 1.3 缺口核查
 
@@ -108,9 +109,12 @@ Phase 1 — 现状盘点与关键修复（收尾）。
 
 ## 阻塞 / 待验收
 
-- Claude Code 委托：用户已明确授权沙箱外调用，并已记录于 `AGENTS.md`。本次发现
-  `cc-delegate` 技能要求的版本化 runner（`tools/cc_delegate.py`）及相关验收测试
-  不在此工作区；技能说明的两项委托安全门槛也未有本地验收证据。本次未绕过该门槛
-  发起新的 GLM 调用。后续先按可用的安全调用路径确认，不重复询问沙箱外授权。
+- Claude Code 委托：前端 scaffold 阶段三次 GLM 调用均以 `error_max_turns` 结束，已知成本
+  **$5.691312**。本次追加一次 180 秒调用超时（无结构化结果，成本未知）、一次可调用性诊断
+  成功（`$0.103620`）和三次 Phase 2 定向调用（均以轮数上限结束，已知成本 `$1.280488`）；
+  合计已知成本 **$7.075420**，另有一次超时成本未知。定向调用在轮数上限前留下了书籍流程
+  测试及上传保护改动，主控审查后自行运行验收。所有调用使用用户批准的沙箱外权限与
+  `--permission-mode acceptEdits`。`cc-delegate` 技能要求的版本化 runner `tools/cc_delegate.py`
+  不在此工作区；不重复询问沙箱外授权，也不重试相同的宽泛任务。
 - Kindle 实机试读、EPUBCheck、Calibre AZW3 转换：无设备/依赖未实测，
   待环境具备后按 Phase 4/6 验收，不以浏览器或离线工具冒充实机结果。
