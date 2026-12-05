@@ -24,6 +24,11 @@ export function formatIsoTime(iso: string | null): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
+/** Scheduler timestamps are naive server-local times, not UTC instants. */
+export function formatServerTime(value: string | null): string {
+  return value ? value.replace('T', ' ') : '—'
+}
+
 export function formatCountdown(seconds: number): string {
   if (seconds <= 0) return '0:00'
   const h = Math.floor(seconds / 3600)

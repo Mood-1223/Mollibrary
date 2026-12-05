@@ -1463,8 +1463,47 @@ class ScheduleManager:
         self.start_hm: str = data.get("start", "23:00")
         self.end_hm: str = data.get("end", "07:00")
         self.auto_resume: bool = data.get("auto_resume", True)
-        self.task: dict = data.get("task", {})
-        self.completed: bool = bool(data.get("completed"))
+        legacy_task = data.get("task", {})
+        saved_queue = data.get("queue")
+        def clean_saved_task(item: dict) -> dict:
+            clean = dict(item)
+            clean.pop("api_key", None)
+            clean.pop("resume", None)
+            clean.pop("restart", None)
+            return _scrub_payload_urls(clean)
+
+        if isinstance(saved_queue, list):
+            self.queue: list[dict] = [clean_saved_task(item) for item in saved_queue if isinstance(item, dict)]
+        else:
+            self.queue = [clean_saved_task(legacy_task)] if isinstance(legacy_task, dict) and legacy_task.get("book") else []
+        try:
+            stored_index = int(data.get("queue_index", 0))
+        except (TypeError, ValueError):
+            stored_index = 0
+        saved_completed = data.get("completed_books")
+        if isinstance(saved_completed, list):
+            self.completed_books: set[str] = {str(name).casefold() for name in saved_completed if name}
+        else:
+            legacy_end = len(self.queue) if data.get("completed") else max(0, stored_index)
+            self.completed_books = {
+                Path(item.get("book", "")).name.casefold()
+                for item in self.queue[:legacy_end] if item.get("book")
+            }
+        if self.queue:
+            self.queue_index = next(
+                (i for i, item in enumerate(self.queue)
+                 if Path(item.get("book", "")).name.casefold() not in self.completed_books),
+                len(self.queue) - 1,
+            )
+            self.completed = all(
+                Path(item.get("book", "")).name.casefold() in self.completed_books
+                for item in self.queue
+            )
+            self.task: dict = self.queue[self.queue_index]
+        else:
+            self.queue_index = 0
+            self.task = clean_saved_task(legacy_task) if isinstance(legacy_task, dict) else {}
+            self.completed = bool(data.get("completed"))
         self.attempted_window: Optional[str] = None
         self.revision = 0
         self.events: deque[str] = deque(maxlen=200)
@@ -1475,6 +1514,8 @@ class ScheduleManager:
         save_json(SCHEDULE_PATH, {
             "enabled": self.enabled, "start": self.start_hm, "end": self.end_hm,
             "auto_resume": self.auto_resume, "task": self.task,
+            "queue": self.queue, "queue_index": self.queue_index,
+            "completed_books": sorted(self.completed_books),
             "completed": self.completed,
         })
 
@@ -1524,6 +1565,31 @@ class ScheduleManager:
             except Exception as exc:  # 调度器自身错误不应致命
                 self.log(f"调度器错误: {exc}")
 
+    def _mark_queue_item_complete(self, book_name: str) -> None:
+        if self.queue:
+            self.completed_books.add(Path(book_name).name.casefold())
+            self.queue_index = next(
+                (i for i, item in enumerate(self.queue)
+                 if Path(item.get("book", "")).name.casefold() not in self.completed_books),
+                len(self.queue) - 1,
+            )
+            self.task = self.queue[self.queue_index]
+            self.completed = all(
+                Path(item.get("book", "")).name.casefold() in self.completed_books
+                for item in self.queue
+            )
+            if self.completed:
+                self.save()
+                self.log("计划队列已完成")
+                return
+            self.attempted_window = None
+            self.save()
+            self.log(f"队列已完成一本，准备启动第 {self.queue_index + 1} 项")
+            return
+        self.completed = True
+        self.save()
+        self.log("计划队列已完成")
+
     async def tick(self) -> None:
         now = datetime.now()
         in_win = self.enabled and self.in_window(now)
@@ -1531,7 +1597,8 @@ class ScheduleManager:
             self.log("已离开运行窗口或停用计划，正在暂停任务")
             await TASK.stop()
             return
-        if not in_win or not self.task.get("book") or self.completed:
+        current_task = self.queue[self.queue_index] if self.queue else self.task
+        if not in_win or not current_task.get("book") or self.completed:
             return
         if TASK.state in ("running", "stopping"):
             return
@@ -1549,20 +1616,24 @@ class ScheduleManager:
 
         def complete() -> None:
             if self.revision == revision:
-                self.completed = True
-                self.save()
-                self.log("计划任务已完成")
+                self._mark_queue_item_complete(task["book"])
 
         self.log(f"进入运行窗口 {self.start_hm}-{self.end_hm}，自动启动任务")
         try:
-            book = safe_book_path(self.task["book"])
-            source = (self.task.get("model_source") or "").strip().lower()
+            task = self.queue[self.queue_index] if self.queue else self.task
+            book = safe_book_path(task["book"])
+            existing_output = book.with_name(f"{book.stem}_bilingual{book.suffix.lower()}")
+            if existing_output.is_file():
+                self.log(f"跳过已有双语成品的书籍：{book.name}")
+                self._mark_queue_item_complete(book.name)
+                return
+            source = (task.get("model_source") or "").strip().lower()
             if source in ("cloud", "local"):
                 # 新档案：到点才按 model_source 解析接口与密钥——本地端口 / 云端 Key
                 # 始终用最新 profile，计划档案里永远没有 api_key。
                 # resolved 里的空值（如云端暂未配置）不覆盖任务存档值
                 resolved = resolve_model_profile(source)
-                payload = {**self.task,
+                payload = {**task,
                            **{k: v for k, v in resolved.items() if v not in ("", None)}}
                 if source == "local":
                     # 定时任务同样过本地健康门禁：服务未就绪就推迟到下个窗口，
@@ -1573,10 +1644,10 @@ class ScheduleManager:
                 # 旧档案（无 model_source）：沿用旧语义——存档 api_base 优先，
                 # Key 仅当与云端配置同源时携带
                 config = load_json(CONFIG_PATH, {})
-                base = self.task.get("api_base", config.get("api_base", ""))
+                base = task.get("api_base", config.get("api_base", ""))
                 same_base = (base or "").rstrip("/") == (config.get("api_base") or "").rstrip("/")
-                payload = {**self.task, "api_base": base,
-                           "model_name": self.task.get("model_name") or config.get("model_name"),
+                payload = {**task, "api_base": base,
+                           "model_name": task.get("model_name") or config.get("model_name"),
                            "api_key": config.get("api_key", "") if same_base else "",
                            "model_source": "cloud"}
             resume = self.auto_resume and read_bin_count(book)
@@ -1595,6 +1666,18 @@ class ScheduleManager:
             "task_model_source": self.task.get("model_source") or "cloud",
             "task_source_language": self.task.get("source_language") or "auto",
             "task_language": self.task.get("language") or None,
+            "queue_index": self.queue_index,
+            "queue_length": len(self.queue),
+            "queue": [
+                {
+                    **{key: value for key, value in item.items()
+                       if key not in {"api_key", "resume", "restart"}},
+                    "book": Path(item.get("book", "")).name,
+                        "state": ("completed" if Path(item.get("book", "")).name.casefold() in self.completed_books
+                                  else "current" if i == self.queue_index else "pending"),
+                }
+                for i, item in enumerate(self.queue)
+            ],
             "in_window": self.in_window(),
             "next_action": action, "next_at": when.isoformat(timespec="seconds"),
             "countdown": countdown,
@@ -2220,6 +2303,7 @@ class SchedulePayload(BaseModel):
     end: Optional[str] = None
     auto_resume: Optional[bool] = None
     task: Optional[dict] = None
+    queue: Optional[list[dict]] = None
 
 
 @app.get("/api/schedule")
@@ -2236,22 +2320,41 @@ async def put_schedule(p: SchedulePayload) -> dict:
     if start == end:
         raise HTTPException(400, "开始和结束时间必须不同")
 
-    task = None
-    if p.task is not None:
-        try:
-            task = StartPayload(**p.task).model_dump()
-        except ValueError as exc:
-            raise HTTPException(400, "任务参数无效") from exc
-        book = safe_book_path(task["book"])
-        if not book.is_file() or book.suffix.lower().lstrip(".") not in SUPPORTED_EXT:
-            raise HTTPException(404, "书库中找不到此书")
-        if task["test"]:
-            raise HTTPException(400, "请选择正式翻译任务加入定时计划")
-        task["book"] = book.name
-        task.pop("api_key")
-        task.pop("resume")
-        task.pop("restart")  # 定时计划只续译，绝不从头重译
-        task = _scrub_payload_urls(task)  # 计划档不落任何代理/URL 凭据
+    queue = None
+    if p.queue is not None or p.task is not None:
+        if TASK.state in ("running", "stopping") and TASK.started_by_scheduler:
+            raise HTTPException(409, "定时队列正在运行，暂不能替换队列")
+        raw_tasks = p.queue if p.queue is not None else [p.task]
+        if len(raw_tasks) > 50:
+            raise HTTPException(400, "定时队列最多包含 50 本书")
+        queue = []
+        seen_books: set[str] = set()
+        for raw_task in raw_tasks:
+            try:
+                task = StartPayload(**raw_task).model_dump()
+            except ValueError as exc:
+                raise HTTPException(400, "任务参数无效") from exc
+            book = safe_book_path(task["book"])
+            if not book.is_file() or book.suffix.lower().lstrip(".") not in SUPPORTED_EXT:
+                raise HTTPException(404, "书库中找不到此书")
+            if task["test"]:
+                raise HTTPException(400, "请选择正式翻译任务加入定时计划")
+            if book.name.casefold() in seen_books:
+                raise HTTPException(400, "定时队列中不能重复添加同一本书")
+            has_saved_completion = (
+                book.name.casefold() in SCHEDULER.completed_books
+                and any(Path(item.get("book", "")).name.casefold() == book.name.casefold()
+                        for item in SCHEDULER.queue)
+            )
+            existing_output = book.with_name(f"{book.stem}_bilingual{book.suffix.lower()}")
+            if existing_output.is_file() and not has_saved_completion:
+                raise HTTPException(409, "这本书已有双语成品，不能加入定时队列")
+            seen_books.add(book.name.casefold())
+            task["book"] = book.name
+            task.pop("api_key")
+            task.pop("resume")
+            task.pop("restart")  # 定时计划只续译，绝不从头重译
+            queue.append(_scrub_payload_urls(task))  # 计划档不落任何 URL 凭据
 
     SCHEDULER.start_hm = start
     SCHEDULER.end_hm = end
@@ -2261,9 +2364,30 @@ async def put_schedule(p: SchedulePayload) -> dict:
         SCHEDULER.enabled = p.enabled
     if p.auto_resume is not None:
         SCHEDULER.auto_resume = p.auto_resume
-    if task is not None:
-        SCHEDULER.task = task
-        SCHEDULER.completed = False
+    if queue is not None:
+        SCHEDULER.queue = queue
+        if p.queue is None:
+            # Legacy single-task binding intentionally starts that task as a fresh schedule item.
+            SCHEDULER.completed_books = set()
+        else:
+            queue_books = {Path(item.get("book", "")).name.casefold() for item in queue}
+            SCHEDULER.completed_books.intersection_update(queue_books)
+        if queue:
+            SCHEDULER.queue_index = next(
+                (i for i, item in enumerate(queue)
+                 if Path(item.get("book", "")).name.casefold() not in SCHEDULER.completed_books),
+                len(queue) - 1,
+            )
+            SCHEDULER.task = queue[SCHEDULER.queue_index]
+            SCHEDULER.completed = all(
+                Path(item.get("book", "")).name.casefold() in SCHEDULER.completed_books
+                for item in queue
+            )
+        else:
+            SCHEDULER.queue_index = 0
+            SCHEDULER.task = {}
+            SCHEDULER.completed_books.clear()
+            SCHEDULER.completed = False
         SCHEDULER.attempted_window = None
         SCHEDULER.revision += 1
     SCHEDULER.save()

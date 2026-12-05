@@ -15,6 +15,7 @@ import type {
   OutputLocation,
   OutputRow,
   ScheduleStatus,
+  ScheduleUpdatePayload,
   ServerInfo,
   TaskLogsResult,
   TaskStartPayload,
@@ -53,6 +54,7 @@ export const api = {
   verifyModel: (payload: ModelVerificationPayload) =>
     post<ModelVerificationResult>('/api/model/verify', payload),
   schedule: () => get<ScheduleStatus>('/api/schedule'),
+  saveSchedule: (payload: ScheduleUpdatePayload) => put<ScheduleStatus>('/api/schedule', payload),
   docStatus: () => get<DocTaskStatus>('/api/doc/status'),
 
   outputs: () => get<OutputRow[]>('/api/outputs'),

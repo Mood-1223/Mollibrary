@@ -79,11 +79,13 @@ describe('model settings API', () => {
       model_source: 'local', api_key: '', api_base: '', model_name: '', api_style: '',
       translation_profile: 'standard', language: 'zh-hans', source_language: 'auto',
     })
+    await api.saveSchedule({ enabled: true, start: '23:00', end: '07:00', auto_resume: true, queue: [] })
 
     expect(fetchMock.mock.calls.map(([url, init]) => [url, (init as RequestInit).method])).toEqual([
       ['/api/config', 'PUT'],
       ['/api/models/fetch', 'POST'],
       ['/api/model/verify', 'POST'],
+      ['/api/schedule', 'PUT'],
     ])
     expect(JSON.parse(fetchMock.mock.calls[1]![1]!.body as string)).toMatchObject({ api_key: '****masked' })
     expect(JSON.parse(fetchMock.mock.calls[2]![1]!.body as string)).toMatchObject({ model_source: 'local', api_key: '' })
