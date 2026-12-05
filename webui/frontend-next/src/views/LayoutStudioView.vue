@@ -1,0 +1,232 @@
+<script setup lang="ts">
+import { computed, reactive, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { BookOpen, RotateCcw, Save, Trash2 } from 'lucide-vue-next'
+import { Button } from '@/components/ui/button'
+import { Badge } from '@/components/ui/badge'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import {
+  cloneLayoutSettings,
+  createLayoutPreset,
+  loadLayoutPresets,
+  ORIGINAL_DEFAULT_ID,
+  saveLayoutPresets,
+  type LayoutPreset,
+  type LayoutSettings,
+} from '../lib/layout-presets'
+
+const { t } = useI18n()
+const presets = ref<LayoutPreset[]>(loadLayoutPresets())
+const selectedId = ref(ORIGINAL_DEFAULT_ID)
+const draft = reactive<LayoutSettings>(cloneLayoutSettings(presets.value[0]!.settings))
+const presetName = ref('')
+const notice = ref('')
+
+const selectedPreset = computed(() => presets.value.find((preset) => preset.id === selectedId.value)
+  ?? presets.value[0]!)
+const sides = ['source', 'translation'] as const
+const previewPairs = [
+  { source: 'The room was quiet. Rain tapped against the window.', translation: '房间里很安静。雨点敲打着窗户。' },
+  { source: 'Mara set down her book and listened.', translation: '玛拉放下书，静静地听着。' },
+  { source: 'Somewhere in the house, the old clock kept time.', translation: '屋子某处，那只老钟仍在滴答作响。' },
+]
+const previewBlocks = computed(() => {
+  if (draft.readingOrder === 'source-only') return previewPairs.map((pair) => ({ side: 'source' as const, text: pair.source }))
+  if (draft.readingOrder === 'translation-only') return previewPairs.map((pair) => ({ side: 'translation' as const, text: pair.translation }))
+  return previewPairs.flatMap((pair) => draft.readingOrder === 'source-first'
+    ? [{ side: 'source' as const, text: pair.source }, { side: 'translation' as const, text: pair.translation }]
+    : [{ side: 'translation' as const, text: pair.translation }, { side: 'source' as const, text: pair.source }])
+})
+
+function choosePreset(): void {
+  Object.assign(draft, cloneLayoutSettings(selectedPreset.value.settings))
+}
+
+watch(selectedId, choosePreset)
+
+function fontFamily(side: 'source' | 'translation'): string {
+  const family = draft[side].fontFamily
+  if (family === 'serif') return 'Georgia, "Times New Roman", serif'
+  if (family === 'sans') return 'Arial, Helvetica, sans-serif'
+  return 'inherit'
+}
+
+function textStyle(side: 'source' | 'translation'): Record<string, string | number> {
+  const value = draft[side]
+  return {
+    fontFamily: fontFamily(side),
+    fontSize: `${value.fontSize}px`,
+    fontWeight: value.fontWeight,
+    color: `rgb(${value.inkGray}, ${value.inkGray}, ${value.inkGray})`,
+    lineHeight: value.lineHeight,
+    textAlign: value.alignment,
+    textIndent: value.indent ? '1.4em' : '0',
+    marginBottom: `${value.paragraphGap}px`,
+  }
+}
+
+function saveSelected(): void {
+  if (selectedPreset.value.immutable) return
+  presets.value = presets.value.map((preset) => preset.id === selectedPreset.value.id
+    ? { ...preset, settings: cloneLayoutSettings(draft) }
+    : preset)
+  saveLayoutPresets(presets.value)
+  notice.value = t('layout.saved')
+}
+
+function saveAsNew(): void {
+  const name = presetName.value.trim()
+  if (!name) {
+    notice.value = t('layout.nameRequired')
+    return
+  }
+  const preset = createLayoutPreset(name, draft)
+  presets.value = [...presets.value, preset]
+  saveLayoutPresets(presets.value)
+  selectedId.value = preset.id
+  presetName.value = ''
+  notice.value = t('layout.saved')
+}
+
+function deleteSelected(): void {
+  if (selectedPreset.value.immutable) return
+  presets.value = presets.value.filter((preset) => preset.id !== selectedPreset.value.id)
+  saveLayoutPresets(presets.value)
+  selectedId.value = ORIGINAL_DEFAULT_ID
+  notice.value = t('layout.deleted')
+}
+
+function resetDraft(): void {
+  choosePreset()
+  notice.value = ''
+}
+</script>
+
+<template>
+  <div class="mx-auto max-w-7xl space-y-5">
+    <header class="flex flex-wrap items-start justify-between gap-3">
+      <div>
+        <h2 class="text-lg font-semibold text-ink">{{ t('layout.title') }}</h2>
+        <p class="text-sm text-ink-soft">{{ t('layout.subtitle') }}</p>
+      </div>
+      <Badge variant="secondary">{{ t('layout.levelOne') }}</Badge>
+    </header>
+
+    <p v-if="notice" class="rounded-lg border border-pine/30 bg-accent-soft px-4 py-3 text-sm text-ink" role="status">{{ notice }}</p>
+
+    <div class="grid min-w-0 gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(320px,0.8fr)]">
+      <div class="min-w-0 space-y-4">
+        <Card>
+          <CardHeader>
+            <CardTitle class="text-base">{{ t('layout.presets') }}</CardTitle>
+            <CardDescription>{{ t('layout.presetHint') }}</CardDescription>
+          </CardHeader>
+          <CardContent class="space-y-3">
+            <label class="block space-y-1.5 text-sm font-medium text-ink">
+              <span>{{ t('layout.choosePreset') }}</span>
+              <select v-model="selectedId" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm">
+                <option v-for="preset in presets" :key="preset.id" :value="preset.id">
+                  {{ preset.immutable ? t('layout.originalDefault') : preset.name }}
+                </option>
+              </select>
+            </label>
+            <div class="flex flex-wrap gap-2">
+              <Button type="button" variant="outline" :disabled="selectedPreset.immutable" @click="saveSelected"><Save class="size-4" />{{ t('layout.saveChanges') }}</Button>
+              <Button type="button" variant="ghost" :disabled="selectedPreset.immutable" @click="deleteSelected"><Trash2 class="size-4" />{{ t('layout.deletePreset') }}</Button>
+              <Button type="button" variant="ghost" @click="resetDraft"><RotateCcw class="size-4" />{{ t('layout.reset') }}</Button>
+            </div>
+            <div class="flex flex-wrap gap-2">
+              <input v-model="presetName" type="text" maxlength="60" class="min-w-0 flex-1 rounded-md border border-line bg-panel px-3 py-2 text-sm" :placeholder="t('layout.presetName')" />
+              <Button type="button" variant="outline" @click="saveAsNew"><Save class="size-4" />{{ t('layout.saveAs') }}</Button>
+            </div>
+          </CardContent>
+        </Card>
+
+        <div class="grid gap-4 md:grid-cols-2">
+          <Card v-for="side in sides" :key="side">
+            <CardHeader>
+              <CardTitle class="text-base">{{ side === 'source' ? t('layout.sourceText') : t('layout.translationText') }}</CardTitle>
+            </CardHeader>
+            <CardContent class="space-y-3">
+              <label class="block space-y-1 text-sm text-ink">
+                <span>{{ t('layout.font') }}</span>
+                <select v-model="draft[side].fontFamily" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm">
+                  <option value="original">{{ t('layout.fontOriginal') }}</option>
+                  <option value="serif">{{ t('layout.fontSerif') }}</option>
+                  <option value="sans">{{ t('layout.fontSans') }}</option>
+                </select>
+              </label>
+              <label class="block space-y-1 text-sm text-ink">
+                <span>{{ t('layout.fontSize') }} · {{ draft[side].fontSize }} px</span>
+                <input v-model.number="draft[side].fontSize" type="range" min="12" max="28" class="w-full accent-pine" />
+              </label>
+              <label class="block space-y-1 text-sm text-ink">
+                <span>{{ t('layout.weight') }}</span>
+                <select v-model="draft[side].fontWeight" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm">
+                  <option value="normal">{{ t('layout.weightRegular') }}</option>
+                  <option value="bold">{{ t('layout.weightBold') }}</option>
+                </select>
+              </label>
+              <label class="block space-y-1 text-sm text-ink">
+                <span>{{ t('layout.gray') }} · {{ draft[side].inkGray }}</span>
+                <input v-model.number="draft[side].inkGray" type="range" min="0" max="180" class="w-full accent-pine" />
+              </label>
+              <label class="block space-y-1 text-sm text-ink">
+                <span>{{ t('layout.lineHeight') }} · {{ draft[side].lineHeight.toFixed(1) }}</span>
+                <input v-model.number="draft[side].lineHeight" type="range" min="1.2" max="2.2" step="0.1" class="w-full accent-pine" />
+              </label>
+              <label class="block space-y-1 text-sm text-ink">
+                <span>{{ t('layout.paragraphGap') }} · {{ draft[side].paragraphGap }} px</span>
+                <input v-model.number="draft[side].paragraphGap" type="range" min="0" max="32" class="w-full accent-pine" />
+              </label>
+              <div class="flex flex-wrap items-center justify-between gap-2 text-sm text-ink">
+                <label class="inline-flex items-center gap-2">
+                  <span>{{ t('layout.alignment') }}</span>
+                  <select v-model="draft[side].alignment" class="rounded-md border border-line bg-panel px-2 py-1">
+                    <option value="left">{{ t('layout.alignLeft') }}</option>
+                    <option value="justify">{{ t('layout.alignJustify') }}</option>
+                  </select>
+                </label>
+                <label class="inline-flex items-center gap-2"><input v-model="draft[side].indent" type="checkbox" class="accent-pine" />{{ t('layout.indent') }}</label>
+              </div>
+            </CardContent>
+          </Card>
+        </div>
+
+        <Card>
+          <CardHeader><CardTitle class="text-base">{{ t('layout.page') }}</CardTitle></CardHeader>
+          <CardContent class="space-y-3">
+            <label class="block space-y-1 text-sm text-ink">
+              <span>{{ t('layout.margin') }} · {{ draft.pageMargin }} px</span>
+              <input v-model.number="draft.pageMargin" type="range" min="16" max="80" class="w-full accent-pine" />
+            </label>
+            <label class="block space-y-1 text-sm text-ink">
+              <span>{{ t('layout.readingOrder') }}</span>
+              <select v-model="draft.readingOrder" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm">
+                <option value="source-first">{{ t('layout.sourceFirst') }}</option>
+                <option value="translation-first">{{ t('layout.translationFirst') }}</option>
+                <option value="translation-only">{{ t('layout.translationOnly') }}</option>
+                <option value="source-only">{{ t('layout.sourceOnly') }}</option>
+              </select>
+            </label>
+          </CardContent>
+        </Card>
+      </div>
+
+      <Card class="h-fit xl:sticky xl:top-4">
+        <CardHeader>
+          <CardTitle class="flex items-center gap-2 text-base"><BookOpen class="size-4 text-pine" />{{ t('layout.preview') }}</CardTitle>
+          <CardDescription>{{ t('layout.previewHint') }}</CardDescription>
+        </CardHeader>
+        <CardContent class="flex flex-col items-center gap-3">
+          <Badge variant="secondary">{{ t('layout.exampleText') }}</Badge>
+          <article class="w-full max-w-[27rem] overflow-auto rounded-xl border border-line bg-white text-left shadow-inner" style="aspect-ratio: 79 / 105; color-scheme: light" :style="{ padding: `${draft.pageMargin}px` }">
+            <h3 class="mb-5 text-center text-base font-semibold" style="color: rgb(52, 52, 52)">{{ t('layout.previewChapter') }}</h3>
+            <p v-for="(block, index) in previewBlocks" :key="`${block.side}-${index}`" :style="textStyle(block.side)">{{ block.text }}</p>
+          </article>
+          <p class="max-w-[27rem] text-center text-xs text-ink-soft">{{ t('layout.deviceRatio') }}</p>
+        </CardContent>
+      </Card>
+    </div>
+  </div>
+</template>

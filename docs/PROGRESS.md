@@ -4,7 +4,7 @@
 
 ## 当前阶段
 
-Phase 3 — 翻译工作台、模型中心、顺序队列与定时调度（实现进行中；Phase 2 浏览器验收仍待完成）。
+Phase 3 真实模型验收仍待可用配置；Phase 4.1 一级排版预览已实现。Phase 2 浏览器验收仍待完成。
 
 ## 真实基线（本次实测）
 
@@ -137,6 +137,14 @@ Phase 3 — 翻译工作台、模型中心、顺序队列与定时调度（实�
 - 本次实测：`tests/test_epub_segments.py tests/test_checkpoint_reliability.py` **44 passed / 58 warnings**；`tests/test_webui_profiles.py -k 'build_command or single_sentence'` **3 passed / 43 deselected**；前端 `npm run typecheck` 通过，`npm test` **3 个文件、16 项通过**，`npm run build` 通过；Python `py_compile` 与按 CLI 文件 CRLF 规则执行的 `git -c core.whitespace=cr-at-eol diff --check` 通过。
 - 尚未连接真实模型。本模式只用离线样例验收英文缩写、中文句界/引号、超长单句与 EPUB 原文译文对齐。
 - 下一步：取得可用模型与合法样本后，完成 Phase 3 要求的真实试译、正式翻译、暂停恢复、服务重启续传及定时窗口验收；并完成 Phase 2 浏览器视口验收。
+
+## Phase 4.1 统一排版参数与一级即时预览（实现完成，交互验收待做）
+
+- 新增 `/next/layout` 排版工作台，使用统一 `LayoutSettings` 参数对象管理原文/译文字体、字号、字重、RGB 灰度、行距、段距、对齐、首行缩进、页边距和阅读顺序。字体当前提供继承默认、系统衬线、系统无衬线选项；尚未打包开源字体文件。
+- 新增不可覆盖/删除的“原始默认”预设；个人预设可另存、修改、删除，存储在当前浏览器的 localStorage。加载时校验参数并忽略损坏数据。
+- 一级预览使用明确标记的内置示例文本，按 Kindle Oasis 79:105 屏幕比例显示。参数改动立即更新 HTML/CSS 预览；没有 EPUB 重打包或模型调用。真实试译文本读取、单双屏 EPUB.js 阅读、分页与导出都未实现。
+- 本次验证：前端 `npm run typecheck` 通过，`npm test` **4 个文件、19 项通过**，`npm run build` 通过；`git diff --check` 通过。真实浏览器视口与手动预设交互尚未验证。
+- 下一步：用真实试译片段替换或补充示例预览，接入 EPUB.js 单屏阅读器，再扩展双屏章节同步；随后实现零重译排版、EPUB 校验与 Calibre 导出。
 
 ## 阻塞 / 待验收
 
