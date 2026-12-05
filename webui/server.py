@@ -37,7 +37,7 @@ from typing import Any, Callable, Optional
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -59,6 +59,7 @@ LOCAL_MODEL_PATH = HERE / "local_model.json"
 SCHEDULE_PATH = HERE / "schedule.json"
 LAST_TASK_PATH = HERE / "last_task.json"
 DIST_DIR = HERE / "frontend" / "dist"
+NEXT_DIST_DIR = HERE / "frontend-next" / "dist"
 
 HOST = os.environ.get("BBM_WEBUI_HOST", "127.0.0.1")
 PORT = int(os.environ.get("BBM_WEBUI_PORT", "8723"))
@@ -81,6 +82,8 @@ from book_maker.utils import (  # noqa: E402
     safe_httpx_kwargs,
     safe_proxy_desc,
 )
+from webui.routers.epub_cover import epub_cover_bytes  # noqa: E402
+from webui.routers.frontend_next import register_frontend_next  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # 持久化日志：webui/logs/server.log（轮转），运行时排错用，绝不写 dist/缓存目录
@@ -299,6 +302,48 @@ def parse_epub(book: Path) -> dict:
         "chapters": chapters,
         "paragraphs": sum(c["paragraphs"] for c in chapters),
     }
+
+
+# ---------------- EPUB 封面提取（/api/books/cover） ----------------
+
+# 只服务这些栅格格式；SVG 有脚本面、其余类型不用于封面，一律回落默认封面
+_MEDIA_TO_EXT = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp"}
+_CACHE_EXT_TO_MEDIA = {v: k for k, v in _MEDIA_TO_EXT.items()}
+_COVER_CACHE_DIR = RUNS_DIR / "covers"
+
+def _cover_cache_path(p: Path) -> Optional[Path]:
+    """已存在的封面缓存路径；缓存名含源文件 mtime+size，源文件一变即自然失效。"""
+    try:
+        st = p.stat()
+    except OSError:
+        return None
+    prefix = f"{version_key_for(p.stem)}-{st.st_mtime_ns}-{st.st_size}."
+    try:
+        for f in _COVER_CACHE_DIR.glob(prefix + "*"):
+            if f.is_file():
+                return f
+    except OSError:
+        return None
+    return None
+
+
+def _store_cover_cache(p: Path, data: bytes, media: str) -> None:
+    """写穿缓存并顺带清理同书旧缓存文件；失败不影响响应。"""
+    ext = _MEDIA_TO_EXT.get(media)
+    if ext is None:
+        return
+    try:
+        st = p.stat()
+        key = version_key_for(p.stem)
+        _COVER_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        target = _COVER_CACHE_DIR / f"{key}-{st.st_mtime_ns}-{st.st_size}.{ext}"
+        target.write_bytes(data)
+        prefix = f"{key}-"
+        for f in _COVER_CACHE_DIR.iterdir():
+            if f.name.startswith(prefix) and f != target and f.is_file():
+                f.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def mask_key(key: str) -> str:
@@ -1710,8 +1755,22 @@ async def upload_book(file: UploadFile = File(...)) -> dict:
     dest = safe_book_path(file.filename)
     if _task_targets(dest):
         raise HTTPException(409, "该书正在翻译中")
-    with open(dest, "wb") as f:
-        shutil.copyfileobj(file.file, f)
+    if dest.exists():
+        raise HTTPException(409, "同名书籍已存在")
+    fd, tmp_name = tempfile.mkstemp(dir=BOOKS_DIR, prefix=f".{dest.name}.", suffix=".part")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            shutil.copyfileobj(file.file, f)
+        try:
+            # 硬链接发布是原子的：若并发写入者已抢先创建 dest，会抛 FileExistsError
+            os.link(tmp, dest)
+        except FileExistsError:
+            raise HTTPException(409, "同名书籍已存在")
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    tmp.unlink(missing_ok=True)
     return book_row(dest)
 
 
@@ -1786,6 +1845,31 @@ def read_translation(name: str, preview: bool = False, chapter: Optional[str] = 
         "chapters": [{"value": name, "title": item.title or name} for name, item in items.items()],
         "blocks": blocks,
     }
+
+
+@app.get("/api/books/cover")
+def book_cover(name: str) -> Response:
+    """EPUB 封面图：只接受书库目录内的 .epub（safe_book_path），在内存中解析
+    OPF/封面引用后读取 ZIP 成员字节，绝不按成员名落盘（无 ZIP 路径穿越面）。
+    封面字节缓存到 webui/runs/covers/<key>-<mtime>-<size>.<ext>，源文件变化自动失效。"""
+    p = safe_book_path(name)
+    if not p.exists():
+        raise HTTPException(404, "文件不存在")
+    if p.suffix.lower() != ".epub":
+        raise HTTPException(404, "该格式没有封面")
+    cached = _cover_cache_path(p)
+    if cached is not None and cached.is_file():
+        media = _CACHE_EXT_TO_MEDIA.get(cached.suffix.lstrip("."))
+        if media is not None:
+            return Response(content=cached.read_bytes(), media_type=media,
+                            headers={"Cache-Control": "private, max-age=3600"})
+    got = epub_cover_bytes(p)
+    if got is None:
+        raise HTTPException(404, "未找到封面")
+    data, media = got
+    _store_cover_cache(p, data, media)
+    return Response(content=data, media_type=media,
+                    headers={"Cache-Control": "private, max-age=3600"})
 
 
 # ---------------- 术语库 ----------------
@@ -2922,6 +3006,9 @@ async def _doc_startup() -> None:
 
 
 # ---------------- 前端静态托管 ----------------
+
+# 新前端入口必须在旧 SPA catch-all 之前注册；其 /assets 与文档路由保持独立。
+register_frontend_next(app, NEXT_DIST_DIR)
 
 if DIST_DIR.exists():
     app.mount("/assets", StaticFiles(directory=DIST_DIR / "assets", check_dir=False), name="assets")
