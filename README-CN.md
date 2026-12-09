@@ -97,7 +97,7 @@ Debian/Ubuntu 若缺 Python：`sudo apt install python3.12 python3.12-venv`；Fe
 
 ### 启动器做了什么（bootstrap.py）
 
-首次运行自动完成：探测 Python 3.10–3.12 → 在项目内创建 `.venv` → 安装 `requirements.txt` 与 `webui/requirements-webui.txt`（约 2–5 分钟）→ 预检端口 → 启动服务。之后运行秒开（依赖无变化则跳过安装）。前端已构建在 `webui/frontend/dist`，无需 Node 环境。
+首次运行自动完成：探测 Python 3.10–3.12 → 在项目内创建 `.venv` → 安装 `requirements.txt` 与 `webui/requirements-webui.txt`（约 2–5 分钟）→ 预检端口 → 启动服务。之后运行秒开（依赖无变化则跳过安装）。前端已预构建：UI 2.0 在 `webui/frontend-next/dist`（由 `/next/` 提供），旧界面在 `webui/frontend/dist`（`/legacy/`），无需 Node 环境。
 
 启动器参数与环境变量：
 
@@ -356,7 +356,7 @@ Mollibrary 通过统一网络策略模块（`book_maker/network_policy.py`）管
 欢迎 Issue 与 PR：
 
 - 前端开发：`cd webui/frontend && npm install && npm run dev`（自动代理 `/api` 到 127.0.0.1:8723）；构建产物输出到 `frontend/dist`（已提交进 git，由后端直接托管），改动后需 `npm run build`
-- UI 2.0 开发：`cd webui/frontend-next && npm install && npm run dev`；开发服务器的 `/next/` 页面会将 `/api` 代理到 127.0.0.1:8723。运行 `npm run build` 后，新前端输出到 `frontend-next/dist`，由后端在 `/next/` 提供；根路径 `/` 默认重定向到 `/next/`，旧界面保留在 `/legacy/`。运行 `npm test`、`npm run typecheck`、`npm run typecheck:e2e` 检查前端；`npm run test:e2e` 会构建并用本机 Chrome 测试合成 EPUB 上传/详情/排版导出、文本 PDF 上传/分析/修订后重建并下载，以及安装了本地 RapidOCR 权重时的扫描 PDF 识别与校正页流程。测试数据隔离在 `/tmp`，不会调用翻译模型 API。
+- UI 2.0 开发：`cd webui/frontend-next && npm install && npm run dev`；开发服务器的 `/next/` 页面会将 `/api` 代理到 127.0.0.1:8723。运行 `npm run build` 后，新前端输出到 `frontend-next/dist`（已提交进 git，由后端在 `/next/` 提供）；根路径 `/` 默认重定向到 `/next/`，旧界面保留在 `/legacy/`。运行 `npm test`、`npm run typecheck`、`npm run typecheck:e2e` 检查前端；`npm run test:e2e` 会构建并用本机 Chrome 测试合成 EPUB 上传/详情/排版导出、文本 PDF 上传/分析/修订后重建并下载，以及安装了本地 RapidOCR 权重时的扫描 PDF 识别与校正页流程。测试数据隔离在 `/tmp`，不会调用翻译模型 API。
 - Python 侧：用启动器维护的 `.venv` 安装依赖，跑第 11 节的测试
 - 提交请保持改动聚焦，附复现步骤；文档处理子系统的设计规格见 [document_processing/DESIGN.md](./document_processing/DESIGN.md) 与 [document_processing/CONTRACT.md](./document_processing/CONTRACT.md)
 

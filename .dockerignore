@@ -33,6 +33,11 @@ log/
 !requirements-pdf.txt
 !webui/requirements-webui.txt
 !prompt_template_sample.txt
+# 前端许可证声明（public 源文件与 dist 构建产物均随镜像分发）
+!webui/frontend-next/public/THIRD_PARTY_LICENSES.txt
+!webui/frontend-next/public/fonts/LICENSE-Noto-CJK.txt
+!webui/frontend-next/dist/THIRD_PARTY_LICENSES.txt
+!webui/frontend-next/dist/fonts/LICENSE-Noto-CJK.txt
 webui/logs/
 webui/runs/
 webui/schedule.json

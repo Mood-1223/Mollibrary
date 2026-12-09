@@ -1,2 +1,5 @@
 node_modules/
-dist/
+
+# 注: dist/ 构建产物（UI 2.0）特意入库——覆盖根 .gitignore 的 dist/ 规则，克隆后无需 Node 环境即可进入新界面
+!dist/
+!dist/**
