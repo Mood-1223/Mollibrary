@@ -7,12 +7,14 @@
   - 解压后定位 llama-server（官方归档内层级偶有调整，按最深一致性搜索）。
 """
 
+from contextlib import contextmanager
 import hashlib
 import os
 import shutil
 import stat
 import sys
 import tarfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -66,6 +68,38 @@ def _progress(label, done, total, force=False):
 
 
 _progress.last = 0.0
+_progress_tls = threading.local()
+
+
+@contextmanager
+def progress_listener(callback):
+    """在当前线程内注册阶段/下载进度回调（供 WebUI 轮询，不改变既有函数签名）。"""
+    prev = getattr(_progress_tls, "cb", None)
+    _progress_tls.cb = callback
+    try:
+        yield
+    finally:
+        _progress_tls.cb = prev
+
+
+def emit_progress(stage, label="", done=0, total=0, speed_bps=0):
+    cb = getattr(_progress_tls, "cb", None)
+    if cb is None:
+        return
+    pct = round(done * 100.0 / total, 1) if total and total > 0 else None
+    if pct is not None:
+        pct = max(0.0, min(100.0, pct))
+    try:
+        cb({
+            "stage": stage,
+            "label": label,
+            "done": int(done or 0),
+            "total": int(total or 0),
+            "pct": pct,
+            "speed_bps": int(speed_bps or 0),
+        })
+    except Exception:
+        pass
 
 
 # 内置 GitHub 下载加速镜像（国内直连 github.com 常被重置连接）。
@@ -156,6 +190,9 @@ def _download_once(url, part, expect_sha, expect_size, label):
         hasher = hashlib.sha256()
         mode = "ab" if have else "wb"
         done = have
+        started_t = time.time()
+        last_emit = 0.0
+        emit_progress("download", label, done=done, total=total or 0, speed_bps=0)
         with open(part, mode) as f:
             if have:
                 f.seek(0)
@@ -173,8 +210,21 @@ def _download_once(url, part, expect_sha, expect_size, label):
                 hasher.update(b)
                 done += len(b)
                 _progress(label, done, total)
+                now = time.time()
+                if now - last_emit >= 0.4:
+                    elapsed = max(0.001, now - started_t)
+                    emit_progress(
+                        "download", label, done=done, total=total or 0,
+                        speed_bps=int((done - have) / elapsed),
+                    )
+                    last_emit = now
     finally:
         resp.close()
+    elapsed = max(0.001, time.time() - started_t)
+    emit_progress(
+        "download", label, done=done, total=total or done,
+        speed_bps=int((done - have) / elapsed),
+    )
     _progress(label, done, total, force=True)
     if _is_tty():
         sys.stdout.write("\n")
@@ -192,8 +242,11 @@ def ensure_file(urls, dest, expect_sha, expect_size, label):
     """确保 dest 存在且通过校验；否则按镜像顺序下载。返回 dest 路径。"""
     dest = Path(dest)
     if dest.exists() and (not expect_size or dest.stat().st_size == expect_size):
+        emit_progress("verifying_cache", label, done=0, total=0, speed_bps=0)
         if not expect_sha or sha256_file(dest) == expect_sha:
             print("[local-llm] 已缓存 %s：%s" % (label, dest), flush=True)
+            size = dest.stat().st_size
+            emit_progress("cached", label, done=size, total=size, speed_bps=0)
             return dest
         print("[local-llm] 缓存文件校验不符，重新下载 %s" % label, flush=True)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -292,6 +345,21 @@ def _move_into(src_dir, target):
         shutil.rmtree(target, ignore_errors=True)
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(src_dir), str(target))
+
+
+def find_cached_server(root, os_name=None, arch=None, kind="vulkan"):
+    """只读查找已解压缓存的 llama-server，不下载、不建目录。"""
+    os_name = os_name or devices.detect_os()
+    arch = arch or devices.detect_arch()
+    cache = cache_dir(root)
+    runtime_dir = cache / "runtime" / ("%s-%s-%s" % (manifest.LLAMA_TAG, kind, arch))
+    if not runtime_dir.exists():
+        return None
+    server_name = manifest.SERVER_NAME + (".exe" if os_name == "windows" else "")
+    for p in runtime_dir.rglob(server_name):
+        if p.is_file():
+            return p
+    return None
 
 
 def ensure_llama_runtime(root, os_name=None, arch=None, kind="vulkan"):

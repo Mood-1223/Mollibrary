@@ -229,7 +229,10 @@ def test_catalog_endpoint_lists_models_and_cache_status(local_model_env):
     result = server.local_model_catalog()
     assert result["default"] == manifest.DEFAULT_MODEL_KEY
     by_key = {m["key"]: m for m in result["models"]}
-    assert set(by_key) == {"hymt2-1.8b", "translategemma-4b", "hunyuan-mt-7b"}
+    assert set(by_key) == {
+        "hymt2-1.8b", "translategemma-4b", "hunyuan-mt-7b",
+        "index-translate-2b", "index-translate-9b",
+    }
     assert by_key["translategemma-4b"]["cached"] is True
     assert by_key["hymt2-1.8b"]["cached"] is False
     assert by_key["hunyuan-mt-7b"]["cached"] is False
@@ -278,3 +281,55 @@ def test_local_model_state_exposes_model_label(local_model_env):
     assert st["model_name"] == "hymt2-local"
     assert st["model_key"] == "translategemma-4b"
     assert st["model_label"] == manifest.MODEL_CATALOG["translategemma-4b"]["label"]
+
+
+def test_devices_endpoint_prefers_cached_runtime_vulkan_indices(local_model_env, monkeypatch):
+    from webui.local_llm import devices, fetch
+
+    fake_server = local_model_env / "llama-server.exe"
+    fake_server.write_text("", encoding="utf-8")
+    monkeypatch.setattr(devices, "detect_os", lambda: "windows")
+    monkeypatch.setattr(devices, "build_kind_for", lambda mode, os_name: "vulkan")
+    monkeypatch.setattr(fetch, "find_cached_server", lambda root, os_name=None, kind="vulkan": fake_server)
+    monkeypatch.setattr(devices, "enumerate_runtime_gpus", lambda srv: [
+        {"index": 0, "name": "AMD Radeon RX 9070 GRE", "via": "Vulkan"},
+    ])
+    monkeypatch.setattr(devices, "enumerate_gpus", lambda os_name=None: pytest.fail("should not fall back to WMI"))
+    result = server.local_model_devices()
+    assert result["devices"] == [{"index": 0, "name": "AMD Radeon RX 9070 GRE", "via": "Vulkan"}]
+
+
+def test_index_translate_catalog_passes_jinja_and_no_thinking_args():
+    from webui.local_llm import manifest, runtime
+
+    try:
+        manifest.select_model("index-translate-2b")
+        args = runtime.build_args("srv", "m.gguf", "127.0.0.1", 8724, 4096, 1, 4, "vulkan", 24,
+                                  extra_args=manifest.MODEL_EXTRA_ARGS)
+        assert "--jinja" in args
+        assert "--chat-template-kwargs" in args
+        assert '{"enable_thinking":false}' in args
+    finally:
+        manifest.select_model(manifest.DEFAULT_MODEL_KEY)
+
+
+def test_background_setup_records_live_progress_and_clears_on_done(local_model_env, monkeypatch):
+    import webui.local_llm as local_llm
+
+    seen_progress = []
+
+    def fake_stage(*_args, **_kwargs):
+        local_llm.fetch.emit_progress("download", "model.gguf", done=500, total=1000, speed_bps=250)
+        seen_progress.append(server.local_model_setup_status()["progress"])
+        return True
+
+    monkeypatch.setattr(local_llm, "stage", fake_stage)
+    monkeypatch.setattr(local_llm.runtime, "running_healthy", lambda _root: "http://127.0.0.1:8724/v1")
+    server._run_local_model_setup("auto", "index-translate-2b")
+    assert seen_progress == [{
+        "stage": "download", "label": "model.gguf",
+        "done": 500, "total": 1000, "pct": 50.0, "speed_bps": 250,
+    }]
+    status = server.local_model_setup_status()
+    assert status["state"] == "succeeded"
+    assert status["progress"] is None

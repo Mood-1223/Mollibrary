@@ -117,6 +117,13 @@ def _linux_pci():
     return gpus
 
 
+_WINDOWS_VIRTUAL_GPU_RE = re.compile(
+    r"virtual\s*display|microsoft\s+basic|parsec|gameviewer|indirect\s+display"
+    r"|spacedesk|citrix|vmware|remote\s+desktop",
+    re.I,
+)
+
+
 def _windows_wmi():
     out = _run([
         "powershell", "-NoProfile", "-Command",
@@ -129,7 +136,9 @@ def _windows_wmi():
         name = line.strip()
         if name:
             gpus.append({"name": name, "via": "wmi"})
-    return gpus
+    # 存在物理显卡时过滤虚拟显示器驱动，降低与 Vulkan 设备序号错位的概率
+    physical = [g for g in gpus if not _WINDOWS_VIRTUAL_GPU_RE.search(g["name"])]
+    return physical or gpus
 
 
 def _darwin_sp():

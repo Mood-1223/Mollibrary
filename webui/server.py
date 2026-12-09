@@ -60,7 +60,7 @@ LOCAL_MODEL_PATH = HERE / "local_model.json"
 _LOCAL_MODEL_SETUP_LOCK = Lock()
 _LOCAL_MODEL_SETUP_STATE = {
     "state": "idle", "mode": "", "model_key": "", "error": "",
-    "started_at": None, "finished_at": None,
+    "started_at": None, "finished_at": None, "progress": None,
 }
 SCHEDULE_PATH = Path(os.environ.get("BBM_WEBUI_SCHEDULE_PATH", HERE / "schedule.json"))
 LAST_TASK_PATH = HERE / "last_task.json"
@@ -2727,7 +2727,7 @@ async def local_model_health(model_source: str = "local") -> dict:
 
 
 class LocalModelSetupPayload(BaseModel):
-    model_config = {"extra": "forbid"}
+    model_config = {"extra": "forbid", "protected_namespaces": ()}
     mode: str = "auto"
     model_key: Optional[str] = None
 
@@ -2742,14 +2742,23 @@ def _run_local_model_setup(mode: str, model_key: Optional[str] = None) -> None:
     with _LOCAL_MODEL_SETUP_LOCK:
         _LOCAL_MODEL_SETUP_STATE.update(
             state="running", mode=mode, model_key=model_key or "", error="",
-            started_at=_LOCAL_MODEL_SETUP_STATE["started_at"] or time.time(), finished_at=None)
+            started_at=_LOCAL_MODEL_SETUP_STATE["started_at"] or time.time(),
+            finished_at=None, progress=None)
+
+    def _on_progress(event: dict) -> None:
+        with _LOCAL_MODEL_SETUP_LOCK:
+            if _LOCAL_MODEL_SETUP_STATE["state"] == "running":
+                _LOCAL_MODEL_SETUP_STATE["progress"] = dict(event)
+
     try:
+        from webui.local_llm import progress_listener
         from webui.local_llm import runtime as local_runtime
         from webui.local_llm import stage as stage_local_model
         kwargs: dict[str, Any] = {"configure": True, "local_mode": mode, "interactive": False}
         if model_key:
             kwargs["model_key"] = model_key
-        ready = stage_local_model(PROJECT_ROOT, **kwargs)
+        with progress_listener(_on_progress):
+            ready = stage_local_model(PROJECT_ROOT, **kwargs)
         active_base = local_runtime.running_healthy(PROJECT_ROOT) if ready else None
         if not active_base:
             # Do not let the WebUI keep routing to the pre-reconfiguration port.
@@ -2763,10 +2772,11 @@ def _run_local_model_setup(mode: str, model_key: Optional[str] = None) -> None:
         with _LOCAL_MODEL_SETUP_LOCK:
             _LOCAL_MODEL_SETUP_STATE.update(
                 state="failed", error=f"{type(exc).__name__}: {exc}"[:400],
-                finished_at=time.time())
+                finished_at=time.time(), progress=None)
         return
     with _LOCAL_MODEL_SETUP_LOCK:
-        _LOCAL_MODEL_SETUP_STATE.update(state="succeeded", error="", finished_at=time.time())
+        _LOCAL_MODEL_SETUP_STATE.update(
+            state="succeeded", error="", finished_at=time.time(), progress=None)
 
 
 @app.get("/api/local-model/catalog")
@@ -2804,11 +2814,21 @@ def local_model_catalog() -> dict:
 
 @app.get("/api/local-model/devices")
 def local_model_devices() -> dict:
-    """用户打开本地模型设置时按需枚举设备；健康轮询不重复扫描硬件。"""
-    from webui.local_llm import devices
+    """用户打开本地模型设置时按需枚举设备；健康轮询不重复扫描硬件。
+    已缓存 llama-server 时优先直接用其 --list-devices，确保与真实 Vulkan 序号完全一致。"""
+    from webui.local_llm import devices, fetch
     os_name = devices.detect_os()
     kind = devices.build_kind_for("auto", os_name)
-    rows = devices.enumerate_gpus(os_name=os_name)
+    rows = None
+    if kind == "vulkan":
+        cached_server = fetch.find_cached_server(PROJECT_ROOT, os_name=os_name, kind=kind)
+        if cached_server is not None:
+            try:
+                rows = devices.enumerate_runtime_gpus(cached_server)
+            except Exception:
+                rows = None
+    if not rows:
+        rows = devices.enumerate_gpus(os_name=os_name)
     return {"os": os_name, "gpu_supported": kind != "cpu", "devices": rows}
 
 
@@ -2837,7 +2857,7 @@ async def setup_local_model(payload: LocalModelSetupPayload,
             raise HTTPException(409, "本地模型配置或停止操作正在运行")
         _LOCAL_MODEL_SETUP_STATE.update(
             state="running", mode=mode, model_key=model_key or "", error="",
-            started_at=time.time(), finished_at=None)
+            started_at=time.time(), finished_at=None, progress=None)
     if model_key:
         background_tasks.add_task(_run_local_model_setup, mode, model_key)
     else:

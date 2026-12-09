@@ -242,6 +242,15 @@ export interface LocalModelDevices {
   devices: Array<{ index: number; name: string; via: string }>
 }
 
+export interface LocalModelSetupProgress {
+  stage: 'download' | 'verifying_cache' | 'cached' | 'starting' | 'verifying' | string
+  label: string
+  done: number
+  total: number
+  pct: number | null
+  speed_bps: number
+}
+
 export interface LocalModelSetupStatus {
   state: 'idle' | 'running' | 'stopping' | 'succeeded' | 'failed'
   mode: string
@@ -249,6 +258,7 @@ export interface LocalModelSetupStatus {
   error: string
   started_at: number | null
   finished_at: number | null
+  progress?: LocalModelSetupProgress | null
 }
 
 export interface LocalModelStopResult {

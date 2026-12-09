@@ -8,6 +8,8 @@ import {
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Progress } from '@/components/ui/progress'
+import { formatSize } from '../utils/format'
 import {
   api,
   type AppConfig,
@@ -85,6 +87,22 @@ const localReady = computed(() => localHealth.value?.available && localHealth.va
 const localSetupRunning = computed(() =>
   localSetup.value.state === 'running' || localSetup.value.state === 'stopping'
   || settingUpLocal.value || stoppingLocal.value)
+const localProgressText = computed(() => {
+  const p = localSetup.value.progress
+  if (!p) return t('models.localSetupProgressHint')
+  if (p.stage === 'download') {
+    const base = t('models.localProgressDownload', { label: p.label })
+    const parts: string[] = [base]
+    if (p.total > 0) parts.push(`${formatSize(p.done)} / ${formatSize(p.total)}${p.pct != null ? ` (${Math.round(p.pct)}%)` : ''}`)
+    else if (p.done > 0) parts.push(formatSize(p.done))
+    if (p.speed_bps > 0) parts.push(`${formatSize(p.speed_bps)}/s`)
+    return parts.join(' · ')
+  }
+  if (p.stage === 'verifying_cache') return t('models.localProgressVerifyingCache', { label: p.label })
+  if (p.stage === 'starting') return t('models.localProgressStarting', { label: p.label })
+  if (p.stage === 'verifying') return t('models.localProgressVerifying', { label: p.label })
+  return t('models.localSetupProgressHint')
+})
 const activeLocalModelLabel = computed(() => {
   const key = localHealth.value?.model_key || localCatalog.value?.current || ''
   const item = localCatalog.value?.models.find((m) => m.key === key)
@@ -384,7 +402,7 @@ function stopLocalSetupPolling(): void {
 function scheduleLocalSetupPolling(): void {
   stopLocalSetupPolling()
   if (!['running', 'stopping'].includes(localSetup.value.state)) return
-  localSetupPollTimer = setTimeout(() => void refreshLocalSetupStatus(), 2000)
+  localSetupPollTimer = setTimeout(() => void refreshLocalSetupStatus(), 1000)
 }
 
 async function refreshLocalSetupStatus(): Promise<void> {
@@ -538,7 +556,14 @@ onMounted(load)
                   <RefreshCw v-else class="size-3.5" />{{ t('models.localRefreshDevices') }}
                 </Button>
               </div>
-              <p v-if="localSetup.state === 'running'" class="mt-2 text-xs text-ink-soft" role="status">{{ t('models.localSetupProgressHint') }}</p>
+              <div v-if="localSetup.state === 'running'" class="mt-2 space-y-1.5" role="status">
+                <p class="text-xs text-ink-soft">{{ localProgressText }}</p>
+                <Progress
+                  v-if="localSetup.progress?.stage === 'download' && (localSetup.progress?.total ?? 0) > 0"
+                  :model-value="localSetup.progress?.pct ?? 0"
+                  aria-label="Local model download progress"
+                />
+              </div>
               <p v-if="localSetup.state === 'failed' && localSetup.error" class="mt-2 wrap-anywhere text-xs text-danger" role="alert">{{ localSetup.error }}</p>
               <p class="mt-3 text-xs text-ink-soft">{{ t('models.localSetupHint') }}</p>
               <p class="mt-1 text-[11px] font-medium text-ink-soft">Linux</p>
