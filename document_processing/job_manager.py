@@ -11,8 +11,9 @@ DESIGN.md §5 的进程模型落地，与 ``webui/server.py`` 里的 ``TaskManag
   —— tqdm 进度条样式的一切文本行都只可能是日志，永远不参与进度计算（DESIGN §5.3
   「绝对不允许把文档任务的行喂给 TaskManager 的 TQDM_RE」）。
 * 独立 SSE 订阅者集合（``/api/doc/stream``），与 ``/api/task/stream`` 互不打扰。
-* 事件三路输出：① 广播给 SSE 订阅者；② server 侧再追加写一份 ``jobs/<doc_id>/run.jsonl``
-  （每行合法 JSON、含 ``ts``；即使子进程自己没写也有记录，DESIGN §3.2）；
+* 事件三路输出：① 广播给 SSE 订阅者；② ``jobs/<doc_id>/run.jsonl`` —— 协议事件由
+  子进程 ``_TeeStdout`` 原样记录（pipeline.py），父进程只追加自己生成的行
+  （``[doc]`` 启动/停止、``finished``）；两侧各记一份会让每个事件落两遍；
   ③ 关键状态落 SQLite（``storage.set_document_state``，用完即关）。
 
 密钥只进临时 config 文件（``webui/runs/doc_job_config.json``，POSIX 下 chmod 0600），
@@ -254,7 +255,8 @@ class DocumentJobManager:
             del self.warnings[:-_MAX_WARNINGS]
 
     # ------------------------------------------------------------------
-    # run.jsonl（DESIGN §3.2「本次运行全部事件」—— server 侧也记一份）
+    # run.jsonl（DESIGN §3.2「本次运行全部事件」—— 协议事件由子进程 tee 记录，
+    # 这里只写父进程自身的行：push_log(to_run_log=True) 与 finished）
     # ------------------------------------------------------------------
 
     def _run_log_path(self) -> Optional[Path]:
@@ -461,7 +463,9 @@ class DocumentJobManager:
 
     def _ingest_event(self, ev: dict, raw: str) -> None:
         name = str(ev.get("event") or "")
-        self._append_run_log(ev)
+        # 子进程 _TeeStdout 已把协议事件原样写入 run.jsonl（DESIGN §3.2）；
+        # 这里若再记一份，每个事件会落两遍（一遍无 ts、一遍有 ts）。
+        # 本方法只负责分派与广播；父进程自身的行（[doc] 启动/finished）走 push_log。
         if name not in RUNTIME_EVENTS:
             # 非运行时事件（--info/--list-stages/--version 之类）：原样进日志即可
             self.push_log("info", raw, to_run_log=False)
