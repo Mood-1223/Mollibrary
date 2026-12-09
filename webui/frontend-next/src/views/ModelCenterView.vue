@@ -121,6 +121,17 @@ const localModeOptions = computed(() => [
     : []),
   { value: 'cpu', label: t('models.localCpuMode') },
 ])
+const visionGpuHint = computed(() => {
+  const budget = selectedLocalModel.value?.vision_full_gpu_mib
+  if (!enableVision.value || !budget || localMode.value === 'cpu' || !localDevices.value?.gpu_supported) return ''
+  if (localDevices.value.os === 'darwin') return ''
+  const devices = localDevices.value.devices
+  const device = localMode.value === 'auto' ? devices[0] : devices.find((gpu) => `gpu:${gpu.index}` === localMode.value)
+  if (device?.free_vram_mib == null) return t('models.visionGpuTarget', { gib: budget / 1024 })
+  return t(device.free_vram_mib >= budget ? 'models.visionGpuFits' : 'models.visionGpuTight', {
+    gib: budget / 1024,
+  })
+})
 
 function readConfig(value: AppConfig): void {
   config.value = value
@@ -535,7 +546,7 @@ onMounted(load)
                   <span>{{ t('models.localModelChoice') }}</span>
                   <select v-model="localModelKey" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm" :disabled="localSetupRunning">
                     <option v-for="item in (localCatalog?.models || [])" :key="item.key" :value="item.key">
-                      {{ item.label }}{{ item.cached ? ` · ${t('models.localModelCached')}` : '' }}
+                      {{ item.label }}{{ item.supports_vision ? ` · ${t('models.visionSupported')}` : '' }}{{ item.cached ? ` · ${t('models.localModelCached')}` : '' }}
                     </option>
                     <option v-if="!localCatalog?.models?.length" value="hymt2-1.8b">Hy-MT2 1.8B</option>
                   </select>
@@ -545,21 +556,27 @@ onMounted(load)
                   {{ t('models.visionEnable') }} · {{ formatSize(selectedLocalModel.mmproj_bytes ?? 0) }}
                   <span v-if="selectedLocalModel.mmproj_cached">{{ t('models.localModelCached') }}</span>
                 </label>
-                <div class="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto_auto] sm:items-end">
+                <p v-if="enableVision && selectedLocalModel?.supports_vision" class="text-xs text-ink-soft">
+                  {{ t(selectedLocalModel.key === 'index-translate-9b' ? 'models.visionTextbook' : 'models.visionLightweight') }}
+                </p>
+                <div class="grid gap-3">
                   <label class="block min-w-0 space-y-1.5 text-sm font-medium text-ink">
                     <span>{{ t('models.localDeviceMode') }}</span>
                     <select v-model="localMode" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm" :disabled="localSetupRunning || checkingLocalDevices">
                       <option v-for="option in localModeOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
                     </select>
                   </label>
-                  <Button type="button" size="sm" :disabled="localSetupRunning || checkingLocalDevices" @click="void startLocalSetup()">
-                    <LoaderCircle v-if="localSetupRunning" class="size-4 animate-spin" />
-                    <Cpu v-else class="size-4" />{{ localSetupRunning ? t('models.localSetupRunningLabel') : t('models.localSetupStart') }}
-                  </Button>
-                  <Button v-if="localHealth?.available" type="button" size="sm" variant="outline" :disabled="localSetupRunning || stoppingLocal" @click="void stopLocalService()">
-                    <LoaderCircle v-if="stoppingLocal" class="size-4 animate-spin" />
-                    <WifiOff v-else class="size-4" />{{ t('models.localStop') }}
-                  </Button>
+                  <p v-if="visionGpuHint" class="text-xs text-ink-soft">{{ visionGpuHint }}</p>
+                  <div class="flex flex-wrap gap-2">
+                    <Button type="button" size="sm" :disabled="localSetupRunning || checkingLocalDevices" @click="void startLocalSetup()">
+                      <LoaderCircle v-if="localSetupRunning" class="size-4 animate-spin" />
+                      <Cpu v-else class="size-4" />{{ localSetupRunning ? t('models.localSetupRunningLabel') : t('models.localSetupStart') }}
+                    </Button>
+                    <Button v-if="localHealth?.available" type="button" size="sm" variant="outline" :disabled="localSetupRunning || stoppingLocal" @click="void stopLocalService()">
+                      <LoaderCircle v-if="stoppingLocal" class="size-4 animate-spin" />
+                      <WifiOff v-else class="size-4" />{{ t('models.localStop') }}
+                    </Button>
+                  </div>
                 </div>
               </div>
               <div class="mt-2 flex flex-wrap items-center gap-2">
@@ -580,6 +597,7 @@ onMounted(load)
                 />
               </div>
               <p v-if="localSetup.state === 'failed' && localSetup.error" class="mt-2 wrap-anywhere text-xs text-danger" role="alert">{{ localSetup.error }}</p>
+              <p class="mt-3 text-xs text-ink-soft">{{ t('models.setupSaveBoundary') }}</p>
               <p class="mt-3 text-xs text-ink-soft">{{ t('models.localSetupHint') }}</p>
               <p class="mt-1 text-[11px] font-medium text-ink-soft">Linux</p>
               <code class="mt-1 block select-all break-all rounded bg-panel px-2 py-1 font-mono text-xs">bash webui/start_webui.sh --setup-local</code>
@@ -589,7 +607,7 @@ onMounted(load)
           </CardContent>
         </Card>
 
-        <Card>
+        <Card v-show="form.modelSource === 'cloud'">
           <CardHeader>
             <CardTitle class="flex items-center gap-2 text-base"><Cloud class="size-4 text-pine" />{{ t('models.cloudConfig') }}</CardTitle>
             <CardDescription>{{ t('models.cloudHint') }}</CardDescription>

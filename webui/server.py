@@ -2813,6 +2813,7 @@ def local_model_catalog() -> dict:
             "mmproj_cached": projector_cached,
             "mmproj_bytes": projector["bytes"] if projector else 0,
             "vision_enabled": key == current and bool(contract.get("vision_enabled")),
+            "vision_full_gpu_mib": entry.get("vision_full_gpu_mib"),
             "key": key,
             "label": entry["label"],
             "file": entry["file"],

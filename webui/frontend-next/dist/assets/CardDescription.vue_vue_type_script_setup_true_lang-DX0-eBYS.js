@@ -1,1 +1,0 @@
-import{d as t,c as r,a9 as o,b as n,aa as c,K as l,h as p}from"./index-C99Mk-K9.js";const m=t({__name:"CardDescription",props:{class:{type:[Boolean,null,String,Object,Array]}},setup(e){const s=e;return(a,d)=>(p(),r("p",{"data-slot":"card-description",class:o(n(c)("text-muted-foreground text-sm",s.class))},[l(a.$slots,"default")],2))}});export{m as _};

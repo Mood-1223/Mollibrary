@@ -231,6 +231,7 @@ export interface LocalModelCatalogItem {
   vision_enabled?: boolean
   mmproj_bytes?: number
   mmproj_cached?: boolean
+  vision_full_gpu_mib?: number | null
 }
 
 export interface LocalModelCatalog {

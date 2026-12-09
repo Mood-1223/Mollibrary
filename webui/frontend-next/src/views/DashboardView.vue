@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   BookOpen,
@@ -19,14 +19,23 @@ import { Progress } from '@/components/ui/progress'
 import { api, downloadUrl, type DocTaskStatus, type LocalModelHealth, type OutputRow, type ScheduleStatus, type ServerInfo } from '../api'
 import { errorMessage } from '../stores/library'
 import { useTaskStore } from '../stores/task'
+import { useDocumentTaskStore } from '../stores/document-task'
 import { formatServerTime, formatSize, formatTimestamp } from '../utils/format'
 
-const { t } = useI18n()
+const { t, te } = useI18n()
 const task = useTaskStore()
 
 const info = ref<ServerInfo | null>(null)
 const docStatus = ref<DocTaskStatus | null>(null)
 const docLoaded = ref(false)
+const documentTask = useDocumentTaskStore()
+documentTask.useStreamLifetime()
+watch(() => documentTask.status, (snapshot) => {
+  if (snapshot) {
+    docStatus.value = snapshot
+    docLoaded.value = true
+  }
+})
 const modelHealth = ref<LocalModelHealth | null>(null)
 const modelLoaded = ref(false)
 const schedule = ref<ScheduleStatus | null>(null)
@@ -91,6 +100,11 @@ function docStateVariant(state: string | null): 'default' | 'secondary' | 'destr
   if (state === 'running') return 'default'
   if (state === 'failed' || state === 'cancelled') return 'destructive'
   return 'secondary'
+}
+
+function stateLabel(state: string): string {
+  const key = `dashboard.state_${state}`
+  return te(key) ? t(key) : t('common.unavailable')
 }
 </script>
 
@@ -169,7 +183,7 @@ function docStateVariant(state: string | null): 'default' | 'secondary' | 'destr
               </p>
             </div>
             <div class="flex flex-wrap gap-1.5">
-              <Badge :variant="taskRunning() ? 'default' : 'secondary'">{{ task.status.state }}</Badge>
+              <Badge :variant="taskRunning() ? 'default' : 'secondary'">{{ stateLabel(task.status.state) }}</Badge>
               <Badge v-if="task.status.resume_used" variant="outline">{{ t('dashboard.taskResume') }}</Badge>
               <Badge v-if="task.status.started_by_scheduler" variant="outline">{{ t('dashboard.taskScheduler') }}</Badge>
             </div>
@@ -177,6 +191,7 @@ function docStateVariant(state: string | null): 'default' | 'secondary' | 'destr
           <p v-else-if="task.status" class="text-ink-soft">{{ t('dashboard.taskIdle') }}</p>
           <p v-else-if="task.statusUnavailable" class="text-ink-soft">{{ t('common.unavailable') }}</p>
           <p v-else class="text-ink-soft">{{ t('common.loading') }}</p>
+          <RouterLink to="/translate" class="inline-block font-medium text-pine hover:underline">{{ t('shell.navTranslation') }}</RouterLink>
         </CardContent>
       </Card>
 
@@ -200,10 +215,11 @@ function docStateVariant(state: string | null): 'default' | 'secondary' | 'destr
               </p>
             </div>
             <p v-else class="text-ink-soft">{{ t('dashboard.docIdle') }}</p>
-            <Badge v-if="docStatus.state" :variant="docStateVariant(docStatus.state)">{{ docStatus.state }}</Badge>
+            <Badge v-if="docStatus.state" :variant="docStateVariant(docStatus.state)">{{ stateLabel(docStatus.state) }}</Badge>
           </template>
           <p v-else-if="docLoaded" class="text-ink-soft">{{ t('dashboard.docUnavailable') }}</p>
           <p v-else class="text-ink-soft">{{ t('common.loading') }}</p>
+          <RouterLink :to="{ path: '/documents', query: { id: docStatus?.doc_id || undefined } }" class="inline-block font-medium text-pine hover:underline">{{ t('shell.navDocuments') }}</RouterLink>
         </CardContent>
       </Card>
 
@@ -229,6 +245,7 @@ function docStateVariant(state: string | null): 'default' | 'secondary' | 'destr
           </template>
           <p v-else-if="modelLoaded" class="text-ink-soft">{{ t('common.unavailable') }}</p>
           <p v-else class="text-ink-soft">{{ t('common.loading') }}</p>
+          <RouterLink to="/models" class="inline-block font-medium text-pine hover:underline">{{ t('shell.navModels') }}</RouterLink>
         </CardContent>
       </Card>
 
@@ -256,6 +273,7 @@ function docStateVariant(state: string | null): 'default' | 'secondary' | 'destr
           </template>
           <p v-else-if="scheduleLoaded" class="text-ink-soft">{{ t('common.unavailable') }}</p>
           <p v-else class="text-ink-soft">{{ t('common.loading') }}</p>
+          <RouterLink to="/schedule" class="inline-block font-medium text-pine hover:underline">{{ t('shell.navSchedule') }}</RouterLink>
         </CardContent>
       </Card>
 

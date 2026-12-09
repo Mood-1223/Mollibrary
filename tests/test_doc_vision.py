@@ -131,3 +131,61 @@ def test_truncated_region_retries_halves_with_overlap(tmp_path, monkeypatch):
     assert result.reason == "split"
     assert result.text == "第一段。\n\n接续段。\n\n末段。"
     assert result.tokens_in == 70 and result.tokens_out == 120
+
+
+@pytest.mark.parametrize("drawing", [
+    r"\begin{tikzpicture}\draw (0,0) -- (1,1);\end{tikzpicture}",
+    '<svg viewBox="0 0 1 1"><path d="M0 0"/><circle r="1"/></svg>',
+])
+def test_drawing_code_is_flagged_but_surrounding_translation_is_exported(tmp_path, monkeypatch, drawing):
+    source = tmp_path / "scan.pdf"
+    _scanned_pdf(source)
+    text = r"向量 $v_1$ 在 $\mathbb{R}^3$ 中。" + f"\n\n{drawing}\n\n末段。"
+
+    def reply(*args):
+        assert "TikZ、SVG" in args[2]
+        return vlm_translator.Completion(text, "stop")
+
+    monkeypatch.setattr(vlm_translator, "_request", reply)
+    monkeypatch.setattr(vlm_translator, "connection", lambda: ("http://127.0.0.1:8724/v1", "index-translate-9b"))
+    monkeypatch.setattr(vlm_pipeline.KeepAwake, "start", lambda self: None)
+    cfg = DocConfig(doc_root=str(tmp_path / "library"), doc_id="scan", pdf=str(source),
+                    vlm_enabled=True, mode="auto")
+    assert pipeline.run(cfg) == 2
+    with storage.open_db(cfg.db_path()) as conn:
+        row = vlm_pipeline.pages(conn, cfg, 1)[0]
+        assert row["status"] == "needs_review" and row["finish_reason"] == "drawing_code"
+        assert drawing in row["raw_markdown"]
+        artifact = Path(storage.list_outputs(conn, cfg.doc_id)[0]["path"])
+    with ZipFile(artifact) as epub:
+        chapter = epub.read("EPUB/ch001.xhtml").decode()
+        assert "v₁" in chapter and "ℝ³" in chapter and "末段。" in chapter
+        assert "Figure needs review" in chapter
+        assert "tikzpicture" not in chapter and "viewBox" not in chapter and "&lt;circle" not in chapter
+
+
+def test_vision_readiness_distinguishes_missing_pdf_from_missing_model(monkeypatch):
+    from document_processing import api
+
+    monkeypatch.setattr(api.analyzer, "pymupdf_available", lambda: False)
+    assert api._vision_readiness() == {"ready": False, "reason": "pdf_missing"}
+
+    def unavailable():
+        raise RuntimeError("model service stopped")
+
+    monkeypatch.setattr(api.analyzer, "pymupdf_available", lambda: True)
+    monkeypatch.setattr(vlm_translator, "connection", unavailable)
+    assert api._vision_readiness() == {"ready": False, "reason": "model_unavailable"}
+    monkeypatch.setattr(vlm_translator, "connection", lambda: ("http://127.0.0.1:8724/v1", "index-translate-9b"))
+    assert api._vision_readiness() == {"ready": True, "model_key": "index-translate-9b"}
+
+
+def test_plain_caption_can_embed_source_page_without_changing_prose():
+    from lxml import etree
+    from document_processing import vlm_rebuilder
+
+    parent = etree.Element("div")
+    vlm_rebuilder.markdown(parent, "参见图 1。\n\n图 1.5：两个向量。", image="page.jpg")
+    assert parent.findtext("p") == "参见图 1。"
+    assert parent.findtext("figure/figcaption") == "图 1.5：两个向量。"
+    assert parent.find("figure/img").get("src") == "page.jpg"

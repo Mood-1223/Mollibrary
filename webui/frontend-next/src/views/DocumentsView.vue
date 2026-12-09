@@ -1,12 +1,15 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import { Activity, BookOpenCheck, ChevronRight, CircleCheck, Cpu, Download, FileSearch, FileText, Play, RefreshCw, RotateCcw, Square, Trash2, Upload } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Progress } from '@/components/ui/progress'
-import { api, documentApi, createDocumentStream, type DocumentRow, type DocumentStartPayload, type DocumentTaskStatus, type TaskStreamHandle } from '../api'
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from '@/components/ui/dialog'
+import { api, documentApi, type DocumentRow, type DocumentStartPayload, type DocumentTaskStatus, type LanguageRow } from '../api'
+import type { VisionPage, VisionReadiness } from '../api/documents'
+import { useDocumentTaskStore } from '../stores/document-task'
 
 const { t } = useI18n()
 const route = useRoute()
@@ -30,8 +33,16 @@ const deleteTarget = ref<DocumentRow | null>(null)
 const purgeSource = ref(false)
 const deleteBusy = ref(false)
 const stopDialog = ref(false)
-const stream = ref<TaskStreamHandle | null>(null)
+const fullVisionDialog = ref(false)
+const documentTask = useDocumentTaskStore()
+documentTask.useStreamLifetime()
 let pollTimer: ReturnType<typeof setInterval> | undefined
+const vision = ref<VisionReadiness | null>(null)
+const checkingVision = ref(false)
+const languages = ref<LanguageRow[]>([])
+const visionHistory = ref<VisionPage[]>([])
+const pageCounts = reactive<Record<string, number>>({})
+const countingPages = ref(false)
 
 const form = reactive({
   vision: false, target: 'zh-hans', visionOutput: 'translated', visionPages: '',
@@ -48,6 +59,42 @@ const percent = computed(() => Math.max(0, Math.min(100, Number(status.value?.pc
 const maxUploadMb = computed(() => Number(info.value?.max_upload_mb) || 500)
 const outputs = computed(() => selected.value?.outputs || [])
 const report = computed(() => qc.value?.report as Record<string, unknown> | null | undefined)
+const pdfMissing = computed(() => info.value?.pymupdf === false || vision.value?.reason === 'pdf_missing')
+const pageSelection = computed(() => {
+  const count = selected.value?.page_count || pageCounts[selectedId.value] || 0
+  const raw = form.visionPages.trim()
+  if (!raw) return { valid: true, count }
+  const ranges: Array<[number, number]> = []
+  for (const token of raw.split(',')) {
+    const match = token.trim().match(/^(\d{1,9})(?:\s*-\s*(\d{1,9}))?$/)
+    if (!match) return { valid: false, count: 0 }
+    const start = Number(match[1])
+    const end = Number(match[2] ?? match[1])
+    if (!Number.isSafeInteger(end) || start < 1 || end < start || (count > 0 && end > count)) {
+      return { valid: false, count: 0 }
+    }
+    ranges.push([start, end])
+  }
+  let total = 0
+  let last = 0
+  for (const [start, end] of ranges.sort((a, b) => a[0] - b[0])) {
+    total += Math.max(0, end - Math.max(last, start - 1))
+    last = Math.max(last, end)
+  }
+  return { valid: true, count: total }
+})
+const epubName = computed(() => outputs.value.find((item) => item.format === 'epub')?.path?.split(/[\\/]/).pop())
+const bilingualVisionOutput = computed(() => epubName.value?.includes('_vlm_') && epubName.value.endsWith('_bilingual.epub'))
+const estimatedMinutes = computed(() => {
+  const samples = new Map<number, number>()
+  for (const row of visionHistory.value) {
+    if (row.status !== 'done' || row.model_key !== vision.value?.model_key || !row.duration_ms) continue
+    samples.set(row.page_number, (samples.get(row.page_number) || 0) + row.duration_ms)
+  }
+  if (samples.size < 2 || !pageSelection.value.count) return null
+  const averageMs = [...samples.values()].reduce((sum, value) => sum + value, 0) / samples.size
+  return Math.max(1, Math.round(averageMs * pageSelection.value.count / 60_000))
+})
 
 function options(key: string, fallback: string[]): string[] {
   const raw = info.value?.[key]
@@ -77,6 +124,55 @@ async function loadInfo(): Promise<void> {
   try { info.value = await documentApi.info() } catch (cause) { error.value = message(cause) }
 }
 
+async function refreshVision(): Promise<void> {
+  if (checkingVision.value) return
+  checkingVision.value = true
+  try {
+    vision.value = await documentApi.visionReadiness()
+  } catch {
+    vision.value = null
+  } finally {
+    checkingVision.value = false
+  }
+}
+
+async function trialPages(): Promise<void> {
+  const id = selectedId.value
+  countingPages.value = true
+  try {
+    const count = selected.value?.page_count || pageCounts[id] || (await documentApi.pageCount(id)).page_count
+    if (selectedId.value !== id || !count) return
+    pageCounts[id] = count
+    const end = Math.min(5, count)
+    form.visionPages = end === 1 ? '1' : `1-${end}`
+  } catch (cause) {
+    error.value = message(cause)
+  } finally {
+    countingPages.value = false
+  }
+}
+
+async function loadVisionHistory(id = selectedId.value): Promise<void> {
+  visionHistory.value = []
+  if (!id) return
+  try {
+    const result = await documentApi.visionPages(id)
+    if (selectedId.value === id) visionHistory.value = result.rows
+  } catch {
+    // A new document may have no usable timing history.
+  }
+}
+
+function selectMode(useVision: boolean): void {
+  form.vision = useVision
+  if (!useVision) return
+  void refreshVision()
+  void loadVisionHistory()
+  if (!languages.value.length) {
+    void api.languages().then((rows) => { languages.value = rows }).catch(() => undefined)
+  }
+}
+
 async function loadDocuments(): Promise<void> {
   loading.value = true
   try {
@@ -95,6 +191,7 @@ async function refreshSelected(id = selectedId.value): Promise<void> {
   const [statusResult, logsResult, qcResult] = await Promise.allSettled([
     documentApi.status(id), documentApi.logs(id, 300), documentApi.qc(id),
   ])
+  if (selectedId.value !== id) return
   if (statusResult.status === 'fulfilled') status.value = statusResult.value
   if (logsResult.status === 'fulfilled') logs.value = logsResult.value.lines || []
   if (qcResult.status === 'fulfilled') qc.value = qcResult.value
@@ -104,7 +201,7 @@ async function selectDocument(id: string): Promise<void> {
   selectedId.value = id
   error.value = ''
   await router.replace({ query: { ...route.query, id } })
-  await refreshSelected(id)
+  await Promise.all([refreshSelected(id), form.vision ? loadVisionHistory(id) : undefined])
 }
 
 async function uploadFile(file: File): Promise<void> {
@@ -169,8 +266,14 @@ function startPayload(): DocumentStartPayload {
   }
 }
 
-async function start(): Promise<void> {
-  if (!selectedId.value) return
+async function start(confirmed = false): Promise<void> {
+  if (!selectedId.value || pdfMissing.value || (form.vision &&
+      (!vision.value?.ready || !pageSelection.value.valid))) return
+  if (form.vision && !form.visionPages.trim() && !confirmed) {
+    fullVisionDialog.value = true
+    return
+  }
+  fullVisionDialog.value = false
   starting.value = true
   error.value = ''
   try {
@@ -224,17 +327,17 @@ async function deleteDocument(): Promise<void> {
 }
 
 async function sendToLibrary(): Promise<void> {
-  if (!selected.value) return
+  const doc = selected.value
+  if (!doc) return
+  const outputName = epubName.value
+  const bilingual = bilingualVisionOutput.value
   sendingToLibrary.value = true
   error.value = ''
   try {
-    const response = await fetch(documentApi.downloadUrl(selected.value.doc_id, 'epub'))
+    const response = await fetch(documentApi.downloadUrl(doc.doc_id, 'epub'))
     if (!response.ok) throw new Error(`${response.status} ${response.statusText}`)
-    const title = (selected.value.title || 'document').replace(/[\\/:*?"<>|]/g, '_').slice(0, 80)
+    const title = (doc.title || 'document').replace(/[\\/:*?"<>|]/g, '_').slice(0, 80)
     const file = new File([await response.blob()], `${title || 'document'}.epub`, { type: 'application/epub+zip' })
-    const output = selected.value.outputs.find((item) => item.format === 'epub')
-    const outputName = output?.path?.split(/[\\/]/).pop()
-    const bilingual = outputName?.includes('_vlm_') && outputName.endsWith('_bilingual.epub')
     const upload = bilingual && outputName ? new File([file], outputName, { type: file.type }) : file
     await api.uploadBook(upload, () => undefined)
     notice.value = t('documents.sentToLibrary')
@@ -280,24 +383,36 @@ function downloadLogs(): void {
   URL.revokeObjectURL(url)
 }
 
+watch(() => documentTask.status, (next) => {
+  if (!next || next.doc_id !== selectedId.value) return
+  const wasActive = active.value
+  status.value = next
+  if (wasActive && !active.value) {
+    void Promise.all([loadDocuments(), refreshSelected(), form.vision ? loadVisionHistory() : undefined])
+  }
+})
+watch(() => documentTask.logEvent, (event) => {
+  if (event?.type !== 'log' || documentTask.status?.doc_id !== selectedId.value) return
+  const text = String(event.text || event.msg || '')
+  if (text) logs.value = [...logs.value.slice(-298), text]
+})
+watch(() => documentTask.connected, (connected) => {
+  if (connected && selectedId.value) void refreshSelected()
+})
+watch(() => route.query.id, (id) => {
+  if (route.name === 'documents' && typeof id === 'string' && id !== selectedId.value &&
+      documents.value.some((doc) => doc.doc_id === id)) void selectDocument(id)
+})
+
 onMounted(() => {
   void Promise.all([loadInfo(), loadDocuments()])
-  stream.value = createDocumentStream({
-    onStatus: (next) => { if (!next.doc_id || next.doc_id === selectedId.value) status.value = next },
-    onLog: (event) => {
-      if (event.type === 'log') {
-        const text = String(event.text || event.msg || '')
-        if (text) logs.value = [...logs.value.slice(-298), text]
-      }
-    },
-    onOpen: () => { if (selectedId.value) void refreshSelected(selectedId.value) },
-  })
-  pollTimer = setInterval(() => { void loadDocuments(); if (selectedId.value) void refreshSelected(selectedId.value) }, 6000)
+  pollTimer = setInterval(() => {
+    if (!documentTask.connected) void refreshSelected()
+  }, 6000)
 })
 
 onUnmounted(() => {
   if (pollTimer) clearInterval(pollTimer)
-  stream.value?.close()
 })
 </script>
 
@@ -370,21 +485,45 @@ onUnmounted(() => {
           <CardHeader>
             <div class="flex flex-wrap items-start justify-between gap-3">
               <div><CardTitle class="wrap-anywhere">{{ selected.title || t('documents.untitled') }}</CardTitle><CardDescription class="mt-1">{{ selected.doc_kind || t('documents.notAnalyzed') }} · {{ selected.page_count ?? '—' }} {{ t('documents.pages') }}</CardDescription></div>
-              <Button variant="outline" @click="analyze" :disabled="analyzing || active"><FileSearch class="mr-2 h-4 w-4" />{{ analyzing ? t('documents.analyzing') : t('documents.analyze') }}</Button>
+              <Button variant="outline" @click="analyze" :disabled="analyzing || active || pdfMissing"><FileSearch class="mr-2 h-4 w-4" />{{ analyzing ? t('documents.analyzing') : t('documents.analyze') }}</Button>
             </div>
           </CardHeader>
           <CardContent class="space-y-5">
-            <label class="space-y-1 text-sm text-ink">
+            <fieldset class="flex flex-wrap gap-2" :disabled="active || starting">
+              <legend class="sr-only">{{ t('documents.workflowMode') }}</legend>
+              <Button size="sm" :variant="form.vision ? 'outline' : 'default'" :aria-pressed="!form.vision" @click="selectMode(false)">{{ t('documents.textOcrMode') }}</Button>
+              <Button size="sm" :variant="form.vision ? 'default' : 'outline'" :aria-pressed="form.vision" @click="selectMode(true)">{{ t('documents.visionMode') }}</Button>
+            </fieldset>
+            <div v-if="pdfMissing || form.vision" class="flex flex-wrap items-center gap-3 rounded-md border border-line bg-panel-soft p-3 text-sm" role="status">
+              <span v-if="pdfMissing">{{ t('documents.pdfMissing') }}</span>
+              <template v-else>
+                <span>{{ checkingVision ? t('documents.visionChecking') : vision?.ready
+                  ? t('documents.visionReady', { model: vision.model_key })
+                  : t(vision ? 'documents.visionUnavailable' : 'documents.visionCheckFailed') }}</span>
+                <RouterLink v-if="!checkingVision && !vision?.ready" to="/models" class="font-medium text-pine underline">{{ t('shell.navModels') }}</RouterLink>
+                <Button variant="outline" size="sm" :disabled="checkingVision" @click="refreshVision">{{ t('documents.refresh') }}</Button>
+              </template>
+            </div>
+            <label v-if="!form.vision" class="space-y-1 text-sm text-ink">
               {{ t('documents.parser') }}
-              <select :value="form.vision ? 'vlm' : form.parser" class="ml-2 rounded-md border border-line bg-panel px-3 py-2"
-                @change="form.vision = ($event.target as HTMLSelectElement).value === 'vlm'; if (!form.vision) form.parser = ($event.target as HTMLSelectElement).value">
+              <select v-model="form.parser" class="ml-2 rounded-md border border-line bg-panel px-3 py-2">
                 <option v-for="value in parsers" :key="value" :value="value">{{ value }}</option>
-                <option value="vlm">{{ t('documents.visionMode') }}</option>
               </select>
             </label>
             <div v-if="form.vision" class="grid gap-3 sm:grid-cols-2">
-              <label class="space-y-1 text-sm">{{ t('documents.visionTarget') }}<input v-model.trim="form.target" class="block w-full rounded border border-line bg-panel p-2" /></label>
-              <label class="space-y-1 text-sm">{{ t('documents.visionPages') }}<input v-model.trim="form.visionPages" placeholder="1-5" class="block w-full rounded border border-line bg-panel p-2" /></label>
+              <label class="space-y-1 text-sm">{{ t('documents.visionTarget') }}<select v-model="form.target" class="block w-full rounded-md border border-line bg-panel px-3 py-2">
+                <option v-if="!languages.some((lang) => lang.code === 'zh-hans')" value="zh-hans">简体中文</option>
+                <option v-for="lang in languages" :key="lang.code" :value="lang.code">{{ lang.code }} · {{ lang.name }}</option>
+              </select></label>
+              <div>
+                <label class="space-y-1 text-sm">{{ t('documents.visionPages') }}<input v-model.trim="form.visionPages" placeholder="1-5" class="block w-full rounded-md border border-line bg-panel px-3 py-2" /></label>
+                <div class="mt-2 flex flex-wrap items-center gap-2 text-xs">
+                  <Button variant="outline" size="sm" :disabled="countingPages || pdfMissing" @click="trialPages">{{ t('documents.visionTrial') }}</Button>
+                  <span v-if="!pageSelection.valid" class="text-danger">{{ t('documents.visionInvalidPages') }}</span>
+                  <span v-else-if="pageSelection.count">{{ t('documents.visionPageCount', { count: pageSelection.count }) }}</span>
+                  <span v-if="pageSelection.valid && estimatedMinutes != null">{{ t('documents.visionEstimate', { minutes: estimatedMinutes }) }}</span>
+                </div>
+              </div>
               <label class="space-y-1 text-sm">{{ t('documents.visionOutput') }}<select v-model="form.visionOutput" class="block w-full rounded border border-line bg-panel p-2">
                 <option value="translated">{{ t('documents.visionTranslated') }}</option><option value="bilingual">{{ t('documents.visionBilingual') }}</option>
               </select></label>
@@ -422,8 +561,8 @@ onUnmounted(() => {
               <p v-if="status?.msg" class="mt-2 text-xs text-ink-soft">{{ status.msg }}</p>
             </div>
             <div v-else class="flex flex-wrap gap-2">
-              <Button :disabled="starting" @click="start"><Play class="mr-2 h-4 w-4" />{{ starting ? t('documents.starting') : t('documents.start') }}</Button>
-              <Button v-if="canResume" variant="outline" @click="resume"><RotateCcw class="mr-2 h-4 w-4" />{{ t('documents.resume') }}</Button>
+              <Button :disabled="starting || pdfMissing || (form.vision && (checkingVision || !vision?.ready || !pageSelection.valid))" @click="start()"><Play class="mr-2 h-4 w-4" />{{ starting ? t('documents.starting') : t('documents.start') }}</Button>
+              <Button v-if="canResume" variant="outline" :disabled="pdfMissing" @click="resume"><RotateCcw class="mr-2 h-4 w-4" />{{ t('documents.resume') }}</Button>
               <Button variant="outline" @click="openReview"><FileText class="mr-2 h-4 w-4" />{{ t('documents.reviewPages') }}</Button>
             </div>
           </CardContent>
@@ -438,7 +577,7 @@ onUnmounted(() => {
             </div>
             <p v-if="!outputs.length" class="text-sm text-ink-soft">{{ t('documents.noOutputs') }}</p>
             <div v-if="outputs.some((output) => output.format === 'epub')" class="flex flex-wrap gap-2">
-              <Button variant="outline" :disabled="sendingToLibrary" @click="sendToLibrary"><BookOpenCheck class="mr-2 h-4 w-4" />{{ sendingToLibrary ? t('documents.sending') : t('documents.sendToLibrary') }}</Button>
+              <Button variant="outline" :disabled="sendingToLibrary" @click="sendToLibrary"><BookOpenCheck class="mr-2 h-4 w-4" />{{ sendingToLibrary ? t('documents.sending') : t(bilingualVisionOutput ? 'documents.sendToLayout' : 'documents.sendToLibrary') }}</Button>
               <Button variant="outline" @click="openReview"><ChevronRight class="mr-2 h-4 w-4" />{{ t('documents.openReview') }}</Button>
             </div>
           </CardContent>
@@ -463,15 +602,32 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <div v-if="deleteTarget" class="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" role="dialog" aria-modal="true">
-      <Card class="w-full max-w-lg"><CardHeader><CardTitle>{{ t('documents.deleteTitle') }}</CardTitle><CardDescription>{{ t('documents.deleteHint') }}</CardDescription></CardHeader><CardContent class="space-y-4">
+    <Dialog :open="deleteTarget !== null" @update:open="(value) => { if (!value && !deleteBusy) deleteTarget = null }">
+      <DialogContent class="border-line bg-panel text-ink" :show-close-button="false">
+        <DialogTitle>{{ t('documents.deleteTitle') }}</DialogTitle>
+        <DialogDescription class="text-ink-soft">{{ t('documents.deleteHint') }}</DialogDescription>
         <label class="flex items-start gap-3 rounded-md border border-danger/30 p-3 text-sm text-ink"><input v-model="purgeSource" type="checkbox" class="mt-1" /><span>{{ t('documents.deleteSource') }}</span></label>
-        <div class="flex justify-end gap-2"><Button variant="outline" @click="deleteTarget = null">{{ t('common.cancel') }}</Button><Button variant="destructive" :disabled="deleteBusy" @click="deleteDocument"><Trash2 class="mr-2 h-4 w-4" />{{ t('common.delete') }}</Button></div>
-      </CardContent></Card>
-    </div>
+        <DialogFooter><Button variant="outline" :disabled="deleteBusy" @click="deleteTarget = null">{{ t('common.cancel') }}</Button><Button variant="destructive" :disabled="deleteBusy" @click="deleteDocument"><Trash2 class="mr-2 h-4 w-4" />{{ t('common.delete') }}</Button></DialogFooter>
+      </DialogContent>
+    </Dialog>
 
-    <div v-if="stopDialog" class="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" role="dialog" aria-modal="true">
-      <Card class="w-full max-w-md"><CardHeader><CardTitle>{{ t('documents.stopTitle') }}</CardTitle><CardDescription>{{ t('documents.stopHint') }}</CardDescription></CardHeader><CardContent class="flex justify-end gap-2"><Button variant="outline" @click="stopDialog = false">{{ t('common.cancel') }}</Button><Button variant="destructive" @click="stop">{{ t('documents.stop') }}</Button></CardContent></Card>
-    </div>
+    <Dialog v-model:open="stopDialog">
+      <DialogContent class="border-line bg-panel text-ink" :show-close-button="false">
+        <DialogTitle>{{ t('documents.stopTitle') }}</DialogTitle>
+        <DialogDescription class="text-ink-soft">{{ t('documents.stopHint') }}</DialogDescription>
+        <DialogFooter><Button variant="outline" @click="stopDialog = false">{{ t('common.cancel') }}</Button><Button variant="destructive" @click="stop">{{ t('documents.stop') }}</Button></DialogFooter>
+      </DialogContent>
+    </Dialog>
+
+    <Dialog v-model:open="fullVisionDialog">
+      <DialogContent class="border-line bg-panel text-ink" :show-close-button="false">
+        <DialogTitle>{{ t('documents.visionFullTitle') }}</DialogTitle>
+        <DialogDescription class="text-ink-soft">{{ t('documents.confirmFullVision') }}</DialogDescription>
+        <DialogFooter>
+          <Button variant="outline" @click="fullVisionDialog = false">{{ t('common.cancel') }}</Button>
+          <Button @click="start(true)">{{ t('documents.start') }}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   </div>
 </template>

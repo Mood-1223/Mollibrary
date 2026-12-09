@@ -1,29 +1,78 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch, watchEffect } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { Activity, BookOpen, CalendarClock, ChevronLeft, ChevronRight, FileText, Languages, LayoutDashboard, Library, Menu, Moon, Settings, Sun, X } from 'lucide-vue-next'
+import { Activity, BookOpen, CalendarClock, ChevronLeft, ChevronRight, Cpu, FileText, Languages, LayoutDashboard, Library, Menu, Moon, Settings, Sun, X } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import { useUiStore } from '../stores/ui'
+import { useTaskStore } from '../stores/task'
+import { useDocumentTaskStore } from '../stores/document-task'
+import { api, type LocalModelSetupStatus } from '../api'
 
 const ui = useUiStore()
 const route = useRoute()
 const { t } = useI18n()
 const sidebarOpen = ref(false)
 const sidebarCollapsed = ref(false)
-const isNavActive = (name: string) => route.name === name || (name === 'documents' && route.name === 'document-review')
+const currentNav = computed(() => route.name === 'document-review' ? 'documents'
+  : route.name === 'book-detail' ? 'library' : route.name)
+const isNavActive = (name: string) => currentNav.value === name
 
 const navItems = [
   { name: 'dashboard', to: '/', icon: LayoutDashboard, labelKey: 'shell.navDashboard' },
   { name: 'library', to: '/library', icon: Library, labelKey: 'shell.navLibrary' },
   { name: 'translation', to: '/translate', icon: Languages, labelKey: 'shell.navTranslation' },
-  { name: 'models', to: '/models', icon: Settings, labelKey: 'shell.navModels' },
+  { name: 'models', to: '/models', icon: Cpu, labelKey: 'shell.navModels' },
   { name: 'schedule', to: '/schedule', icon: CalendarClock, labelKey: 'shell.navSchedule' },
   { name: 'documents', to: '/documents', icon: FileText, labelKey: 'shell.navDocuments' },
   { name: 'layout', to: '/layout', icon: BookOpen, labelKey: 'shell.navLayout' },
   { name: 'monitor', to: '/monitor', icon: Activity, labelKey: 'shell.navMonitor' },
   { name: 'settings', to: '/settings', icon: Settings, labelKey: 'shell.navSettings' },
 ] as const
+const groups = [
+  { label: 'shell.groupReading', items: ['dashboard', 'library', 'layout'] },
+  { label: 'shell.groupWorkflow', items: ['translation', 'documents', 'schedule'] },
+  { label: 'shell.groupSystem', items: ['models', 'monitor', 'settings'] },
+].map((group) => ({ ...group, links: group.items.flatMap((name) => navItems.filter((item) => item.name === name)) }))
+const pageTitle = computed(() => {
+  const item = navItems.find((entry) => entry.name === currentNav.value)
+  return t(route.name === 'document-review' ? 'documents.reviewPages' : item?.labelKey || 'shell.appTitle')
+})
+
+const task = useTaskStore()
+task.useStreamLifetime()
+const documentTask = useDocumentTaskStore()
+documentTask.useStreamLifetime()
+const modelSetup = ref<LocalModelSetupStatus | null>(null)
+let statusTimer: ReturnType<typeof setInterval> | undefined
+let refreshingModel = false
+
+async function refreshBackground(): Promise<void> {
+  if (!task.connected) void task.refreshOnce()
+  if (refreshingModel) return
+  refreshingModel = true
+  try { modelSetup.value = await api.localModelSetupStatus() }
+  catch { modelSetup.value = null }
+  finally { refreshingModel = false }
+}
+
+const running = computed(() => [
+  { active: ['running', 'stopping'].includes(task.status?.state || ''), to: '/translate',
+    label: 'shell.runTranslation', pct: task.status?.pct },
+  { active: ['running', 'stopping', 'building'].includes(documentTask.status?.state || ''),
+    to: { path: '/documents', query: { id: documentTask.status?.doc_id || undefined } },
+    label: 'shell.runDocument', pct: documentTask.status?.pct },
+  { active: ['running', 'stopping'].includes(modelSetup.value?.state || ''), to: '/models',
+    label: modelSetup.value?.progress?.stage === 'download' ? 'shell.runDownload' : 'shell.runModel',
+    pct: modelSetup.value?.progress?.pct },
+].filter((item) => item.active))
+
+watchEffect(() => { document.title = `${pageTitle.value} · ${t('shell.appTitle')}` })
+onMounted(() => {
+  void refreshBackground()
+  statusTimer = setInterval(() => { if (!document.hidden) void refreshBackground() }, 5000)
+})
+onUnmounted(() => clearInterval(statusTimer))
 
 watch(
   () => route.fullPath,
@@ -56,9 +105,11 @@ watch(
           <p class="truncate text-[11px] text-ink-soft">{{ t('shell.appSubtitle') }}</p>
         </div>
       </div>
-      <nav class="flex-1 space-y-1 px-2" aria-label="Main">
+      <nav class="flex-1 space-y-3 overflow-y-auto px-2" aria-label="Main">
+        <div v-for="group in groups" :key="group.label" class="space-y-1">
+          <p v-if="!sidebarCollapsed" class="px-3 text-[11px] font-medium text-ink-soft">{{ t(group.label) }}</p>
         <RouterLink
-          v-for="item in navItems"
+          v-for="item in group.links"
           :key="item.name"
           :to="item.to"
           class="flex items-center gap-2.5 rounded-md px-3 py-2 text-sm font-medium transition-colors"
@@ -77,6 +128,7 @@ watch(
           <component :is="item.icon" class="h-4 w-4 shrink-0" aria-hidden="true" />
           <span v-if="!sidebarCollapsed">{{ t(item.labelKey) }}</span>
         </RouterLink>
+        </div>
       </nav>
       <p v-if="!sidebarCollapsed" class="border-t border-line px-4 py-3 text-[11px] leading-relaxed text-ink-soft">
         {{ t('shell.workspaceHint') }}
@@ -92,7 +144,7 @@ watch(
           @click="sidebarOpen = false"
         />
         <nav
-          class="absolute inset-y-0 left-0 flex w-64 flex-col border-r border-line bg-panel shadow-lg"
+          class="absolute inset-y-0 left-0 flex w-64 flex-col overflow-y-auto border-r border-line bg-panel shadow-lg"
           aria-label="Mobile"
         >
           <div class="flex items-center justify-between px-4 py-4">
@@ -101,8 +153,10 @@ watch(
               <X />
             </Button>
           </div>
+          <div v-for="group in groups" :key="group.label" class="mb-2">
+            <p class="px-4 text-[11px] font-medium text-ink-soft">{{ t(group.label) }}</p>
           <RouterLink
-            v-for="item in navItems"
+            v-for="item in group.links"
             :key="item.name"
             :to="item.to"
             class="flex items-center gap-2.5 rounded-md px-4 py-2.5 text-sm font-medium"
@@ -115,13 +169,14 @@ watch(
             <component :is="item.icon" class="h-4 w-4 shrink-0" aria-hidden="true" />
             {{ t(item.labelKey) }}
           </RouterLink>
+          </div>
         </nav>
       </div>
     </Teleport>
 
     <div class="flex min-w-0 flex-1 flex-col">
       <header
-        class="sticky top-0 z-40 flex items-center gap-2 border-b border-line bg-panel/95 px-4 py-2.5 backdrop-blur"
+        class="sticky top-0 z-40 flex flex-wrap items-center gap-2 border-b border-line bg-panel/95 px-4 py-2.5 backdrop-blur"
       >
         <Button
           variant="ghost"
@@ -144,8 +199,14 @@ watch(
           <Menu />
         </Button>
         <h1 class="min-w-0 flex-1 truncate text-sm font-semibold text-ink md:text-base">
-          {{ t('shell.appTitle') }}
+          {{ pageTitle }}
         </h1>
+        <div v-if="running.length" class="order-last flex w-full flex-wrap gap-1.5 md:order-none md:w-auto">
+          <RouterLink v-for="item in running" :key="item.label" :to="item.to"
+            class="rounded-full border border-line bg-accent-soft px-2 py-1 text-xs font-medium text-pine hover:underline">
+            {{ t(item.label) }}<template v-if="item.pct != null"> · {{ Math.round(item.pct) }}%</template>
+          </RouterLink>
+        </div>
         <Button
           variant="ghost"
           size="icon-sm"

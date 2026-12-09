@@ -11,12 +11,30 @@ from book_maker.loader.helper import BILINGUAL_CSS, BILINGUAL_CSS_FILE_NAME
 
 from . import ebook_builder, vlm_renderer
 from .models import Chapter
-from .vlm_translator import bilingual_pairs
+from .vlm_translator import bilingual_pairs, replace_drawing_code
 
 _HEADING = re.compile(r"^(#{1,4})\s+(.+)$")
 _CHAPTER = re.compile(r"^(?:第[一二三四五六七八九十百0-9]+[章节部篇]|Chapter\s+\d+)", re.I)
 _LIST = re.compile(r"^([-*+] |\d+\. )(.+)$")
 _END = re.compile(r"""[。！？.!?…；;:：]["'”’』」）)]*$""")
+_INLINE_MATH = re.compile(r"(?<![\\$])\$(?!\$)([^$\n]+)\$(?!\$)")
+_SIMPLE_MATH = re.compile(r"[\w\s+−=×·<>≤≥≠∞∈∑√.,()/\-]+")
+_SCRIPT = re.compile(r"([_^])(?:\{([+\-0-9]+)\}|([0-9]))")
+_FIGURE_CAPTION = re.compile(r"^(?:图|Figure|Fig\.)\s*\d+(?:[.\-]\d+)*\s*(?:[:：.]\s*|[—–]\s*)(?=\S)", re.I)
+_SUPER = str.maketrans("0123456789+-", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻")
+_SUB = str.maketrans("0123456789+-", "₀₁₂₃₄₅₆₇₈₉₊₋")
+
+
+def _readable_inline_math(match: re.Match) -> str:
+    value = match[1]
+    for command, symbol in {"mathbb": "ℝ", "times": "×", "cdot": "·", "leq": "≤",
+                            "geq": "≥", "neq": "≠", "infty": "∞", "in": "∈"}.items():
+        pattern = r"\\mathbb\s*\{R\}" if command == "mathbb" else rf"\\{command}\b"
+        value = re.sub(pattern, symbol, value)
+    value = _SCRIPT.sub(lambda m: (m[2] or m[3]).translate(_SUPER if m[1] == "^" else _SUB), value)
+    if value == match[1] or "_" in value or not _SIMPLE_MATH.fullmatch(value):
+        return match[0]
+    return value
 
 
 def clean(text: str) -> str:
@@ -27,12 +45,19 @@ def clean(text: str) -> str:
 
 def literal(parent, tag: str, text: str):
     node = etree.SubElement(parent, tag)
-    node.text = clean(text)
+    node.text = clean(text if tag == "code" else _INLINE_MATH.sub(_readable_inline_math, text))
     return node
 
 
+def _figure_lines(text: str) -> str:
+    return "\n".join(
+        f"[FIGURE: {line.strip()}]" if _FIGURE_CAPTION.match(line.strip()) else line
+        for line in replace_drawing_code(text).splitlines()
+    )
+
+
 def markdown(parent, text: str, image: str | None = None) -> None:
-    lines = text.splitlines()
+    lines = _figure_lines(text).splitlines()
     pos = 0
     while pos < len(lines):
         line = lines[pos].strip()
@@ -162,7 +187,8 @@ def build(cfg, pdf, rows, target, cover_path=None) -> None:
         if row["status"] == "skipped_blank" and not row["edited_md"]:
             continue
         text = row["edited_md"] if row["edited_md"] is not None else row["raw_markdown"]
-        failed = row["status"] not in ("done", "skipped_blank") and row["edited_md"] is None
+        failed = (row["status"] not in ("done", "skipped_blank") and row["edited_md"] is None
+                  and row.get("finish_reason") != "drawing_code")
         pairs = bilingual_pairs(text) if cfg.vlm_output == "bilingual" and not failed and text.strip() else []
         structure = "\n".join(tr for _, tr in pairs) if pairs else text
         discovered = _heading(structure) if not failed and not bookmarks else ""
@@ -175,7 +201,7 @@ def build(cfg, pdf, rows, target, cover_path=None) -> None:
             previous_region = None
         region = etree.SubElement(chapter, "div", id=f"page-{number}-{part}")
         image = None
-        if cfg.vlm_embed_figures and "[FIGURE:" in structure and not failed:
+        if cfg.vlm_embed_figures and "[FIGURE:" in _figure_lines(structure) and not failed:
             image = f"images/page-{number}-{part}.jpg"
             page = pdf[number - 1]
             clip = dict(vlm_renderer.regions(page, cfg.vlm_split)).get(part, page.rect)
