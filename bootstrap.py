@@ -19,6 +19,7 @@
   python bootstrap.py --python <path> 指定解释器
   python bootstrap.py --configure-local      交互式重新配置本地模型
   python bootstrap.py --local auto|cpu|gpu:N|skip   非交互指定本地模型模式
+  python bootstrap.py --extras pdf|ocr|skip|ask   可选 PDF/OCR 依赖（默认首次启动询问）
   python bootstrap.py --stop-local           停止本启动器拉起的 llama-server
 
 本地模型阶段：交互终端首次运行时询问是否配置；非交互环境不阻塞、直接跳过。
@@ -383,6 +384,86 @@ def install_deps(vpy, reinstall):
     info("依赖安装完成。")
 
 
+# ---------------------------------------------------------------- 可选依赖（PDF / OCR）
+
+EXTRAS_FILE = VENV / ".bbm-extras"
+# protobuf 必须钉在翻译栈兼容区间内，否则 google.generativeai 会损坏（见 requirements-pdf.txt）
+EXTRAS_PINS = ["protobuf>=4.25.8,<5"]
+EXTRAS_PACKAGES = {
+    "pdf": ["PyMuPDF>=1.24", "pymupdf4llm>=0.5", "Pillow>=10.0"],
+    "ocr": ["PyMuPDF>=1.24", "pymupdf4llm>=0.5", "Pillow>=10.0",
+            "rapidocr>=3.0", "onnxruntime>=1.17"],
+}
+
+
+def _read_extras():
+    try:
+        return EXTRAS_FILE.read_text(encoding="utf-8").strip() or None
+    except Exception:
+        return None
+
+
+def _ask_extras():
+    print("-" * 62, flush=True)
+    info("可选功能：PDF 转 EPUB/AZW3（文档处理页）。不装不影响翻译/排版/导出。")
+    info("  [1] PDF 文字层转换（PyMuPDF，约几十 MB）")
+    info("  [2] PDF + OCR 扫描件识别（再加 RapidOCR/onnxruntime，较大）")
+    info("  [s] 暂不安装（之后可用 --extras ask 再选）")
+    while True:
+        try:
+            raw = input("请选择 [1/2/s]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print(flush=True)
+            return None  # 未决定，下次再问
+        if raw in ("1", "2", "s"):
+            return {"1": "pdf", "2": "ocr", "s": "skip"}[raw]
+        info("输入无效，请重选。")
+
+
+def run_extras_stage(vpy, args):
+    """可选依赖选择与安装；任何失败只告警，不阻断 WebUI。"""
+    want = args.extras
+    saved = _read_extras()
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    if want in (None, "auto"):
+        if saved is not None:
+            return
+        if not interactive:
+            return
+        want = _ask_extras()
+        if want is None:
+            return
+    elif want == "ask":
+        if not interactive:
+            warn("--extras ask 需要交互终端，已跳过。")
+            return
+        want = _ask_extras()
+        if want is None:
+            return
+    if want == "skip":
+        EXTRAS_FILE.write_text("skip", encoding="utf-8")
+        info("已跳过可选依赖（记住此选择）。")
+        return
+    pkgs = EXTRAS_PACKAGES[want] + EXTRAS_PINS
+    info("正在安装可选依赖 [%s]：%s" % (want, " ".join(pkgs)))
+    cmd = [vpy, "-m", "pip", "install", "--disable-pip-version-check",
+           "--retries", "3", "--timeout", "60"] + pkgs
+    env = os.environ.copy()
+    mirror = os.environ.get("BBM_PIP_INDEX")
+    if mirror and not env.get("PIP_INDEX_URL"):
+        env["PIP_INDEX_URL"] = mirror
+    rc, tail = run_streaming(cmd, env=env)
+    if rc != 0:
+        warn("可选依赖安装失败（不影响其他功能）。pip 输出末尾：\n  " + "\n  ".join(tail[-8:]))
+        return
+    # 验证翻译栈未被破坏
+    rc2, tail2 = run_streaming([vpy, "-c", "import google.generativeai, proto; print('translation stack OK')"])
+    if rc2 != 0:
+        warn("安装后翻译栈 (google.generativeai) 导入失败，请反馈：\n  " + "\n  ".join(tail2[-4:]))
+    EXTRAS_FILE.write_text(want, encoding="utf-8")
+    info("可选依赖安装完成。")
+
+
 # ---------------------------------------------------------------- 本地模型阶段
 
 
@@ -527,6 +608,8 @@ def parse_args(argv):
                    help="非交互指定本地模型：auto / cpu / gpu:<序号> / skip")
     p.add_argument("--stop-local", action="store_true",
                    help="停止本启动器此前拉起的本地 llama-server")
+    p.add_argument("--extras", default=None, choices=["pdf", "ocr", "skip", "ask", "auto"],
+                   help="可选 PDF/OCR 依赖：pdf / ocr / skip / ask（重新询问）；默认首次交互询问")
     return p.parse_args(argv)
 
 
@@ -575,6 +658,7 @@ def main(argv=None):
             remove_venv()
         vpy = create_with_detected(args)
     install_deps(vpy, args.reinstall)
+    run_extras_stage(vpy, args)
     host, port = check_port()
     run_local_stage(args)
     launch(vpy, host, port)
