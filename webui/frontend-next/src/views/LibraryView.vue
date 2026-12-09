@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed, ref, useTemplateRef } from 'vue'
+import { computed, onMounted, ref, useTemplateRef } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   BookOpen,
+  FileText,
+  FolderOpen,
   Grid2x2,
   List as ListIcon,
   Loader2,
@@ -33,13 +35,26 @@ import {
 import UiEmptyState from '../components/UiEmptyState.vue'
 import BookCover from '../components/BookCover.vue'
 import { useLibraryStore, errorMessage } from '../stores/library'
-import type { BookRow } from '../api'
+import { api, documentApi, type BookRow } from '../api'
 import { formatSize, formatTimestamp } from '../utils/format'
 
 const { t } = useI18n()
 const lib = useLibraryStore()
+const localOpen = ref(false)
+const uploadedPdf = ref<{ docId: string; name: string } | null>(null)
 
 void lib.loadBooks()
+onMounted(() => {
+  void api.info().then((res) => { localOpen.value = Boolean(res.local_open) }).catch(() => undefined)
+})
+
+async function openBooksDir(): Promise<void> {
+  try {
+    await api.revealDirectory('books')
+  } catch (err) {
+    deleteError.value = errorMessage(err)
+  }
+}
 
 // ---- 筛选 / 排序 / 视图 ----
 const search = ref('')
@@ -93,10 +108,18 @@ async function uploadFiles(files: FileList | File[] | null): Promise<void> {
     const job: UploadJob = { id: ++uploadSeq, file: file.name, pct: 0, state: 'uploading' }
     uploads.value.push(job)
     try {
-      await lib.uploadWithProgress(file, (pct) => {
-        job.pct = pct
-      })
-      job.state = 'done'
+      if (file.name.toLowerCase().endsWith('.pdf')) {
+        const res = await documentApi.upload(file, (pct) => {
+          job.pct = pct
+        })
+        uploadedPdf.value = { docId: res.doc_id, name: file.name }
+        job.state = 'done'
+      } else {
+        await lib.uploadWithProgress(file, (pct) => {
+          job.pct = pct
+        })
+        job.state = 'done'
+      }
     } catch (err) {
       job.state = 'failed'
       job.error = errorMessage(err)
@@ -151,21 +174,42 @@ async function confirmDelete(): Promise<void> {
   <div class="mx-auto max-w-6xl space-y-4">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div>
-        <h2 class="text-lg font-semibold text-ink">{{ t('library.title') }}</h2>
+        <h2 class="font-display text-xl font-semibold text-ink">{{ t('library.title') }}</h2>
         <p class="text-sm text-ink-soft">{{ t('library.subtitle') }}</p>
       </div>
-      <Button @click="fileInput?.click()">
-        <Upload />{{ t('library.upload') }}
-      </Button>
+      <div class="flex flex-wrap items-center gap-2">
+        <Button v-if="localOpen" variant="outline" @click="void openBooksDir()">
+          <FolderOpen />{{ t('library.openBooksDir') }}
+        </Button>
+        <Button @click="fileInput?.click()">
+          <Upload />{{ t('library.upload') }}
+        </Button>
+      </div>
       <input
         ref="fileInput"
         type="file"
         class="hidden"
-        accept=".epub,.txt,.srt"
+        accept=".epub,.txt,.srt,.pdf"
         multiple
         :aria-label="t('library.upload')"
         @change="onPick"
       />
+    </div>
+
+    <div
+      v-if="uploadedPdf"
+      class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-pine/40 bg-accent-soft px-4 py-2.5 text-sm text-ink"
+      role="status"
+    >
+      <span class="flex items-center gap-2">
+        <FileText class="size-4 text-pine" />
+        {{ t('library.pdfRedirected', { name: uploadedPdf.name }) }}
+      </span>
+      <Button size="sm" as-child>
+        <RouterLink :to="{ path: '/documents', query: { id: uploadedPdf.docId } }">
+          {{ t('library.goDocuments') }}
+        </RouterLink>
+      </Button>
     </div>
 
     <!-- 上传进度 -->
@@ -300,7 +344,13 @@ async function confirmDelete(): Promise<void> {
         :class="dragging ? 'border-pine bg-accent-soft' : 'border-transparent hover:border-line hover:bg-panel'"
       >
         <RouterLink :to="`/books/${encodeURIComponent(b.name)}`" class="block" :title="lib.displayTitle(b)">
-          <BookCover :name="b.name" :title="lib.displayTitle(b)" />
+          <BookCover
+            :name="b.name"
+            :title="lib.displayTitle(b)"
+            :author="lib.displayAuthor(b)"
+            :format="b.type"
+            :has-cover="b.has_cover"
+          />
         </RouterLink>
         <div class="min-w-0">
           <RouterLink :to="`/books/${encodeURIComponent(b.name)}`" class="block truncate text-sm font-medium text-ink hover:text-pine">

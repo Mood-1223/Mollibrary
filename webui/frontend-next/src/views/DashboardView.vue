@@ -6,7 +6,9 @@ import {
   CalendarClock,
   Clock3,
   Cpu,
+  ExternalLink,
   FileText,
+  FolderOpen,
   Languages,
   Library as LibraryIcon,
   RefreshCw,
@@ -106,13 +108,37 @@ function stateLabel(state: string): string {
   const key = `dashboard.state_${state}`
   return te(key) ? t(key) : t('common.unavailable')
 }
+
+async function openBooksDir(): Promise<void> {
+  try {
+    await api.revealDirectory('books')
+  } catch (err) {
+    error.value = errorMessage(err)
+  }
+}
+
+async function openOutputFile(name: string): Promise<void> {
+  try {
+    await api.openOutput(name)
+  } catch (err) {
+    error.value = errorMessage(err)
+  }
+}
+
+async function revealOutputFolder(name: string): Promise<void> {
+  try {
+    await api.revealOutput(name)
+  } catch (err) {
+    error.value = errorMessage(err)
+  }
+}
 </script>
 
 <template>
   <div class="mx-auto max-w-6xl space-y-5">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div>
-        <h2 class="text-lg font-semibold text-ink">{{ t('dashboard.title') }}</h2>
+        <h2 class="font-display text-xl font-semibold text-ink">{{ t('dashboard.title') }}</h2>
         <p class="text-sm text-ink-soft">{{ t('dashboard.subtitle') }}</p>
       </div>
       <div class="flex flex-wrap gap-2">
@@ -130,6 +156,9 @@ function stateLabel(state: string): string {
           <RouterLink to="/translate" class="flex items-center gap-1.5">
             <Languages class="size-4" />{{ t('dashboard.quickTranslate') }}
           </RouterLink>
+        </Button>
+        <Button v-if="info?.local_open" variant="outline" @click="openBooksDir">
+          <FolderOpen class="size-4" />{{ t('library.openBooksDir') }}
         </Button>
       </div>
     </div>
@@ -286,14 +315,36 @@ function stateLabel(state: string): string {
           <template v-if="outputsLoaded">
             <p v-if="outputsUnavailable" class="text-ink-soft">{{ t('common.unavailable') }}</p>
             <p v-else-if="outputs.length === 0" class="text-ink-soft">{{ t('dashboard.outputsNone') }}</p>
-            <ul v-else class="space-y-2">
-              <li v-for="o in outputs" :key="o.name" class="min-w-0">
-                <a
-                  :href="downloadUrl('/api/download', { name: o.name })"
-                  class="block truncate font-medium text-ink hover:text-pine hover:underline"
-                  :title="o.name"
-                >{{ o.name }}</a>
-                <p class="text-xs text-ink-soft">{{ formatSize(o.size) }} · {{ formatTimestamp(o.mtime) }}</p>
+            <ul v-else class="space-y-2.5">
+              <li v-for="o in outputs" :key="o.name" class="flex items-start justify-between gap-2 min-w-0">
+                <div class="min-w-0 flex-1">
+                  <a
+                    :href="downloadUrl('/api/download', { name: o.name })"
+                    class="block truncate font-medium text-ink hover:text-pine hover:underline"
+                    :title="o.name"
+                  >{{ o.name }}</a>
+                  <p class="text-xs text-ink-soft">{{ formatSize(o.size) }} · {{ formatTimestamp(o.mtime) }}</p>
+                </div>
+                <div v-if="info?.local_open" class="flex shrink-0 items-center gap-0.5">
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    :title="t('common.openFile')"
+                    :aria-label="`${t('common.openFile')} ${o.name}`"
+                    @click="openOutputFile(o.name)"
+                  >
+                    <ExternalLink class="size-3.5" />
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    :title="t('common.revealFolder')"
+                    :aria-label="`${t('common.revealFolder')} ${o.name}`"
+                    @click="revealOutputFolder(o.name)"
+                  >
+                    <FolderOpen class="size-3.5" />
+                  </Button>
+                </div>
               </li>
             </ul>
             <RouterLink v-if="outputs.length > 0" to="/library" class="text-sm font-medium text-pine hover:underline">

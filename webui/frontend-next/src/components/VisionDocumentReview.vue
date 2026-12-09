@@ -2,7 +2,9 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
+import { ExternalLink, FolderOpen } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
+import { api } from '../api'
 import { documentApi, type VisionPage, type VisionPages } from '../api/documents'
 
 const props = defineProps<{ docId: string; initial: VisionPages; canCalibre: boolean }>()
@@ -19,6 +21,7 @@ const message = ref('')
 const error = ref('')
 const onlyReview = ref(false)
 const preview = ref(false)
+const localOpen = ref(false)
 const dirty = computed(() => rows.value.some((row) => edits.value[row.split_part] !== savedText(row)))
 const flaggedPages = computed(() => new Set(listing.value.rows.filter(flagged).map((row) => row.page_number)))
 const visiblePages = computed(() => (listing.value.selected || []).filter((page) => !onlyReview.value || flaggedPages.value.has(page)))
@@ -148,6 +151,7 @@ async function run(retry: boolean): Promise<void> {
 onMounted(() => {
   window.addEventListener('keydown', keyNavigation)
   window.addEventListener('beforeunload', beforeUnload)
+  void api.info().then((res) => { localOpen.value = Boolean(res.local_open) }).catch(() => undefined)
   void handle(refresh)
   timer = setInterval(() => {
     if (active.value && !pending.value) void handle(refresh, false)
@@ -228,6 +232,16 @@ onUnmounted(() => {
       <Button :disabled="active || pending || dirty" @click="run(false)">{{ t('review.visionBuild') }}</Button>
       <a v-for="format in completedFormats" :key="format" :href="documentApi.downloadUrl(docId, format)"
         class="rounded border border-line px-3 py-2 text-sm">{{ t('review.download', { format: format.toUpperCase() }) }}</a>
+      <template v-if="localOpen && completedFormats.length">
+        <Button v-for="format in completedFormats" :key="`open-${format}`" variant="outline" size="sm"
+          @click="void api.openOutput({ kind: 'doc', doc_id: docId, fmt: format })">
+          <ExternalLink class="mr-1.5 size-3.5" />{{ t('common.openFile') }} ({{ format.toUpperCase() }})
+        </Button>
+        <Button variant="ghost" size="sm"
+          @click="void api.revealOutput({ kind: 'doc', doc_id: docId, fmt: completedFormats[0]! })">
+          <FolderOpen class="mr-1.5 size-3.5" />{{ t('common.revealFolder') }}
+        </Button>
+      </template>
     </div>
   </section>
 </template>

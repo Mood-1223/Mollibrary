@@ -1029,6 +1029,27 @@ def _resolve_output(kind: str, name: Optional[str],
     raise HTTPException(400, "未知的成品类型 kind（translation / doc）")
 
 
+def _open_file(path: Path) -> None:
+    """用系统默认阅读器/关联程序打开本地受信任的输出文件（仅限白名单电子书/文档扩展名）。"""
+    path = path.resolve()
+    ext = path.suffix.lower().lstrip(".")
+    if ext not in TRANSLATION_OUTPUT_EXT or not path.is_file():
+        raise HTTPException(400, "不支持直接打开此文件类型")
+    try:
+        if IS_WINDOWS and hasattr(os, "startfile"):
+            os.startfile(str(path))  # noqa: S606 - path resolved from allowlisted output store
+            return
+        opener = shutil.which("open") if sys.platform == "darwin" else shutil.which("xdg-open", path=os.defpath)
+        if opener is None:
+            raise HTTPException(500, "系统里没有可用的文件打开器")
+        subprocess.Popen([opener, str(path)], cwd=str(PROJECT_ROOT),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except HTTPException:
+        raise
+    except OSError as exc:
+        raise HTTPException(500, f"打开文件失败：{exc}")
+
+
 def _open_folder(path: Path) -> None:
     """在本机打开文件所在文件夹，或直接打开固定目录。
     固定 argv、不经过 shell，只使用解析后的可信路径。"""
@@ -2121,6 +2142,22 @@ async def server_logs(limit: int = 200) -> dict:
 
 # ---------------- 书库 ----------------
 
+def _book_has_cover(p: Path) -> bool:
+    if p.suffix.lower() != ".epub":
+        return False
+    try:
+        cached = _cover_cache_path(p)
+        if cached is not None and cached.is_file():
+            return True
+        got = epub_cover_bytes(p)
+        if got is not None:
+            _store_cover_cache(p, got[0], got[1])
+            return True
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
 def book_row(p: Path) -> dict:
     out = p.parent / f"{p.stem}_bilingual{p.suffix.lower()}"
     tmp = p.parent / f"{p.stem}_bilingual_temp{p.suffix.lower()}"
@@ -2131,6 +2168,7 @@ def book_row(p: Path) -> dict:
         "size": p.stat().st_size, "mtime": p.stat().st_mtime,
         "has_bilingual": out.exists(), "has_temp": tmp.exists(),
         "has_preview": p.with_name(f"{p.stem}_bilingual_preview{p.suffix.lower()}").is_file(),
+        "has_cover": _book_has_cover(p),
         "bin_done": bin_done,
         "bin_corrupted": bin_info["status"] == "corrupted",
         "bin_error": bin_info["error"],
@@ -4014,6 +4052,21 @@ async def outputs_reveal(p: RevealPayload, request: Request) -> dict:
             or request.headers.get("origin") not in (None, str(request.base_url).rstrip("/"))):
         raise HTTPException(403, "只能从本机 WebUI 打开成品目录")
     _open_folder(path)
+    return {"ok": True, "dir": str(path.parent), "path": str(path)}
+
+
+@app.post("/api/outputs/open")
+async def outputs_open(p: RevealPayload, request: Request) -> dict:
+    """在服务器本机用默认应用打开成品文件（远程 / 容器部署禁用）。"""
+    _, path = _resolve_output(p.kind, p.name, p.doc_id, p.fmt)
+    state = local_open_state()
+    if not state["enabled"]:
+        raise HTTPException(403, state["reason"] or "本机打开已禁用")
+    if (request.client is None or request.client.host not in LOOPBACK_HOSTS
+            or request.url.hostname not in LOOPBACK_HOSTS
+            or request.headers.get("origin") not in (None, str(request.base_url).rstrip("/"))):
+        raise HTTPException(403, "只能从本机 WebUI 打开成品文件")
+    _open_file(path)
     return {"ok": True, "dir": str(path.parent), "path": str(path)}
 
 

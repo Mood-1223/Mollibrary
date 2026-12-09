@@ -206,6 +206,22 @@ describe('layout export API', () => {
       body: JSON.stringify({ name: 'book_bilingual.epub', settings }),
     }))
   })
+
+  it('calls revealOutput and openOutput for generated files', async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await api.revealOutput('book_bilingual.epub')
+    await api.openOutput({ kind: 'doc', doc_id: 'doc-1', fmt: 'epub' })
+
+    expect(fetchMock.mock.calls.map(([url, init]) => [url, (init as RequestInit | undefined)?.method, (init as RequestInit | undefined)?.body])).toEqual([
+      ['/api/outputs/reveal', 'POST', JSON.stringify({ kind: 'translation', name: 'book_bilingual.epub' })],
+      ['/api/outputs/open', 'POST', JSON.stringify({ kind: 'doc', doc_id: 'doc-1', fmt: 'epub' })],
+    ])
+  })
 })
 
 class FakeEventSource implements EventSourceLike {

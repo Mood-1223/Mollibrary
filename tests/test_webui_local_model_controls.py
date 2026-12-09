@@ -283,6 +283,40 @@ def test_local_model_state_exposes_model_label(local_model_env):
     assert st["model_label"] == manifest.MODEL_CATALOG["translategemma-4b"]["label"]
 
 
+def test_outputs_open_validates_and_invokes_open_file(local_model_env, monkeypatch):
+    from starlette.requests import Request
+
+    books = local_model_env / "books"
+    books.mkdir(exist_ok=True)
+    monkeypatch.setattr(server, "BOOKS_DIR", books)
+    epub_out = books / "sample_bilingual.epub"
+    epub_out.write_bytes(b"PK\x03\x04")
+    monkeypatch.setattr(server, "local_open_state", lambda: {"enabled": True, "reason": ""})
+
+    opened = []
+    monkeypatch.setattr(server, "_open_file", lambda p: opened.append(p))
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/api/outputs/open",
+        "headers": [(b"host", b"127.0.0.1:8723")],
+        "client": ("127.0.0.1", 55000),
+        "server": ("127.0.0.1", 8723),
+        "scheme": "http",
+    }
+    req = Request(scope)
+    res = asyncio.run(server.outputs_open(server.RevealPayload(kind="translation", name="sample_bilingual.epub"), req))
+    assert res["ok"] is True
+    assert opened == [epub_out.resolve()]
+
+    # Remote request must be refused
+    remote_req = Request({**scope, "client": ("10.0.0.2", 55000)})
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(server.outputs_open(server.RevealPayload(kind="translation", name="sample_bilingual.epub"), remote_req))
+    assert exc.value.status_code == 403
+
+
 def test_devices_endpoint_prefers_cached_runtime_vulkan_indices(local_model_env, monkeypatch):
     from webui.local_llm import devices, fetch
 

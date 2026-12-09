@@ -8,6 +8,7 @@ import { Progress } from '@/components/ui/progress'
 import { api, ApiError, type DocTaskStatus, type LogLinesResult, type SystemMetrics, type TaskStatus } from '../api'
 import { downloadTextFile } from '../lib/log-download'
 import { formatSize } from '../utils/format'
+import WorkspaceTabs from '../components/WorkspaceTabs.vue'
 
 const { t } = useI18n()
 const metrics = ref<SystemMetrics | null>(null)
@@ -159,12 +160,20 @@ function downloadLogs(): void {
   <div class="mx-auto max-w-7xl space-y-5">
     <header class="flex flex-wrap items-start justify-between gap-3">
       <div>
-        <h2 class="text-lg font-semibold text-ink">{{ t('monitor.title') }}</h2>
+        <h2 class="font-display text-xl font-semibold text-ink">{{ t('monitor.title') }}</h2>
         <p class="text-sm text-ink-soft">{{ t('monitor.subtitle') }}</p>
       </div>
-      <Button variant="outline" :disabled="loading" @click="refreshOverview(); loadLogs()">
-        <RefreshCw class="size-4" :class="loading ? 'animate-spin' : ''" />{{ t('common.refresh') }}
-      </Button>
+      <div class="flex flex-wrap items-center gap-2">
+        <WorkspaceTabs
+          :tabs="[
+            { to: '/settings', routeName: 'settings', label: t('settings.tabSettings') },
+            { to: '/monitor', routeName: 'monitor', label: t('settings.tabMonitor') },
+          ]"
+        />
+        <Button variant="outline" :disabled="loading" @click="refreshOverview(); loadLogs()">
+          <RefreshCw class="size-4" :class="loading ? 'animate-spin' : ''" />{{ t('common.refresh') }}
+        </Button>
+      </div>
     </header>
 
     <p class="text-xs text-ink-soft">{{ t('monitor.sampledAt', { time: lastSample }) }}</p>

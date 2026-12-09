@@ -3,7 +3,7 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
-/* 项目调色板：暖纸白 + 墨绿（docs/MISSION.md 视觉要求） */
+/* 项目调色板：暖纸白 + 墨绿（docs/MISSION.md 视觉要求），融入反重力弥散氛围 */
 :root {
   --paper: #f7f5ef;
   --panel: #fffdf8;
@@ -16,6 +16,10 @@
   --accent-soft: #e6eae2;
   --danger: #a4402f;
   --warn: #9a6b1f;
+
+  --font-serif-display:
+    "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", "STSong",
+    Georgia, "Times New Roman", serif;
 
   /* shadcn-vue 语义 token（映射到项目调色板） */
   --background: var(--paper);
@@ -37,19 +41,19 @@
   --border: var(--line);
   --input: var(--line);
   --ring: var(--pine-soft);
-  --radius: 0.5rem;
+  --radius: 0.625rem;
 }
 
 .dark {
-  --paper: #161d19;
-  --panel: #1e2621;
-  --panel-soft: #273029;
+  --paper: #121915;
+  --panel: #19221d;
+  --panel-soft: #222d27;
   --ink: #e8e6dc;
-  --ink-soft: #97a09a;
-  --line: #35403a;
+  --ink-soft: #97a39c;
+  --line: #303d36;
   --pine: #85ac92;
   --pine-soft: #628574;
-  --accent-soft: #26332b;
+  --accent-soft: #233229;
   --danger: #d98a7a;
   --warn: #d3a75c;
 
@@ -60,7 +64,7 @@
   --popover: var(--panel);
   --popover-foreground: var(--ink);
   --primary: var(--pine);
-  --primary-foreground: #161d19;
+  --primary-foreground: #121915;
   --secondary: var(--panel-soft);
   --secondary-foreground: var(--ink);
   --muted: var(--panel-soft);
@@ -68,7 +72,7 @@
   --accent: var(--accent-soft);
   --accent-foreground: var(--ink);
   --destructive: var(--danger);
-  --destructive-foreground: #161d19;
+  --destructive-foreground: #121915;
   --border: var(--line);
   --input: var(--line);
   --ring: var(--pine-soft);
@@ -116,6 +120,11 @@
 html {
   background-color: var(--paper);
   color: var(--ink);
+  color-scheme: light;
+}
+
+html.dark {
+  color-scheme: dark;
 }
 
 body {
@@ -123,4 +132,52 @@ body {
     "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system,
     "Segoe UI", sans-serif;
   -webkit-font-smoothing: antialiased;
+}
+
+.font-display {
+  font-family: var(--font-serif-display);
+  letter-spacing: -0.01em;
+}
+
+/* 反重力弥散渐变氛围层 */
+.ambient-aura {
+  background:
+    radial-gradient(62% 52% at 14% 10%, rgba(100, 133, 117, 0.16) 0%, transparent 68%),
+    radial-gradient(48% 48% at 88% 16%, rgba(132, 184, 188, 0.18) 0%, transparent 65%),
+    radial-gradient(54% 46% at 72% 88%, rgba(226, 200, 152, 0.17) 0%, transparent 70%);
+}
+
+.dark .ambient-aura {
+  background:
+    radial-gradient(60% 50% at 14% 10%, rgba(74, 148, 118, 0.20) 0%, transparent 68%),
+    radial-gradient(48% 48% at 86% 18%, rgba(56, 132, 168, 0.16) 0%, transparent 66%),
+    radial-gradient(56% 48% at 68% 90%, rgba(114, 128, 198, 0.13) 0%, transparent 70%);
+}
+
+@keyframes aura-drift {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(1.2%, -1.2%, 0) scale(1.03);
+  }
+}
+
+.ambient-aura-animated {
+  animation: aura-drift 22s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ambient-aura-animated {
+    animation: none;
+  }
+}
+
+/* 统一原生 select 在浅色/深色下的下拉框对比度与聚焦环 */
+select {
+  color-scheme: light;
+}
+
+.dark select {
+  color-scheme: dark;
 }

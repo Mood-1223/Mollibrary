@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
-  Check, CircleAlert, Cloud, Cpu, KeyRound, LoaderCircle, Plus, RefreshCw,
+  Check, ChevronDown, CircleAlert, Cloud, Cpu, KeyRound, LoaderCircle, Plus, RefreshCw,
   Save, ShieldCheck, Trash2, Wifi, WifiOff,
 } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
@@ -16,9 +16,7 @@ import {
   type CloudProfile,
   type CloudProfilesResponse,
   type LocalModelCatalog,
-  type LocalModelDevices,
   type LocalModelHealth,
-  type LocalModelSetupStatus,
   type ModelVerificationResult,
 } from '../api'
 import {
@@ -30,30 +28,32 @@ import {
   type ModelSettingsForm,
 } from '../lib/model-config'
 import { errorMessage } from '../stores/library'
+import { useLocalModelStore } from '../stores/local-model'
 
 const { t } = useI18n()
+const localModel = useLocalModelStore()
 const config = ref<AppConfig | null>(null)
 const cloudProfiles = ref<CloudProfile[]>([])
 const activeCloudProfileId = ref('')
 const selectedCloudProfileId = ref('')
 const cloudProfileName = ref('')
 const newCloudProfileName = ref('')
-const localHealth = ref<LocalModelHealth | null>(null)
-const localCatalog = ref<LocalModelCatalog | null>(null)
-const localDevices = ref<LocalModelDevices | null>(null)
-const localSetup = ref<LocalModelSetupStatus>({
-  state: 'idle', mode: '', error: '', started_at: null, finished_at: null,
-})
+const localHealthError = ref<LocalModelHealth | null>(null)
+const localHealth = computed(() => localModel.health ?? localHealthError.value)
+const localCatalog = computed(() => localModel.catalog)
+const localDevices = computed(() => localModel.devices)
+const localSetup = computed(() => localModel.setupStatus)
 const localMode = ref('auto')
 const localModelKey = ref('hymt2-1.8b')
 const enableVision = ref(false)
 const localCatalogInitialized = ref(false)
+const showCloudBackup = ref(false)
 const models = ref<string[]>([])
 const verification = ref<ModelVerificationResult | null>(null)
 const loading = ref(true)
 const busy = ref(false)
-const checkingLocal = ref(false)
-const checkingLocalDevices = ref(false)
+const checkingLocal = computed(() => localModel.loadingHealth)
+const checkingLocalDevices = computed(() => localModel.loadingDevices)
 const settingUpLocal = ref(false)
 const stoppingLocal = ref(false)
 const fetchingModels = ref(false)
@@ -62,7 +62,6 @@ const pageError = ref('')
 const modelError = ref('')
 const notice = ref('')
 const segmentChoice = ref<'160' | '320' | '640' | 'custom' | 'off' | 'sentence'>('320')
-let localSetupPollTimer: ReturnType<typeof setTimeout> | null = null
 
 const form = reactive<ModelSettingsForm>({
   modelSource: 'cloud',
@@ -121,6 +120,10 @@ const localModeOptions = computed(() => [
     : []),
   { value: 'cpu', label: t('models.localCpuMode') },
 ])
+const bestFreeVramMib = computed(() => {
+  if (!localDevices.value?.gpu_supported || !localDevices.value.devices.length) return 0
+  return Math.max(0, ...localDevices.value.devices.map((d) => d.free_vram_mib ?? d.vram_mib ?? 0))
+})
 const visionGpuHint = computed(() => {
   const budget = selectedLocalModel.value?.vision_full_gpu_mib
   if (!enableVision.value || !budget || localMode.value === 'cpu' || !localDevices.value?.gpu_supported) return ''
@@ -167,10 +170,11 @@ function readCloudProfiles(value: CloudProfilesResponse): void {
 async function load(): Promise<void> {
   loading.value = true
   pageError.value = ''
+  localHealthError.value = null
   const [configResult, healthResult, catalogResult] = await Promise.allSettled([
     api.config(),
-    api.localModelHealth(),
-    api.localModelCatalog(),
+    localModel.refreshHealth(),
+    localModel.refreshCatalog(),
   ])
   if (configResult.status === 'fulfilled') readConfig(configResult.value)
   else pageError.value = errorMessage(configResult.reason)
@@ -181,11 +185,12 @@ async function load(): Promise<void> {
       if (!pageError.value) pageError.value = errorMessage(err)
     }
   }
-  if (healthResult.status === 'fulfilled') localHealth.value = healthResult.value
-  else if (!pageError.value) localHealth.value = {
-    available: false, healthy: false, probe: 'error', models: [], hint: errorMessage(healthResult.reason),
+  if (healthResult.status === 'rejected' && !pageError.value) {
+    localHealthError.value = {
+      available: false, healthy: false, probe: 'error', models: [], hint: errorMessage(healthResult.reason),
+    }
   }
-  if (catalogResult.status === 'fulfilled') applyLocalCatalog(catalogResult.value)
+  if (catalogResult.status === 'fulfilled' && catalogResult.value) applyLocalCatalog(catalogResult.value)
   try {
     await refreshLocalSetupStatus()
   } catch (err) {
@@ -378,7 +383,6 @@ watch(localModelKey, (key) => {
 const selectedLocalModel = computed(() => localCatalog.value?.models.find((item) => item.key === localModelKey.value))
 
 function applyLocalCatalog(value: LocalModelCatalog): void {
-  localCatalog.value = value
   if (!localCatalogInitialized.value) {
     enableVision.value = Boolean(value.models.find((item) => item.key === value.current)?.vision_enabled)
     localModelKey.value = value.current || value.default || 'hymt2-1.8b'
@@ -391,64 +395,44 @@ function applyLocalCatalog(value: LocalModelCatalog): void {
 
 async function refreshLocalCatalog(): Promise<void> {
   try {
-    applyLocalCatalog(await api.localModelCatalog())
+    const res = await localModel.refreshCatalog()
+    if (res) applyLocalCatalog(res)
   } catch {
     // 非致命：保持已有选项
   }
 }
 
 async function refreshLocal(): Promise<void> {
-  checkingLocal.value = true
   pageError.value = ''
+  localHealthError.value = null
   try {
-    const [health] = await Promise.all([
-      api.localModelHealth(),
+    await Promise.all([
+      localModel.refreshHealth(),
       refreshLocalCatalog(),
     ])
-    localHealth.value = health
   } catch (err) {
-    localHealth.value = {
+    localHealthError.value = {
       available: false, healthy: false, probe: 'error', models: [], hint: errorMessage(err),
     }
-  } finally {
-    checkingLocal.value = false
   }
-}
-
-function stopLocalSetupPolling(): void {
-  if (localSetupPollTimer !== null) clearTimeout(localSetupPollTimer)
-  localSetupPollTimer = null
-}
-
-function scheduleLocalSetupPolling(): void {
-  stopLocalSetupPolling()
-  if (!['running', 'stopping'].includes(localSetup.value.state)) return
-  localSetupPollTimer = setTimeout(() => void refreshLocalSetupStatus(), 1000)
 }
 
 async function refreshLocalSetupStatus(): Promise<void> {
-  const wasBusy = ['running', 'stopping'].includes(localSetup.value.state)
-  try {
-    localSetup.value = await api.localModelSetupStatus()
-    if (['running', 'stopping'].includes(localSetup.value.state)) scheduleLocalSetupPolling()
-    else {
-      stopLocalSetupPolling()
-      if (wasBusy) void refreshLocal()
-    }
-  } catch (err) {
-    stopLocalSetupPolling()
-    throw err
-  }
+  await localModel.refreshSetupStatus()
 }
 
+watch(() => localModel.setupBusy, (busyNow, busyPrev) => {
+  if (busyPrev && !busyNow) {
+    void refreshLocal()
+    void api.config().then(readConfig).catch(() => {})
+  }
+})
+
 async function refreshLocalDevices(): Promise<void> {
-  checkingLocalDevices.value = true
   try {
-    localDevices.value = await api.localModelDevices()
+    await localModel.refreshDevices()
   } catch (err) {
     pageError.value = errorMessage(err)
-  } finally {
-    checkingLocalDevices.value = false
   }
 }
 
@@ -458,9 +442,8 @@ async function startLocalSetup(): Promise<void> {
   notice.value = ''
   try {
     if (!localDevices.value) await refreshLocalDevices()
-    localSetup.value = await api.setupLocalModel(localMode.value, localModelKey.value, enableVision.value && !!selectedLocalModel.value?.supports_vision)
+    await localModel.startSetup(localMode.value, localModelKey.value, enableVision.value && !!selectedLocalModel.value?.supports_vision)
     notice.value = t('models.localSetupStarted')
-    scheduleLocalSetupPolling()
   } catch (err) {
     pageError.value = errorMessage(err)
   } finally {
@@ -473,7 +456,7 @@ async function stopLocalService(): Promise<void> {
   pageError.value = ''
   notice.value = ''
   try {
-    const result = await api.stopLocalModel()
+    const result = await localModel.stopService()
     const messageKeys: Record<string, string> = {
       stopped: 'models.localStopStopped',
       stale: 'models.localStopStale',
@@ -491,7 +474,7 @@ async function stopLocalService(): Promise<void> {
   }
 }
 
-onUnmounted(stopLocalSetupPolling)
+onUnmounted(() => { localModel.stopPolling() })
 
 onMounted(load)
 </script>
@@ -499,7 +482,7 @@ onMounted(load)
 <template>
   <div class="mx-auto max-w-6xl space-y-5">
     <header>
-      <h2 class="text-lg font-semibold text-ink">{{ t('models.title') }}</h2>
+      <h2 class="font-display text-xl font-semibold text-ink">{{ t('models.title') }}</h2>
       <p class="text-sm text-ink-soft">{{ t('models.subtitle') }}</p>
     </header>
 
@@ -542,15 +525,48 @@ onMounted(load)
               <p v-if="localHealth?.api_base" class="break-all text-xs text-ink-soft">{{ localHealth.api_base }}</p>
               <p v-if="localHealth?.hint" class="mt-2 text-xs text-ink-soft">{{ localHealth.hint }}</p>
               <div class="mt-4 space-y-3">
-                <label class="block min-w-0 space-y-1.5 text-sm font-medium text-ink">
-                  <span>{{ t('models.localModelChoice') }}</span>
-                  <select v-model="localModelKey" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm" :disabled="localSetupRunning">
-                    <option v-for="item in (localCatalog?.models || [])" :key="item.key" :value="item.key">
-                      {{ item.label }}{{ item.supports_vision ? ` · ${t('models.visionSupported')}` : '' }}{{ item.cached ? ` · ${t('models.localModelCached')}` : '' }}
-                    </option>
-                    <option v-if="!localCatalog?.models?.length" value="hymt2-1.8b">Hy-MT2 1.8B</option>
+                <div class="space-y-2">
+                  <p class="text-sm font-medium text-ink">{{ t('models.localModelSelectTitle') }}</p>
+                  <div v-if="localCatalog?.models?.length" class="grid gap-2.5 sm:grid-cols-2">
+                    <button
+                      v-for="item in localCatalog.models"
+                      :key="item.key"
+                      type="button"
+                      :aria-pressed="localModelKey === item.key"
+                      :disabled="localSetupRunning"
+                      class="flex flex-col justify-between gap-2 rounded-lg border p-3 text-left transition-all"
+                      :class="localModelKey === item.key
+                        ? 'border-pine bg-accent-soft/65 shadow-sm'
+                        : 'border-line bg-panel hover:border-pine/50'"
+                      @click="localModelKey = item.key"
+                    >
+                      <div class="flex items-start justify-between gap-2">
+                        <span class="text-sm font-semibold text-ink">{{ item.label }}</span>
+                        <Check v-if="localModelKey === item.key" class="size-4 shrink-0 text-pine" />
+                      </div>
+                      <div class="flex flex-wrap gap-1.5 text-[11px]">
+                        <Badge v-if="item.cached" tone="green">{{ t('models.localModelCached') }}</Badge>
+                        <Badge v-if="item.supports_vision" variant="secondary">{{ t('models.visionSupported') }}</Badge>
+                        <Badge
+                          v-if="item.vision_full_gpu_mib && bestFreeVramMib >= item.vision_full_gpu_mib"
+                          tone="green"
+                        >
+                          {{ t('models.localVramRecommend') }}
+                        </Badge>
+                        <span v-if="item.bytes" class="text-ink-soft">{{ formatSize(item.bytes) }}</span>
+                      </div>
+                    </button>
+                  </div>
+                  <select
+                    v-else
+                    v-model="localModelKey"
+                    class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm"
+                    :aria-label="t('models.localModelChoice')"
+                    :disabled="localSetupRunning"
+                  >
+                    <option value="hymt2-1.8b">Hy-MT2 1.8B</option>
                   </select>
-                </label>
+                </div>
                 <label v-if="selectedLocalModel?.supports_vision" class="flex flex-wrap items-center gap-2 text-sm text-ink">
                   <input v-model="enableVision" type="checkbox" :disabled="localSetupRunning" />
                   {{ t('models.visionEnable') }} · {{ formatSize(selectedLocalModel.mmproj_bytes ?? 0) }}
@@ -597,17 +613,26 @@ onMounted(load)
                 />
               </div>
               <p v-if="localSetup.state === 'failed' && localSetup.error" class="mt-2 wrap-anywhere text-xs text-danger" role="alert">{{ localSetup.error }}</p>
-              <p class="mt-3 text-xs text-ink-soft">{{ t('models.setupSaveBoundary') }}</p>
-              <p class="mt-3 text-xs text-ink-soft">{{ t('models.localSetupHint') }}</p>
-              <p class="mt-1 text-[11px] font-medium text-ink-soft">Linux</p>
-              <code class="mt-1 block select-all break-all rounded bg-panel px-2 py-1 font-mono text-xs">bash webui/start_webui.sh --setup-local</code>
-              <p class="mt-2 text-[11px] font-medium text-ink-soft">Windows</p>
-              <code class="mt-1 block select-all break-all rounded bg-panel px-2 py-1 font-mono text-xs">webui\start_webui.bat --setup-local</code>
+              <p class="mt-3 text-xs text-ink-soft">{{ t('models.localAutoSavedNote') }} · {{ t('models.setupSaveBoundary') }}</p>
+              <details class="mt-2 text-xs text-ink-soft">
+                <summary class="cursor-pointer font-medium hover:text-ink">{{ t('models.localSetupHint') }}</summary>
+                <p class="mt-1.5 text-[11px] font-medium text-ink-soft">Linux</p>
+                <code class="mt-1 block select-all break-all rounded bg-panel px-2 py-1 font-mono text-xs">bash webui/start_webui.sh --setup-local</code>
+                <p class="mt-2 text-[11px] font-medium text-ink-soft">Windows</p>
+                <code class="mt-1 block select-all break-all rounded bg-panel px-2 py-1 font-mono text-xs">webui\start_webui.bat --setup-local</code>
+              </details>
             </div>
           </CardContent>
         </Card>
 
-        <Card v-show="form.modelSource === 'cloud'">
+        <div v-if="form.modelSource === 'local'" class="flex justify-start">
+          <Button type="button" variant="ghost" size="sm" @click="showCloudBackup = !showCloudBackup">
+            <ChevronDown class="size-4 transition-transform" :class="showCloudBackup ? 'rotate-180' : ''" />
+            {{ t('models.cloudBackupToggle') }}
+          </Button>
+        </div>
+
+        <Card v-show="form.modelSource === 'cloud' || showCloudBackup">
           <CardHeader>
             <CardTitle class="flex items-center gap-2 text-base"><Cloud class="size-4 text-pine" />{{ t('models.cloudConfig') }}</CardTitle>
             <CardDescription>{{ t('models.cloudHint') }}</CardDescription>

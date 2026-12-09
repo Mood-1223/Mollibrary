@@ -112,6 +112,9 @@ export const api = {
   docOutputLocation: (doc_id: string, fmt: string) =>
     get<OutputLocation>('/api/outputs/location', { kind: 'doc', doc_id, fmt }),
   revealOutput: (nameOrPayload: string | { kind: 'translation' | 'doc'; name?: string; doc_id?: string; fmt?: string }) =>
-    post<{ ok: boolean }>('/api/outputs/reveal', typeof nameOrPayload === 'string'
+    post<{ ok: boolean; dir?: string; path?: string }>('/api/outputs/reveal', typeof nameOrPayload === 'string'
+      ? { kind: 'translation', name: nameOrPayload } : nameOrPayload),
+  openOutput: (nameOrPayload: string | { kind: 'translation' | 'doc'; name?: string; doc_id?: string; fmt?: string }) =>
+    post<{ ok: boolean; dir?: string; path?: string }>('/api/outputs/open', typeof nameOrPayload === 'string'
       ? { kind: 'translation', name: nameOrPayload } : nameOrPayload),
 }

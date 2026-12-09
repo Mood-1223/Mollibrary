@@ -60,6 +60,7 @@ export interface BookRow {
   has_bilingual: boolean
   has_temp: boolean
   has_preview: boolean
+  has_cover?: boolean
   bin_done: number | null
   bin_corrupted: boolean
   bin_error: string | null

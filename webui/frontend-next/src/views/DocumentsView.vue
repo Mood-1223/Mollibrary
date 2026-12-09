@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
-import { Activity, BookOpenCheck, ChevronRight, CircleCheck, Cpu, Download, FileSearch, FileText, Play, RefreshCw, RotateCcw, Square, Trash2, Upload } from 'lucide-vue-next'
+import { Activity, BookOpenCheck, ChevronRight, CircleCheck, Cpu, Download, ExternalLink, FileSearch, FileText, FolderOpen, Play, RefreshCw, RotateCcw, Square, Trash2, Upload } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Progress } from '@/components/ui/progress'
@@ -307,6 +307,21 @@ function openReview(): void {
   if (selectedId.value) void router.push(`/documents/${encodeURIComponent(selectedId.value)}/review`)
 }
 
+async function openDocsDir(): Promise<void> {
+  try { await api.revealDirectory('documents') }
+  catch (cause) { error.value = message(cause) }
+}
+
+async function openDocOutput(docId: string, fmt: string): Promise<void> {
+  try { await api.openOutput({ kind: 'doc', doc_id: docId, fmt }) }
+  catch (cause) { error.value = message(cause) }
+}
+
+async function revealDocOutput(docId: string, fmt: string): Promise<void> {
+  try { await api.revealOutput({ kind: 'doc', doc_id: docId, fmt }) }
+  catch (cause) { error.value = message(cause) }
+}
+
 async function deleteDocument(): Promise<void> {
   if (!deleteTarget.value) return
   deleteBusy.value = true
@@ -421,10 +436,13 @@ onUnmounted(() => {
     <header class="flex flex-wrap items-end justify-between gap-3">
       <div>
         <p class="text-xs font-semibold uppercase tracking-wide text-pine">{{ t('documents.eyebrow') }}</p>
-        <h2 class="mt-1 text-2xl font-semibold text-ink">{{ t('documents.title') }}</h2>
+        <h2 class="mt-1 font-display text-2xl font-semibold text-ink">{{ t('documents.title') }}</h2>
         <p class="mt-1 text-sm text-ink-soft">{{ t('documents.subtitle') }}</p>
       </div>
-      <Button variant="outline" :disabled="loading" @click="loadDocuments"><RefreshCw class="mr-2 h-4 w-4" />{{ t('common.refresh') }}</Button>
+      <div class="flex flex-wrap gap-2">
+        <Button v-if="info?.local_open !== false" variant="outline" @click="openDocsDir"><FolderOpen class="mr-2 h-4 w-4" />{{ t('documents.openDocsDir') }}</Button>
+        <Button variant="outline" :disabled="loading" @click="loadDocuments"><RefreshCw class="mr-2 h-4 w-4" />{{ t('common.refresh') }}</Button>
+      </div>
     </header>
 
     <div v-if="error" role="alert" class="rounded-md border border-danger/30 bg-danger/5 px-4 py-3 text-sm text-danger">{{ error }}</div>
@@ -571,9 +589,13 @@ onUnmounted(() => {
         <Card v-if="selected">
           <CardHeader><CardTitle>{{ t('documents.outputs') }}</CardTitle><CardDescription>{{ t('documents.outputsHint') }}</CardDescription></CardHeader>
           <CardContent class="space-y-2">
-            <div v-for="output in outputs" :key="output.format" class="flex items-center justify-between gap-3 rounded-md border border-line p-3">
+            <div v-for="output in outputs" :key="output.format" class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line p-3">
               <span class="min-w-0"><span class="block text-sm font-medium text-ink">{{ output.format.toUpperCase() }}</span><span class="text-xs text-ink-soft">{{ formatBytes(output.size) }}</span></span>
-              <a class="inline-flex items-center rounded-md border border-line px-3 py-1.5 text-sm text-ink hover:bg-panel-soft" :href="documentApi.downloadUrl(selected.doc_id, output.format)"><Download class="mr-2 h-4 w-4" />{{ t('common.download') }}</a>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <a class="inline-flex items-center rounded-md border border-line px-3 py-1.5 text-sm text-ink hover:bg-panel-soft" :href="documentApi.downloadUrl(selected.doc_id, output.format)"><Download class="mr-2 h-4 w-4" />{{ t('common.download') }}</a>
+                <Button variant="ghost" size="sm" @click="openDocOutput(selected.doc_id, output.format)"><ExternalLink class="mr-1.5 h-3.5 w-3.5" />{{ t('common.openFile') }}</Button>
+                <Button variant="ghost" size="sm" @click="revealDocOutput(selected.doc_id, output.format)"><FolderOpen class="mr-1.5 h-3.5 w-3.5" />{{ t('common.revealFolder') }}</Button>
+              </div>
             </div>
             <p v-if="!outputs.length" class="text-sm text-ink-soft">{{ t('documents.noOutputs') }}</p>
             <div v-if="outputs.some((output) => output.format === 'epub')" class="flex flex-wrap gap-2">
