@@ -68,6 +68,26 @@ def _progress(label, done, total, force=False):
 _progress.last = 0.0
 
 
+# 内置 GitHub 下载加速镜像（国内直连 github.com 常被重置连接）。
+# 安全性：所有文件下载后强制 sha256 校验，镜像无法篡改内容。
+# BBM_GH_MIRRORS（逗号分隔）可覆盖；设为 "none" 禁用内置镜像。
+DEFAULT_GH_MIRRORS = (
+    "https://ghfast.top",
+    "https://gh-proxy.com",
+    "https://ghproxy.net",
+)
+RETRIES_PER_URL = 2
+
+
+def _gh_mirrors():
+    raw = os.environ.get("BBM_GH_MIRRORS")
+    if raw is None:
+        return list(DEFAULT_GH_MIRRORS)
+    if raw.strip().lower() in ("", "none"):
+        return []
+    return [m.strip() for m in raw.split(",") if m.strip()]
+
+
 def _urls_for(base_urls):
     """镜像环境变量注入：BBM_HF_MIRROR 前置到 HF 链接，BBM_GH_PROXY 前置到 GitHub 链接。"""
     urls = list(base_urls)
@@ -82,7 +102,16 @@ def _urls_for(base_urls):
         for u in urls:
             if "huggingface.co/" in u:
                 extra.append(hf_mirror.rstrip("/") + u.split("huggingface.co", 1)[1])
-    return extra + urls
+    tail = []
+    for u in urls:
+        if u.startswith("https://github.com/"):
+            for m in _gh_mirrors():
+                tail.append(m.rstrip("/") + "/" + u)
+    result = []
+    for u in extra + urls + tail:
+        if u not in result:
+            result.append(u)
+    return result
 
 
 def _opener_for(url):
@@ -171,22 +200,32 @@ def ensure_file(urls, dest, expect_sha, expect_size, label):
     part = dest.with_name(dest.name + ".part")
     errors = []
     for url in _urls_for(urls):
-        try:
-            print("[local-llm] 下载 %s\n           <- %s" % (label, url), flush=True)
-            _download_once(url, part, expect_sha, expect_size, label)
-            os.replace(part, dest)
-            return dest
-        except FetchError as e:
-            # 校验失败：丢掉这份数据，换下一个源
+        for attempt in range(1, RETRIES_PER_URL + 1):
             try:
-                part.unlink()
-            except FileNotFoundError:
-                pass
-            errors.append("%s -> %s" % (url, e))
-        except (urllib.error.URLError, OSError) as e:
-            errors.append("%s -> %s" % (url, e))
+                print("[local-llm] 下载 %s（第 %d 次）\n           <- %s"
+                      % (label, attempt, url), flush=True)
+                _download_once(url, part, expect_sha, expect_size, label)
+                os.replace(part, dest)
+                return dest
+            except FetchError as e:
+                # 校验失败：丢掉这份数据，换下一个源
+                try:
+                    part.unlink()
+                except FileNotFoundError:
+                    pass
+                errors.append("%s -> %s" % (url, e))
+                break
+            except urllib.error.HTTPError as e:
+                errors.append("%s -> %s" % (url, e))
+                break
+            except (urllib.error.URLError, OSError) as e:
+                # 连接被重置/超时：保留 .part 以便续传，稍后重试再换源
+                errors.append("%s -> %s" % (url, e))
+                if attempt < RETRIES_PER_URL:
+                    time.sleep(2)
     raise FetchError(
-        "下载 %s 失败，已尝试 %d 个源：\n  %s\n提示：可用 BBM_HF_MIRROR / BBM_GH_PROXY 指定镜像"
+        "下载 %s 失败，已尝试 %d 个源：\n  %s\n提示：可用 BBM_HF_MIRROR / BBM_GH_PROXY 指定镜像，"
+        "或手动下载该文件放入缓存 downloads 目录；也可选 [3] 仅CPU / [s] 暂不"
         % (label, len(errors), "\n  ".join(errors)))
 
 
