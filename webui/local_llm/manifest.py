@@ -47,11 +47,60 @@ MODEL_FILE = "Hy-MT2-1.8B-Q4_K_M.gguf"
 MODEL_SHA256 = "dc5f44fcf1fa496ee7ad725982c0c8c553a4de00259b53af84c4b89fb0c06699"
 MODEL_BYTES = 1133080448
 
+# 可选本地模型目录（下载后强制 sha256 校验）。第一项为默认。
+# 4B/7B 模型默认只卸载部分层（ngl），显存不足时可用 BBM_LLM_NGL 调小。
+MODEL_CATALOG = {
+    "hymt2-1.8b": {
+        "label": "Hy-MT2 1.8B（默认，轻量，约 1.1 GB）",
+        "repo": "tencent/Hy-MT2-1.8B-GGUF",
+        "file": "Hy-MT2-1.8B-Q4_K_M.gguf",
+        "sha256": "dc5f44fcf1fa496ee7ad725982c0c8c553a4de00259b53af84c4b89fb0c06699",
+        "bytes": 1133080448,
+        "ngl": 16,
+    },
+    "translategemma-4b": {
+        "label": "TranslateGemma 4B（Google，约 2.5 GB）",
+        "repo": "mradermacher/translategemma-4b-it-GGUF",
+        "file": "translategemma-4b-it.Q4_K_M.gguf",
+        "sha256": "81200d03e843d2ec1ece6eeafe7d13cb6e5211e1fcd336ade55790b683a08330",
+        "bytes": 2489909760,
+        "ngl": 24,
+    },
+    "hunyuan-mt-7b": {
+        "label": "Hunyuan-MT 7B（腾讯，约 4.6 GB，质量更高、更吃显存）",
+        "repo": "mradermacher/Hunyuan-MT-7B-GGUF",
+        "file": "Hunyuan-MT-7B.Q4_K_M.gguf",
+        "sha256": "08b4dd8f25002592526194defd2481febcc9008fe37e67accde9bbe29d28cecf",
+        "bytes": 4624950272,
+        "ngl": 24,
+    },
+}
+DEFAULT_MODEL_KEY = "hymt2-1.8b"
+MODEL_KEY = DEFAULT_MODEL_KEY
+MODEL_NGL = 16
+
 # 依次尝试；任一镜像下载成功且校验通过即用。BBM_HF_MIRROR 环境变量可前置自定义镜像。
 MODEL_URLS = [
     "https://huggingface.co/%s/resolve/main/%s" % (MODEL_REPO, MODEL_FILE),
     "https://hf-mirror.com/%s/resolve/main/%s" % (MODEL_REPO, MODEL_FILE),
 ]
+
+
+def select_model(key):
+    """选择目录中的模型，重绑模块级 MODEL_* 常量（其他模块按属性读取）。"""
+    global MODEL_KEY, MODEL_REPO, MODEL_FILE, MODEL_SHA256, MODEL_BYTES, MODEL_URLS, MODEL_NGL
+    key = (key or DEFAULT_MODEL_KEY).strip().lower()
+    if key not in MODEL_CATALOG:
+        raise ValueError("未知本地模型 %r，可选：%s" % (key, ", ".join(MODEL_CATALOG)))
+    m = MODEL_CATALOG[key]
+    MODEL_KEY, MODEL_REPO, MODEL_FILE = key, m["repo"], m["file"]
+    MODEL_SHA256, MODEL_BYTES, MODEL_NGL = m["sha256"], m["bytes"], m["ngl"]
+    MODEL_URLS = [
+        "https://huggingface.co/%s/resolve/main/%s" % (MODEL_REPO, MODEL_FILE),
+        "https://hf-mirror.com/%s/resolve/main/%s" % (MODEL_REPO, MODEL_FILE),
+    ]
+    return key
+
 
 MODEL_ALIAS = "hymt2-local"
 SERVER_NAME = "llama-server"          # Windows 下自动加 .exe

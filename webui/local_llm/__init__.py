@@ -51,8 +51,8 @@ def _ask(prompt, valid):
 def wizard(root):
     """交互式选择设备模式；返回归一化 mode 或 'skip'。"""
     print("-" * 62, flush=True)
-    info("本地翻译模型：llama.cpp %s + %s（首次约下载 %.1f GB，之后走缓存）"
-         % (manifest.LLAMA_TAG, manifest.MODEL_FILE, manifest.MODEL_BYTES / 1e9))
+    info("本地翻译模型：llama.cpp %s + 可选模型（Hy-MT2 1.8B / TranslateGemma 4B / Hunyuan-MT 7B，首次下载后走缓存）"
+         % manifest.LLAMA_TAG)
     info("本地服务仅监听 127.0.0.1，与外部 API 设置互不影响。")
     while True:
         raw = _ask(
@@ -85,6 +85,23 @@ def wizard(root):
             info("未选择，返回主菜单。")
             continue
         return "gpu:%d" % int(sel)
+
+
+def choose_model():
+    """交互选择本地模型；返回目录键。回车 = 默认。"""
+    keys = list(manifest.MODEL_CATALOG)
+    info("可选本地模型（均为 Q4_K_M，下载后校验 sha256，可随时用 --configure-local 更换）：")
+    for i, k in enumerate(keys, 1):
+        info("  [%d] %s" % (i, manifest.MODEL_CATALOG[k]["label"]))
+    while True:
+        raw = _ask("请选择模型 [1-%d]（回车=1）: " % len(keys),
+                   {str(i) for i in range(1, len(keys) + 1)} | {""})
+        if raw is None:
+            info("输入无效，请重选。")
+            continue
+        if raw == "skip":
+            return manifest.DEFAULT_MODEL_KEY
+        return keys[int(raw) - 1] if raw else keys[0]
 
 
 # ---------------------------------------------------------------- 复用
@@ -143,7 +160,7 @@ def _ngl_for(cfg):
     env = os.environ.get("BBM_LLM_NGL")
     if env and env.strip().isdigit():
         return int(env)
-    return (cfg.get("server", {}) or {}).get("ngl", manifest.DEFAULT_NGL)
+    return (cfg.get("server", {}) or {}).get("ngl", manifest.MODEL_NGL)
 
 
 # ---------------------------------------------------------------- 首次配置
@@ -183,7 +200,8 @@ def setup(root, mode, old_cfg=None):
         preferred = int(env_port)
     runtime.stop_managed(root)
     port = runtime.pick_port(manifest.DEFAULT_HOST, preferred or manifest.DEFAULT_PORT)
-    ngl = 0 if kind == "cpu" else _ngl_for(old_cfg or {})
+    same_model = (old_cfg or {}).get("model_key", manifest.DEFAULT_MODEL_KEY) == manifest.MODEL_KEY
+    ngl = 0 if kind == "cpu" else _ngl_for((old_cfg or {}) if same_model else {})
     ctx = manifest.DEFAULT_CTX
     try:
         _start_and_verify(root, mode=mode, kind=kind,
@@ -272,8 +290,8 @@ def _start_and_verify(root, mode, kind, server_path, model_path,
 # ---------------------------------------------------------------- 对外入口
 
 
-def stage(root, configure=False, local_mode=None, interactive=False):
-    root = Path(root)
+def stage(root, configure=False, local_mode=None, interactive=False, model_key=None):
+    root = Path(root).resolve()
     mode = None
     if local_mode:
         try:
@@ -281,12 +299,25 @@ def stage(root, configure=False, local_mode=None, interactive=False):
         except ValueError as e:
             raise StageError(str(e))
     cfg = store.load(root)
+    try:
+        if model_key:
+            manifest.select_model(model_key)
+        elif cfg and cfg.get("model_key"):
+            manifest.select_model(cfg["model_key"])
+        else:
+            manifest.select_model(manifest.DEFAULT_MODEL_KEY)
+    except ValueError as e:
+        raise StageError(str(e))
     if mode == "skip":
         if cfg and cfg.get("enabled"):
             info("本次按 --local skip 跳过本地模型；WebUI 使用外部 API 设置。")
         else:
             info("本地模型未启用。")
         return
+    if (model_key and mode is None and cfg and cfg.get("enabled") and not configure
+            and cfg.get("model_key", manifest.DEFAULT_MODEL_KEY) != manifest.MODEL_KEY):
+        mode = cfg.get("mode", "auto")  # 换模型：沿用原设备，按新模型重新配置
+        info("切换本地模型 -> %s（沿用设备 %s）" % (manifest.MODEL_KEY, mode))
     if mode is None and cfg and not configure and cfg.get("enabled"):
         reuse(root, cfg)
         return True
@@ -302,6 +333,8 @@ def stage(root, configure=False, local_mode=None, interactive=False):
         if mode == "skip":
             info("已跳过本地模型；之后可用 --configure-local 重新配置。")
             return
+        if not model_key:
+            manifest.select_model(choose_model())
     setup(root, mode, old_cfg=cfg)
     return True
 

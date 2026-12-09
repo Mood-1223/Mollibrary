@@ -186,10 +186,11 @@ def test_output_epub_has_stylesheet_and_link(tmp_path):
     assert css is not None
     # 参考版式的关键规则
     assert f".{SRC}" in css and f".{TR}" in css
-    assert "margin: 0.8em 0 0.2em" in css
-    assert "color: #555" in css
-    assert "font-size: 0.75em" in css
-    assert "font-style: italic" in css
+    assert "margin: 0.8em 0 0.15em" in css
+    assert "color: #444" in css
+    assert "font-size: 0.95em" in css
+    assert "font-style: normal" in css
+    assert "line-height: 1.7" in css
     assert "margin: 0 0 1em" in css
     assert "text-indent: 0" in css
     # 章节文档通过相对 <link> 引用书内样式表

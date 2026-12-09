@@ -26,13 +26,15 @@ BILINGUAL_CSS_FILE_NAME = "style/bilingual.css"
 BILINGUAL_CSS = """\
 .bilingual-source {
   display: block;
-  margin: 0.8em 0 0.2em;
+  line-height: 1.6;
+  margin: 0.8em 0 0.15em;
 }
 .bilingual-translation {
   display: block;
-  color: #555;
-  font-size: 0.75em;
-  font-style: italic;
+  color: #444;
+  font-size: 0.95em;
+  font-style: normal;
+  line-height: 1.7;
   margin: 0 0 1em;
 }
 .bilingual-source > p,
@@ -40,6 +42,12 @@ BILINGUAL_CSS = """\
   margin: 0;
   padding: 0;
   text-indent: 0;
+}
+.bilingual-source sup,
+.bilingual-source sub,
+.bilingual-translation sup,
+.bilingual-translation sub {
+  line-height: 0;
 }
 """
 
