@@ -801,12 +801,22 @@ def local_model_state(probe: bool = False, probe_timeout: float = 1.0) -> dict:
             except Exception as exc:
                 healthy = False
                 probe_detail = str(exc)[:120]
+    model_key = str(contract.get("model_key") or ("hymt2-1.8b" if base else ""))
+    model_label = ""
+    if model_key:
+        try:
+            from webui.local_llm import manifest as _local_manifest
+            entry = _local_manifest.MODEL_CATALOG.get(model_key)
+            model_label = entry["label"] if entry else model_key
+        except Exception:
+            model_label = model_key
     return {
         "available": bool(base),
         "active": bool(env_base),
         "api_base": base,
         "model_name": str(contract.get("model") or "hymt2-local"),
-        "model_key": str(contract.get("model_key") or ("hymt2-1.8b" if base else "")),
+        "model_key": model_key,
+        "model_label": model_label,
         "device_label": str(contract.get("device_label") or ""),
         "verified_at": str((contract.get("verified") or {}).get("at") or ""),
         "healthy": healthy,

@@ -204,7 +204,7 @@ function downloadLogs(): void {
         <CardHeader><CardTitle class="flex items-center gap-2"><Cpu class="size-4" />{{ t('monitor.localModel') }}</CardTitle><CardDescription>{{ t('monitor.localModelHint') }}</CardDescription></CardHeader>
         <CardContent class="space-y-2 text-sm">
           <p>{{ t('monitor.state') }}: <strong>{{ localStateLabel }}</strong></p>
-          <p>{{ t('monitor.model') }}: {{ localState?.model_name || t('common.unavailable') }}</p>
+          <p>{{ t('monitor.model') }}: {{ localState?.model_label || localState?.model_key || localState?.model_name || t('common.unavailable') }}</p>
           <p>{{ t('monitor.device') }}: {{ localState?.device_label || t('common.unavailable') }}</p>
           <p v-if="localState?.probe">{{ t('monitor.probe') }}: {{ localState.probe }}</p>
         </CardContent>

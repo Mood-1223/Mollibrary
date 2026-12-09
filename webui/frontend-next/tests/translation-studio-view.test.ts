@@ -39,7 +39,40 @@ const { mockApi, outputRows } = vi.hoisted(() => {
         paragraphs: 3,
       })),
       localModelHealth: vi.fn(async () => ({
-        available: false, healthy: false, probe: 'error', models: [],
+        available: true, healthy: true, probe: 'ok', models: ['hymt2-local'], hint: '',
+        model_name: 'hymt2-local', model_key: 'hymt2-1.8b', model_label: 'Hy-MT2 1.8B',
+      })),
+      localModelCatalog: vi.fn(async () => ({
+        default: 'hymt2-1.8b',
+        current: 'hymt2-1.8b',
+        current_mode: 'gpu:0',
+        models: [
+          { key: 'hymt2-1.8b', label: 'Hy-MT2 1.8B', file: 'Hy-MT2-1.8B-Q4_K_M.gguf', bytes: 1, cached: true },
+          { key: 'translategemma-4b', label: 'TranslateGemma 4B', file: 'translategemma-4b-it.Q4_K_M.gguf', bytes: 2, cached: true },
+          { key: 'hunyuan-mt-7b', label: 'Hunyuan-MT 7B', file: 'Hunyuan-MT-7B.Q4_K_M.gguf', bytes: 3, cached: false },
+        ],
+      })),
+      localModelSetupStatus: vi.fn(async () => ({
+        state: 'idle', mode: '', error: '', started_at: null, finished_at: null,
+      })),
+      setupLocalModel: vi.fn(async () => ({
+        state: 'succeeded', mode: 'gpu:0', model_key: 'translategemma-4b', error: '', started_at: 1, finished_at: 2,
+      })),
+      cloudProfiles: vi.fn(async () => ({
+        schema: 'mollibrary-cloud-profiles-v1',
+        active_id: 'p1',
+        profiles: [
+          { id: 'p1', name: 'OpenAI', api_base: 'https://api.openai.com/v1', model_name: 'gpt-4o-mini', api_key: '****', api_key_set: true, api_style: 'openai' },
+          { id: 'p2', name: 'DeepSeek', api_base: 'https://api.deepseek.com/v1', model_name: 'deepseek-chat', api_key: '****', api_key_set: true, api_style: 'openai' },
+        ],
+      })),
+      activateCloudProfile: vi.fn(async (id: string) => ({
+        schema: 'mollibrary-cloud-profiles-v1',
+        active_id: id,
+        profiles: [
+          { id: 'p1', name: 'OpenAI', api_base: 'https://api.openai.com/v1', model_name: 'gpt-4o-mini', api_key: '****', api_key_set: true, api_style: 'openai' },
+          { id: 'p2', name: 'DeepSeek', api_base: 'https://api.deepseek.com/v1', model_name: 'deepseek-chat', api_key: '****', api_key_set: true, api_style: 'openai' },
+        ],
       })),
       outputs: vi.fn(async () => [...outputRows]),
       startTask: vi.fn(async () => { throw new Error('unused in test') }),
@@ -204,5 +237,41 @@ describe('TranslationStudioView output presentation', () => {
 
     expect(wrapper.text()).toContain('outputs down')
     expect(wrapper.text()).toContain('Translation Studio')
+  })
+
+  it('allows switching local models directly in Translation Studio', async () => {
+    const wrapper = await makeWrapper()
+
+    const localBtn = wrapper.findAll('button').find((b) => b.text().trim() === 'Local')
+    expect(localBtn).toBeTruthy()
+    await localBtn!.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('Hy-MT2 1.8B')
+    const selects = wrapper.findAll('select')
+    const localModelSelect = selects.find((s) => s.text().includes('TranslateGemma 4B'))
+    expect(localModelSelect).toBeTruthy()
+
+    await localModelSelect!.setValue('translategemma-4b')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('Selected local model is not loaded yet')
+    const switchBtn = wrapper.findAll('button').find((b) => b.text().includes('Switch & start'))
+    expect(switchBtn).toBeTruthy()
+    await switchBtn!.trigger('click')
+    await flushPromises()
+
+    expect(mockApi.setupLocalModel).toHaveBeenCalledWith('gpu:0', 'translategemma-4b')
+  })
+
+  it('allows switching saved cloud profiles directly in Translation Studio', async () => {
+    const wrapper = await makeWrapper()
+
+    const cloudSelect = wrapper.findAll('select').find((s) => s.text().includes('DeepSeek'))
+    expect(cloudSelect).toBeTruthy()
+    await cloudSelect!.setValue('p2')
+    await flushPromises()
+
+    expect(mockApi.activateCloudProfile).toHaveBeenCalledWith('p2')
   })
 })

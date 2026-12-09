@@ -218,6 +218,7 @@ export interface LocalModelHealth {
   api_base?: string
   model_name?: string
   model_key?: string
+  model_label?: string
 }
 
 export interface LocalModelCatalogItem {
@@ -295,6 +296,7 @@ export interface LocalModelState {
   api_base: string
   model_name: string
   model_key?: string
+  model_label?: string
   device_label: string
   verified_at: string
   healthy: boolean | null
