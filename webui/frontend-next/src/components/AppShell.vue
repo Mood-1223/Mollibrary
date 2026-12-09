@@ -79,7 +79,7 @@ watch(
         </RouterLink>
       </nav>
       <p v-if="!sidebarCollapsed" class="border-t border-line px-4 py-3 text-[11px] leading-relaxed text-ink-soft">
-        {{ t('shell.phaseNote') }}
+        {{ t('shell.workspaceHint') }}
       </p>
     </aside>
 
@@ -144,8 +144,7 @@ watch(
           <Menu />
         </Button>
         <h1 class="min-w-0 flex-1 truncate text-sm font-semibold text-ink md:text-base">
-          <span class="lg:hidden">{{ t('shell.appTitle') }}</span>
-          <span class="hidden lg:inline">{{ t('shell.phaseNote') }}</span>
+          {{ t('shell.appTitle') }}
         </h1>
         <Button
           variant="ghost"

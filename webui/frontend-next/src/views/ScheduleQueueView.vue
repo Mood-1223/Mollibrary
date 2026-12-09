@@ -19,6 +19,14 @@ import {
   type ScheduleStatus,
 } from '../api'
 import { buildTranslatePayload, type TranslationProfile } from '../lib/translate-payload'
+import {
+  WEEKDAY_VALUES,
+  formatDuration,
+  isValidTime,
+  validateScheduleDraft,
+  windowDurationMinutes,
+  type ScheduleWindow,
+} from '../lib/schedule-windows'
 import { errorMessage } from '../stores/library'
 import { useTaskStore } from '../stores/task'
 import { formatCountdown, formatServerTime } from '../utils/format'
@@ -42,26 +50,43 @@ const remaining = ref(0)
 let countdownTimer: ReturnType<typeof setInterval> | null = null
 let pollTimer: ReturnType<typeof setInterval> | null = null
 
-const windowForm = reactive({ start: '23:00', end: '07:00', enabled: false, autoResume: true })
+const windowForm = reactive({
+  enabled: false,
+  autoResume: true,
+  weekdays: [...WEEKDAY_VALUES],
+  windows: [{ start: '23:00', end: '07:00' }] as ScheduleWindow[],
+})
 const newTask = reactive({ book: '', modelSource: 'cloud' as 'cloud' | 'local', sourceLanguage: 'auto', language: 'zh-hans' })
 
 const running = computed(() => ['running', 'stopping'].includes(taskStore.status?.state ?? ''))
 const scheduledTaskRunning = computed(() => running.value && !!taskStore.status?.started_by_scheduler)
 const queueLocked = computed(() => loading.value || savingQueue.value || scheduledTaskRunning.value)
-const validTime = computed(() => /^([01]\d|2[0-3]):[0-5]\d$/.test(windowForm.start)
-  && /^([01]\d|2[0-3]):[0-5]\d$/.test(windowForm.end)
-  && windowForm.start !== windowForm.end)
-const overnight = computed(() => validTime.value && windowForm.start > windowForm.end)
-const windowDuration = computed(() => {
-  if (!validTime.value) return '—'
-  const [sh, sm] = windowForm.start.split(':').map(Number)
-  const [eh, em] = windowForm.end.split(':').map(Number)
-  let mins = eh! * 60 + em! - (sh! * 60 + sm!)
-  if (mins < 0) mins += 24 * 60
-  const hours = Math.floor(mins / 60)
-  const minutes = mins % 60
-  return minutes ? `${hours}h ${minutes}m` : `${hours}h`
-})
+const formError = computed(() => validateScheduleDraft(windowForm.weekdays, windowForm.windows))
+const formValid = computed(() => formError.value === null)
+
+function toggleWeekday(day: number): void {
+  windowForm.weekdays = windowForm.weekdays.includes(day)
+    ? windowForm.weekdays.filter((value) => value !== day)
+    : [...windowForm.weekdays, day].sort((a, b) => a - b)
+}
+
+function addWindow(): void {
+  windowForm.windows.push({ start: '22:00', end: '02:00' })
+}
+
+function removeWindow(index: number): void {
+  if (windowForm.windows.length <= 1) return
+  windowForm.windows.splice(index, 1)
+}
+
+function isOvernight(win: ScheduleWindow): boolean {
+  return isValidTime(win.start) && isValidTime(win.end) && win.start > win.end
+}
+
+function windowSummary(win: ScheduleWindow): string {
+  if (!isValidTime(win.start) || !isValidTime(win.end) || win.start === win.end) return '—'
+  return formatDuration(windowDurationMinutes(win.start, win.end))
+}
 const taskPct = computed(() => {
   const current = taskStore.status
   if (current?.state === 'completed') return 100
@@ -89,8 +114,13 @@ async function loadInitial(): Promise<void> {
     schedule.value = scheduleResult.value
     queue.value = [...scheduleResult.value.queue]
     queueDirty.value = false
-    windowForm.start = scheduleResult.value.start
-    windowForm.end = scheduleResult.value.end
+    const saved = scheduleResult.value.windows?.length
+      ? scheduleResult.value.windows
+      : [{ start: scheduleResult.value.start, end: scheduleResult.value.end }]
+    windowForm.windows = saved.map((win) => ({ start: win.start, end: win.end }))
+    windowForm.weekdays = scheduleResult.value.weekdays?.length
+      ? [...scheduleResult.value.weekdays].sort((a, b) => a - b)
+      : [...WEEKDAY_VALUES]
     windowForm.enabled = scheduleResult.value.enabled
     windowForm.autoResume = scheduleResult.value.auto_resume
     updateCountdown(scheduleResult.value)
@@ -127,15 +157,15 @@ function cleanQueueForSave(): ScheduleQueueTask[] {
 }
 
 async function saveWindow(): Promise<void> {
-  if (!validTime.value) return
+  if (!formValid.value) return
   savingWindow.value = true
   error.value = ''
   notice.value = ''
   try {
     const result = await api.saveSchedule({
       enabled: windowForm.enabled,
-      start: windowForm.start,
-      end: windowForm.end,
+      weekdays: [...windowForm.weekdays].sort((a, b) => a - b),
+      windows: windowForm.windows.map((win) => ({ start: win.start, end: win.end })),
       auto_resume: windowForm.autoResume,
     })
     schedule.value = result
@@ -268,6 +298,7 @@ onBeforeUnmount(() => {
 
     <div v-if="error" class="rounded-lg border border-danger/40 bg-danger/10 px-4 py-3 text-sm text-danger" role="alert">{{ error }}</div>
     <div v-if="notice" class="rounded-lg border border-pine/30 bg-accent-soft px-4 py-3 text-sm text-ink" role="status">{{ notice }}</div>
+    <div v-if="schedule?.manual_stop" class="rounded-lg border border-warn/30 bg-warn/10 px-4 py-3 text-sm text-ink" role="status">{{ t('schedule.manualStopNotice') }}</div>
 
     <div class="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1.15fr)_minmax(280px,0.85fr)]">
       <div class="min-w-0 space-y-4">
@@ -277,20 +308,68 @@ onBeforeUnmount(() => {
             <CardDescription>{{ t('schedule.serverTime') }} · {{ schedule?.timezone.label || '—' }}</CardDescription>
           </CardHeader>
           <CardContent class="space-y-4">
-            <div class="grid gap-3 sm:grid-cols-2">
-              <label class="block space-y-1.5 text-sm font-medium text-ink">
-                <span>{{ t('schedule.start') }}</span>
-                <input v-model="windowForm.start" type="time" class="w-full rounded-md border border-line bg-panel px-3 py-2" :disabled="loading || savingWindow" />
-              </label>
-              <label class="block space-y-1.5 text-sm font-medium text-ink">
-                <span>{{ t('schedule.end') }}</span>
-                <input v-model="windowForm.end" type="time" class="w-full rounded-md border border-line bg-panel px-3 py-2" :disabled="loading || savingWindow" />
-              </label>
+            <fieldset class="space-y-2">
+              <legend class="text-sm font-medium text-ink">{{ t('schedule.weekdays') }}</legend>
+              <div class="flex flex-wrap gap-2">
+                <label
+                  v-for="day in WEEKDAY_VALUES"
+                  :key="day"
+                  class="flex min-w-11 cursor-pointer items-center justify-center gap-1.5 rounded-md border px-2.5 py-1.5 text-sm"
+                  :class="windowForm.weekdays.includes(day) ? 'border-pine bg-accent-soft font-medium text-ink' : 'border-line text-ink-soft'"
+                >
+                  <input
+                    type="checkbox"
+                    class="accent-pine"
+                    :checked="windowForm.weekdays.includes(day)"
+                    :aria-label="t(`schedule.day${day}`)"
+                    :disabled="loading || savingWindow"
+                    @change="toggleWeekday(day)"
+                  />
+                  <span>{{ t(`schedule.day${day}`) }}</span>
+                </label>
+              </div>
+              <p class="text-xs text-ink-soft">{{ t('schedule.weekdaysHint') }}</p>
+            </fieldset>
+
+            <div class="space-y-3">
+              <div
+                v-for="(win, index) in windowForm.windows"
+                :key="index"
+                role="group"
+                :aria-label="t('schedule.windowGroup', { n: index + 1 })"
+                class="space-y-2 rounded-md border border-line p-3"
+              >
+                <div class="flex min-w-0 items-center justify-between gap-2">
+                  <span class="text-sm font-medium text-ink">{{ t('schedule.windowGroup', { n: index + 1 }) }}</span>
+                  <Button
+                    type="button"
+                    size="icon-sm"
+                    variant="ghost"
+                    :aria-label="t('schedule.removeWindow')"
+                    :disabled="loading || savingWindow || windowForm.windows.length <= 1"
+                    @click="removeWindow(index)"
+                  ><Trash2 class="size-4" /></Button>
+                </div>
+                <div class="grid gap-3 sm:grid-cols-2">
+                  <label class="block space-y-1.5 text-sm font-medium text-ink">
+                    <span>{{ t('schedule.start') }}</span>
+                    <input v-model="win.start" type="time" class="w-full rounded-md border border-line bg-panel px-3 py-2" :disabled="loading || savingWindow" />
+                  </label>
+                  <label class="block space-y-1.5 text-sm font-medium text-ink">
+                    <span>{{ t('schedule.end') }}</span>
+                    <input v-model="win.end" type="time" class="w-full rounded-md border border-line bg-panel px-3 py-2" :disabled="loading || savingWindow" />
+                  </label>
+                </div>
+                <div class="rounded-md bg-panel-soft px-3 py-2 text-sm text-ink-soft">
+                  <span>{{ t('schedule.duration') }}: {{ windowSummary(win) }}</span>
+                  <span v-if="isOvernight(win)" class="ml-2 text-pine">{{ t('schedule.overnight') }}</span>
+                </div>
+              </div>
+              <Button type="button" variant="outline" :disabled="loading || savingWindow" @click="addWindow">
+                <Plus class="size-4" />{{ t('schedule.addWindow') }}
+              </Button>
             </div>
-            <div class="rounded-md bg-panel-soft px-3 py-2 text-sm text-ink-soft">
-              <span>{{ t('schedule.duration') }}: {{ windowDuration }}</span>
-              <span v-if="overnight" class="ml-2 text-pine">{{ t('schedule.overnight') }}</span>
-            </div>
+
             <label class="flex items-start gap-2 rounded-md border border-line p-3 text-sm text-ink">
               <input v-model="windowForm.enabled" type="checkbox" class="mt-0.5 accent-pine" :disabled="loading || savingWindow" />
               <span><b>{{ t('schedule.enable') }}</b><span class="mt-0.5 block text-xs font-normal text-ink-soft">{{ t('schedule.enableHint') }}</span></span>
@@ -299,11 +378,11 @@ onBeforeUnmount(() => {
               <input v-model="windowForm.autoResume" type="checkbox" class="mt-0.5 accent-pine" :disabled="loading || savingWindow" />
               <span><b>{{ t('schedule.autoResume') }}</b><span class="mt-0.5 block text-xs font-normal text-ink-soft">{{ t('schedule.autoResumeHint') }}</span></span>
             </label>
-            <Button :disabled="loading || savingWindow || !validTime" @click="void saveWindow()">
+            <Button :disabled="loading || savingWindow || !formValid" @click="void saveWindow()">
               <LoaderCircle v-if="savingWindow" class="size-4 animate-spin" />
               <Save v-else class="size-4" />{{ t('schedule.saveWindow') }}
             </Button>
-            <p v-if="!validTime" class="text-xs text-warn">{{ t('schedule.invalidWindow') }}</p>
+            <p v-if="formError" class="text-xs text-warn" role="alert">{{ t(formError) }}</p>
           </CardContent>
         </Card>
 
@@ -405,7 +484,7 @@ onBeforeUnmount(() => {
           </CardHeader>
           <CardContent>
             <ol v-if="schedule?.events.length" class="max-h-80 space-y-2 overflow-auto text-xs text-ink-soft" aria-label="Scheduler events">
-              <li v-for="(event, index) in [...schedule.events].reverse()" :key="`${event}-${index}`" class="break-words border-l-2 border-line pl-2">{{ event }}</li>
+              <li v-for="(event, index) in [...schedule.events].reverse()" :key="`${event}-${index}`" class="wrap-anywhere border-l-2 border-line pl-2">{{ event }}</li>
             </ol>
             <p v-else class="text-sm text-ink-soft">{{ t('schedule.noEvents') }}</p>
           </CardContent>

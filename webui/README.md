@@ -49,7 +49,7 @@ bash webui/start_webui.sh
 
 1. 启动 WebUI 后，在「模型设置」里选择翻译模型。
    - Linux 用 `bash webui/start_webui.sh`，Windows 用 `webui\start_webui.bat`。首次交互启动可选择自动 GPU、指定 Vulkan GPU、仅 CPU，或跳过并连接已有接口。用 `--setup-local` 重新配置，用 `--stop-local` 停止启动器管理的本地服务。
-   - 云端 API：填写服务商提供的 OpenAI 兼容 API Base、模型名和 API Key。计划运行时使用「模型设置」为同一 API Base 保存的密钥。
+   - 云端 API：在模型设置中新增或选择服务商配置，再填写该项的 API Base、模型名和 API Key；切换配置只会使用所选项自己的密钥。
 2. 保存模型设置，在「书库」上传 EPUB。PDF 可先在「文档处理」转换为 EPUB，再送入书库。
 3. 可在「翻译任务」勾选「试译（单独保存）」，先翻译少量段落。返回书库在线阅读或下载试译。试译独立保存，正式译本和正式任务断点会保留。
 4. 在「定时计划」点击「绑定书库选中的书」，设置低峰窗口并启用，例如 `23:00–07:00`。如需译整本书，在绑定前选择全部章节。时间以运行 WebUI 的电脑为准。低峰期间让电脑保持唤醒，并保持 WebUI 和本地 Ollama 服务运行。当前计划一次绑定一本书，窗口结束自动暂停并在下一窗口续译。
@@ -62,7 +62,7 @@ bash webui/start_webui.sh
 | 📚 书库 | 书籍列表 / 上传（拖拽）/ 删除；**解析 epub 生成目录树与章节段落统计**；按章节勾选只译部分章节 |
 | ⚡ 翻译任务 | 统一 **OpenAI 兼容** 路线：API Base + API Key + 模型名称；支持通用、Hy-MT2 快速、Hy-MT2 文学三种档位；长段落按句智能拆成原文—译文对；异常译文自动检测与选择性校订；实时进度与断点续译 |
 | ⏰ 定时计划 | 设置每日运行窗口（如 `23:00 → 07:00`，支持跨天），到点自动开工、收工；跨天自动 `--resume` 续译直到全书完成；倒计时与调度日志 |
-| ⚙️ 模型设置 | 默认配置写入 `config.json`（CLI 同样生效）；模型列表自动拉取；**一键测试连接**（试译一句话）；深浅主题切换 |
+| ⚙️ 模型设置 | 多个云端服务商配置保存在 gitignored `cloud_profiles.json`，活动项同步到 `config.json`（CLI 同样生效）；模型列表自动拉取；**一键测试连接**（试译一句话） |
 | 📄 文档处理 | **PDF → EPUB / AZW3 / MOBI / TXT**（独立子系统）：拖拽上传 PDF、十阶段流水线进度、逐页人工校正、QC 报告、产物下载，并可一键「送到翻译书库」；与翻译任务**互不阻塞** |
 
 此外还包含若干便捷能力：
@@ -106,6 +106,9 @@ GET  /api/books/toc?name=       epub 目录 / 章节 / 段落统计
 GET  /api/languages             支持的目标 / 源语言
 GET  /api/config · PUT          读写默认配置（config.json，密钥掩码返回；
                                 含 cloud 云端 profile / local 本地实时状态 / model_source 推理来源）
+GET  /api/cloud-profiles        列出云端服务商配置（密钥掩码）
+POST /api/cloud-profiles        新增云端服务商配置
+PUT/DELETE /api/cloud-profiles/{id}  更新 / 删除服务商配置；POST .../{id}/activate 切换活动项
 POST /api/models/fetch          拉取 OpenAI 兼容接口的模型列表
 POST /api/task/start            启动任务（按 model_source 解析接口与密钥；
                                 source_language 缺省 auto = 模型自动识别）

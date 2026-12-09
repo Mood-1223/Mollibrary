@@ -56,6 +56,7 @@ class Claude(Base):
             text=text,
             language=self.language,
         )
+        prompt = self.apply_target_language_directive(prompt)
         message = [{"role": "user", "content": prompt}]
         r = self.client.messages.create(
             max_tokens=4096,

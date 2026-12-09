@@ -6,6 +6,20 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# 可选：发现项目本地便携 EPUBCheck 运行时（约定目录
+# webui/.llm-cache/epubcheck-runtime）。只做发现，不下载、不安装；
+# 文件缺失或系统已有 java 时环境保持原样。
+_EPUBCHECK_RT="$PWD/webui/.llm-cache/epubcheck-runtime"
+if ! command -v java >/dev/null 2>&1 && [ -x "$_EPUBCHECK_RT/java/bin/java" ]; then
+  export PATH="$_EPUBCHECK_RT/java/bin:$PATH"
+  if [ -z "${JAVA_HOME:-}" ]; then
+    export JAVA_HOME="$_EPUBCHECK_RT/java"
+  fi
+fi
+if [ -z "${BBM_EPUBCHECK_JAR:-}" ] && [ -f "$_EPUBCHECK_RT/epubcheck-5.4.0/epubcheck.jar" ]; then
+  export BBM_EPUBCHECK_JAR="$_EPUBCHECK_RT/epubcheck-5.4.0/epubcheck.jar"
+fi
+
 BOOT_PY=""
 for c in python3.12 python3.11 python3.10 python3 python; do
   if command -v "$c" >/dev/null 2>&1; then

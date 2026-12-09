@@ -8,7 +8,14 @@
     端口被无关程序占用时换端口，用户手动启动的共享服务只连接复用、绝不停止，
     绝不 killall，也绝不按端口反查强杀占用者；
   - 升级强杀（taskkill /F / SIGKILL）前再次复验进程身份与创建时间，彻底防 PID 复用误杀；
-  - 日志采用有界头/尾读取，禁止整文件 read_text() 避免大日志 OOM；
+  - 日志有界：llama-server 的 stdout 走管道，由专职线程逐行过滤后落盘 ——
+    slot 组件的请求行（RE_DROP_REQUEST_LOG_LINE）先于保留规则整行丢弃，
+    因此该组件的 I/W/E 行一律不保留；通用「只保留启动/设备/卸载/警告/错误行」
+    的说明仅适用于未被 slot 规则过滤的行（GPU 验收证据行 using device /
+    offloaded 仅在 verbosity=4 输出，故默认 4；prompt/sampler 等每请求细节绝不落盘）；
+    落盘量另有硬顶，排水线程必须持续读空管道至 EOF，绝不反压卡死子进程；
+    POSIX 子进程继承 Python 忽略的 SIGPIPE disposition，WebUI 退出后服务仍可被 pid.json 复用；
+    读取侧有界头/尾读取，禁止整文件 read_text() 避免大日志 OOM；
   - GPU 模式必须从 llama-server 日志确认真实卸载（offloaded N/M 层，N>=1），
     否则判定失败 —— 不静默回退 CPU。
 """
@@ -22,6 +29,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -35,6 +43,9 @@ _LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 LOG_HEAD_MAX_BYTES = 512 * 1024   # 启动诊断（设备/卸载行位于文件开头几 KB）
 LOG_TAIL_MAX_BYTES = 64 * 1024    # 报错尾部摘录上限
+LOG_WRITE_MAX_BYTES = 8 * 1024 * 1024  # 过滤落盘硬顶：长期 error 风暴也不能撑爆磁盘
+VERIFY_EVIDENCE_RESCAN_S = 5.0    # 管道异步落盘：证据行未现时的有界重扫窗口
+VERIFY_EVIDENCE_POLL_S = 0.5
 CMD_QUERY_TIMEOUT_S = 5.0
 TASKKILL_TIMEOUT_S = 10.0
 MAX_START_ATTEMPTS = 3            # 端口竞态/启动失败的有限重试上限（绝不无限重启）
@@ -116,6 +127,81 @@ def _read_log(root, max_bytes=LOG_HEAD_MAX_BYTES):
 def log_tail(root, n=25, max_bytes=LOG_TAIL_MAX_BYTES):
     lines = _read_log_tail_bytes(root, max_bytes=max_bytes).splitlines()
     return "\n".join(lines[-n:])
+
+
+# b12812 的真实行格式为 "<ts> <I/W/E/D> 组件: 消息"：验收证据行（using device /
+# offloaded / listening）与警告、错误行保留；每请求的 prompt/sampler/token 细节
+# 在该构建中全是 INFO 级，只能按内容逐行丢弃，无法按级别过滤。
+# 最后一个分支为大小写敏感的结构化日志级别列（Debug/Warn/Error）。
+RE_KEEP_LOG_LINE = re.compile(
+    r"vulkan|using device|offloaded|listening"
+    r"|\bwarn|warning|\berror|failed|failure|fatal|crash|exception|abort"
+    r"|system_info|system info|print_info|load_"
+    r"|(?-i:(?:\A| )[DWE] )",
+    re.IGNORECASE)
+RE_DROP_REQUEST_LOG_LINE = re.compile(r"^\S+\s+[IWE]\s+slot\s+", re.IGNORECASE)
+
+
+def _drain_server_log(proc, log_file):
+    """常驻读空 llama-server 的 stdout 管道并逐行过滤落盘。
+
+    必须读到 EOF 为止：读端一旦停摆，管道缓冲写满即反压卡死 llama-server；
+    落盘量达到 LOG_WRITE_MAX_BYTES 硬顶或 log_file 为 None（打开失败）时，
+    继续读空、只丢内容。默认 verbosity=4 才有 using device / offloaded 验收
+    证据行，逐行过滤让默认启动既能产出证据，又不复现全量 trace 日志
+    （曾撑到 1.52GB）。"""
+    kept = 0
+    try:
+        stream = getattr(proc, "stdout", None)
+        if stream is not None:
+            while True:
+                raw = stream.readline()
+                if raw in (b"", ""):
+                    break
+                if kept >= LOG_WRITE_MAX_BYTES or log_file is None:
+                    continue
+                if isinstance(raw, str):
+                    raw = raw.encode("utf-8", errors="replace")
+                text = raw.decode("utf-8", errors="replace")
+                # slot 组件会把 prompt/sampler/token 内容写进 INFO 行；先按组件
+                # 丢弃整类请求明细，避免用户文本恰好含有 “Vulkan/error/failed”
+                # 等关键词而被通用告警过滤器误保留。
+                if RE_DROP_REQUEST_LOG_LINE.search(text):
+                    continue
+                if not RE_KEEP_LOG_LINE.search(text):
+                    continue
+                try:
+                    remaining = LOG_WRITE_MAX_BYTES - kept
+                    # 二进制写入并按字节截断，保证单条异常/超长日志也不能突破硬顶。
+                    chunk = raw[:remaining]
+                    if not chunk:
+                        continue
+                    log_file.write(chunk)
+                    log_file.flush()
+                    kept += len(chunk)
+                except OSError:
+                    kept = LOG_WRITE_MAX_BYTES  # 落盘不可用：不再写，仍继续读空
+    except Exception:
+        pass  # 排水线程绝不允许中途退出造成反压；EOF（进程退出）是唯一正常出口
+    finally:
+        for io_obj in (getattr(proc, "stdout", None), log_file):
+            try:
+                if io_obj is not None:
+                    io_obj.close()
+            except Exception:
+                pass
+
+
+def _start_log_drain(proc, lp):
+    """打开有界日志文件并启动过滤排水线程；文件打不开时也必须继续读空管道。"""
+    try:
+        log_file = open(lp, "wb")
+    except OSError:
+        log_file = None
+    threading.Thread(
+        target=_drain_server_log, args=(proc, log_file),
+        name="llama-log-drain-%s" % getattr(proc, "pid", "?"), daemon=True,
+    ).start()
 
 
 # ---------------------------------------------------------------- 端口
@@ -488,9 +574,13 @@ def build_args(server_path, model_path, host, port, ctx, parallel, threads,
         "--threads", str(threads),
     ]
     if kind != "cpu":
-        # 默认 verbosity=3（INFO）：保留 using device / offloaded 行，
-        # 避免 verbosity=4（trace）产生每请求 prompt/sampler 调试日志撑爆磁盘。
-        verbosity = (os.environ.get("BBM_LLM_LOG_VERBOSITY") or "3").strip() or "3"
+        # 默认 verbosity=4：真机（RX 580 / RADV POLARIS10，官方 b12812 Vulkan 二进制）
+        # 验证 using device / offloaded 证据行只在 verbosity=4 输出，INFO(3) 会让
+        # GPU 验收误判失败；全量 trace 日志（曾撑到 1.52GB）改由 _drain_server_log
+        # 逐行过滤 + 硬顶落盘兜底，prompt/sampler 等每请求细节不再落盘。
+        # BBM_LLM_LOG_VERBOSITY 仍可覆盖；自定义值若日志无证据行，
+        # verify_offload 会如实失败，绝不无证据放行。
+        verbosity = (os.environ.get("BBM_LLM_LOG_VERBOSITY") or "4").strip() or "4"
         args += ["--n-gpu-layers", str(ngl), "--verbosity", verbosity]
     return args
 
@@ -507,39 +597,36 @@ def start(root, server_path, model_path, host, port, ctx, parallel,
                       threads, kind, ngl)
     if device:
         args += ["--device", device]
-    with open(lp, "w", encoding="utf-8") as log:
-        if IS_WINDOWS:
-            base_flags = (
-                getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            )
-            breakaway_flags = base_flags | getattr(
-                subprocess, "CREATE_BREAKAWAY_FROM_JOB", _WIN_CREATE_BREAKAWAY_FROM_JOB
-            )
-            try:
-                proc = subprocess.Popen(
-                    args,
-                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                    cwd=str(Path(server_path).parent), env=env,
-                    creationflags=breakaway_flags,
-                )
-            except OSError as exc:
-                # 若当前父级 Job Object 未授予 BREAKAWAY 权限，平滑回退到常规隔离标志
-                if isinstance(exc, PermissionError) or getattr(exc, "winerror", None) == _WIN_ERROR_ACCESS_DENIED:
-                    proc = subprocess.Popen(
-                        args,
-                        stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                        cwd=str(Path(server_path).parent), env=env,
-                        creationflags=base_flags,
-                    )
-                else:
-                    raise
-        else:
-            proc = subprocess.Popen(
-                args,
-                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                cwd=str(Path(server_path).parent), env=env,
-                start_new_session=True)
+    popen_kw = dict(
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,  # 经过滤排水线程落盘，见 _drain_server_log
+        stderr=subprocess.STDOUT,
+        cwd=str(Path(server_path).parent), env=env,
+    )
+    if IS_WINDOWS:
+        base_flags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+        breakaway_flags = base_flags | getattr(
+            subprocess, "CREATE_BREAKAWAY_FROM_JOB", _WIN_CREATE_BREAKAWAY_FROM_JOB
+        )
+        try:
+            proc = subprocess.Popen(args, creationflags=breakaway_flags, **popen_kw)
+        except OSError as exc:
+            # 若当前父级 Job Object 未授予 BREAKAWAY 权限，平滑回退到常规隔离标志
+            if isinstance(exc, PermissionError) or getattr(exc, "winerror", None) == _WIN_ERROR_ACCESS_DENIED:
+                proc = subprocess.Popen(args, creationflags=base_flags, **popen_kw)
+            else:
+                raise
+    else:
+        popen_kw["start_new_session"] = True
+        # Python 默认将 SIGPIPE 设为 SIG_IGN。保留该 disposition 可让 WebUI 退出
+        # 后关闭 stdout 管道时，llama-server 不因 BrokenPipe 被杀死。避免 preexec_fn：
+        # 在已多线程的 WebUI 进程 fork 子进程后运行 Python 回调存在死锁风险。
+        popen_kw["restore_signals"] = False
+        proc = subprocess.Popen(args, **popen_kw)
+    _start_log_drain(proc, lp)
     save_pid(root, {
         "schema": "mollibrary-llama-pid-v2",
         "owned": True,
@@ -871,24 +958,46 @@ RE_OFFLOAD = re.compile(r"offloaded\s+(\d+)/(\d+)\s+layers", re.IGNORECASE)
 RE_VULKAN_DEV = re.compile(r"using device Vulkan\d+ \((.+)\) \([^)]*\) -")
 
 
-def verify_offload(root, mode, kind, expect_gpu_name=None):
-    """依据启动日志头部做卸载裁决（有界读取，避免大日志 OOM）。
-    返回 (gpu名称, "N/M")；失败抛 ServerError（不回退）。"""
-    if kind == "cpu":
-        return None, None
+def _scan_offload_evidence(root):
+    """有界扫描过滤后日志的头/尾，返回（最后一次 offloaded 匹配, Vulkan 设备名列表）。"""
     log = _read_log_head(root, max_bytes=LOG_HEAD_MAX_BYTES)
     m = None
     for m in RE_OFFLOAD.finditer(log):
         pass  # 取最后一次（加载完成后的最终值）
     selected = RE_VULKAN_DEV.findall(log)
-    if m is None or (kind == "vulkan" and not selected):
+    if m is None or not selected:
         # 兜底：若启动前言极长导致关键行超出前 512KB，补充扫描尾部 128KB
         tail_chunk = _read_log_tail_bytes(root, max_bytes=128 * 1024)
         if m is None:
             for m in RE_OFFLOAD.finditer(tail_chunk):
                 pass
-        if kind == "vulkan" and not selected:
+        if not selected:
             selected = RE_VULKAN_DEV.findall(tail_chunk)
+    return m, selected
+
+
+def verify_offload(root, mode, kind, expect_gpu_name=None):
+    """依据过滤后的启动日志做卸载裁决（有界读取，避免大日志 OOM）。
+    返回 (gpu名称, "N/M")；失败抛 ServerError（不回退）。
+
+    stdout 经管道异步过滤落盘，证据行可能晚于健康检查刷入文件：完全无证据时
+    在 VERIFY_EVIDENCE_RESCAN_S 窗口内有界重扫；窗口耗尽仍无证据（如自定义
+    BBM_LLM_LOG_VERBOSITY=3 时日志本就没有这些行）才如实判失败，绝不误报成功。"""
+    if kind == "cpu":
+        return None, None
+    deadline = time.monotonic() + max(0.0, float(VERIFY_EVIDENCE_RESCAN_S))
+    m, selected = _scan_offload_evidence(root)
+    # 裁决所需证据齐备才停扫（metal 只认 offloaded；Vulkan 需设备+卸载行都在）；
+    # offloaded 0/N 也算证据 —— 判负立即生效，不做无意义等待。
+    while True:
+        verdict_ready = (m is not None) if kind == "metal" else (bool(selected) and m is not None)
+        if verdict_ready:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(VERIFY_EVIDENCE_POLL_S, remaining))
+        m, selected = _scan_offload_evidence(root)
 
     if kind == "metal":
         if not (m and int(m.group(1)) >= 1):

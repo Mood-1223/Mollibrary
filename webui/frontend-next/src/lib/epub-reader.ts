@@ -1,4 +1,5 @@
 import type { LayoutSettings } from './layout-presets'
+import { cssFontStack } from './noto-fonts'
 
 export interface EpubNavigationItem {
   href: string
@@ -14,6 +15,8 @@ export interface ReaderChapter {
 }
 
 export type ReaderPane = 'both' | 'source' | 'translation'
+
+export const CURRENT_DRAFT_ID = 'current-workbench-draft'
 
 export function flattenNavigation(items: EpubNavigationItem[]): ReaderChapter[] {
   const chapters: ReaderChapter[] = []
@@ -34,15 +37,9 @@ export function flattenNavigation(items: EpubNavigationItem[]): ReaderChapter[] 
   return chapters
 }
 
-function family(value: LayoutSettings['source']['fontFamily']): string {
-  if (value === 'serif') return 'Georgia, "Times New Roman", serif'
-  if (value === 'sans') return 'Arial, Helvetica, sans-serif'
-  return 'inherit'
-}
-
 function textRules(value: LayoutSettings['source']): Record<string, string> {
   return {
-    fontFamily: family(value.fontFamily),
+    fontFamily: cssFontStack(value.fontFamily),
     fontSize: `${value.fontSize}px`,
     fontWeight: value.fontWeight,
     color: `rgb(${value.inkGray}, ${value.inkGray}, ${value.inkGray})`,
@@ -80,6 +77,28 @@ export function readerTheme(
     rules['.bilingual-source']!.display = 'none !important'
   }
   return rules
+}
+
+const READER_FONT_STYLE_ID = 'mollibrary-reader-font-faces'
+
+/** 在章节 iframe 文档内声明所选内置字面（data URL @font-face）；
+ * css 为空串时移除已注入的声明。themes.default 的对象式规则保持不变。 */
+export function ensureReaderFontFace(document: Document, css: string): void {
+  const head = document.head
+  if (!head) return
+  const existing = head.querySelector(`style#${READER_FONT_STYLE_ID}`)
+  if (!css) {
+    existing?.remove()
+    return
+  }
+  if (existing instanceof HTMLStyleElement) {
+    existing.textContent = css
+    return
+  }
+  const style = document.createElement('style')
+  style.id = READER_FONT_STYLE_ID
+  style.textContent = css
+  head.appendChild(style)
 }
 
 const READER_CSP = [

@@ -485,3 +485,379 @@ def test_scheduler_skips_existing_output_without_overwriting_it(tmp_path, monkey
 
     asyncio.run(manager.tick())
     assert server.TASK.starts[-1]["payload"]["book"] == "book2.epub"
+
+
+# ---------------------------------------------------------------------------
+# 星期 + 多窗口：旧数据/API 迁移、归属、边界、回绕、重叠、按窗口启停
+# ---------------------------------------------------------------------------
+
+# BASE = 2026-03-10 是周二（ISO 2）；周一=03-09/03-16，周日=03-15，周三=03-11
+MON = datetime(2026, 3, 16)
+TUE = datetime(2026, 3, 17)
+WED = datetime(2026, 3, 18)
+SUN = datetime(2026, 3, 15)
+
+
+def test_legacy_json_migrates_to_single_daily_window(tmp_path, monkeypatch):
+    path = tmp_path / "schedule.json"
+    path.write_text(json.dumps({"enabled": True, "start": "22:00", "end": "06:00"}),
+                    encoding="utf-8")
+    monkeypatch.setattr(server, "SCHEDULE_PATH", path)
+
+    mgr = server.ScheduleManager()
+    assert mgr.windows == [("22:00", "06:00")]
+    assert mgr.weekdays == set(server.WEEKDAYS_ALL)
+    assert (mgr.start_hm, mgr.end_hm) == ("22:00", "06:00")
+
+    st = mgr.status()
+    assert st["windows"] == [{"start": "22:00", "end": "06:00"}]
+    assert st["weekdays"] == [1, 2, 3, 4, 5, 6, 7]
+    assert (st["start"], st["end"]) == ("22:00", "06:00")
+
+    mgr.save()
+    reloaded = server.ScheduleManager()
+    assert reloaded.windows == [("22:00", "06:00")]
+    assert reloaded.weekdays == set(server.WEEKDAYS_ALL)
+
+
+def test_put_schedule_legacy_start_end_creates_single_window(tmp_path, monkeypatch):
+    make_env(tmp_path, monkeypatch)
+    mgr = server.ScheduleManager()
+    monkeypatch.setattr(server, "SCHEDULER", mgr)
+
+    st = asyncio.run(server.put_schedule(server.SchedulePayload(start="21:30", end="05:10")))
+    assert mgr.windows == [("21:30", "05:10")]
+    assert st["windows"] == [{"start": "21:30", "end": "05:10"}]
+    assert st["weekdays"] == [1, 2, 3, 4, 5, 6, 7]
+    assert (st["start"], st["end"]) == ("21:30", "05:10")
+
+
+def test_windows_only_put_keeps_default_weekdays(tmp_path, monkeypatch):
+    make_env(tmp_path, monkeypatch)
+    mgr = server.ScheduleManager()
+    monkeypatch.setattr(server, "SCHEDULER", mgr)
+
+    st = asyncio.run(server.put_schedule(server.SchedulePayload(
+        windows=[{"start": "08:00", "end": "10:00"}])))
+    assert mgr.windows == [("08:00", "10:00")]
+    assert mgr.weekdays == set(server.WEEKDAYS_ALL)
+    assert st["windows"] == [{"start": "08:00", "end": "10:00"}]
+
+
+def test_weekday_cross_day_window_belongs_to_start_day(sched):
+    sched.weekdays = {1}  # 仅周一
+    sched.windows = [("23:00", "07:00")]
+    cases = {
+        (MON, 23, 0): True,          # 周一晚段
+        (TUE, 3, 0): True,           # 跨天凌晨尾段归属周一
+        (TUE, 6, 59): True,
+        (TUE, 23, 0): False,         # 周二未选
+        (WED, 3, 0): False,          # 周三凌晨归属周二
+        (MON, 6, 59): False,         # 周一凌晨归属周日
+    }
+    for (day_base, h, m), expected in cases.items():
+        assert sched.in_window(day(h, m, base=day_base)) is expected, (day_base, h, m)
+
+
+def test_weekday_only_next_edge_skips_unselected_days(sched):
+    sched.weekdays = {1}
+    sched.windows = [("23:00", "07:00")]
+    action, when = sched.next_edge(TUE.replace(hour=10, minute=0))
+    assert (action, when) == ("start", MON.replace(hour=23, minute=0) + timedelta(days=7))
+
+
+def test_multi_window_boundaries_and_next_edge(sched):
+    sched.weekdays = set(server.WEEKDAYS_ALL)
+    sched.windows = [("08:00", "10:00"), ("12:00", "14:00")]
+    cases = {
+        (7, 59): False, (8, 0): True, (9, 59): True, (10, 0): False,
+        (11, 0): False, (12, 0): True, (13, 59): True, (14, 0): False,
+    }
+    for (h, m), expected in cases.items():
+        assert sched.in_window(day(h, m)) is expected, (h, m)
+
+    assert sched.next_edge(day(11, 0)) == ("start", day(12, 0))
+    assert sched.next_edge(day(13, 30)) == ("stop", day(14, 0))
+    assert sched.next_edge(day(15, 0)) == ("start", day(8, 0, base=datetime(2026, 3, 11)))
+
+
+def test_multi_window_each_starts_once_pauses_between(sched):
+    sched.weekdays = set(server.WEEKDAYS_ALL)
+    sched.windows = [("08:00", "09:00"), ("10:00", "11:00")]
+
+    set_now(day(8, 5))
+    asyncio.run(sched.tick())
+    assert len(server.TASK.starts) == 1
+
+    set_now(day(8, 30))
+    asyncio.run(sched.tick())
+    assert len(server.TASK.starts) == 1
+
+    set_now(day(9, 0))  # 第一窗口结束 → 暂停
+    asyncio.run(sched.tick())
+    assert server.TASK.stops == 1
+
+    set_now(day(10, 5))  # 第二窗口 → 再次启动；有断点 + auto_resume → 带上 --resume
+    asyncio.run(sched.tick())
+    assert len(server.TASK.starts) == 2
+    assert server.TASK.starts[-1]["resume"] is True
+
+    set_now(day(10, 30))
+    asyncio.run(sched.tick())
+    assert len(server.TASK.starts) == 2
+
+
+def test_disabled_schedule_reports_in_window_false(sched):
+    sched.weekdays = set(server.WEEKDAYS_ALL)
+    sched.windows = [("08:00", "22:00")]
+    sched.enabled = False
+    set_now(day(12, 0))
+    assert sched.in_window() is True  # 时间上在窗内
+    assert sched.status()["in_window"] is False  # 停用时对外恒为 false
+
+
+def test_put_schedule_rejects_overlaps_but_allows_adjacent(tmp_path, monkeypatch):
+    make_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(server, "SCHEDULER", server.ScheduleManager())
+
+    overlapping = [
+        ({"start": "23:00", "end": "01:00"}, {"start": "00:30", "end": "02:00"}, [7, 1]),  # 周日→周一回绕
+        ({"start": "08:00", "end": "10:00"}, {"start": "09:30", "end": "11:00"}, [1]),
+        ({"start": "22:00", "end": "02:00"}, {"start": "23:30", "end": "01:30"}, [3]),
+        ({"start": "22:00", "end": "02:00"}, {"start": "01:00", "end": "03:00"}, [3, 4]),  # 溢出撞上周四窗
+    ]
+    for w1, w2, weekdays in overlapping:
+        with pytest.raises(HTTPException) as e:
+            asyncio.run(server.put_schedule(server.SchedulePayload(
+                windows=[w1, w2], weekdays=weekdays)))
+        assert e.value.status_code == 400, (w1, w2)
+
+    # 相邻（前窗结束 = 后窗开始）合法，含跨天与回绕；同一天早晚两段互不相交也合法
+    adjacent = [
+        ({"start": "23:00", "end": "01:00"}, {"start": "01:00", "end": "03:00"}, [7, 1]),
+        ({"start": "08:00", "end": "10:00"}, {"start": "10:00", "end": "12:00"}, [2]),
+        ({"start": "22:00", "end": "02:00"}, {"start": "02:00", "end": "04:00"}, [5]),
+        ({"start": "22:00", "end": "02:00"}, {"start": "01:00", "end": "03:00"}, [6]),
+    ]
+    for w1, w2, weekdays in adjacent:
+        st = asyncio.run(server.put_schedule(server.SchedulePayload(
+            windows=[w1, w2], weekdays=weekdays)))
+        assert len(st["windows"]) == 2, (w1, w2)
+
+
+def test_put_schedule_rejects_invalid_windows_and_weekdays(tmp_path, monkeypatch):
+    make_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(server, "SCHEDULER", server.ScheduleManager())
+
+    def expect_400(payload):
+        with pytest.raises(HTTPException) as e:
+            asyncio.run(server.put_schedule(payload))
+        assert e.value.status_code == 400
+
+    expect_400(server.SchedulePayload(windows=[]))
+    expect_400(server.SchedulePayload(windows=[{"start": "08:00", "end": "08:00"}]))
+    expect_400(server.SchedulePayload(windows=[{"start": "24:00", "end": "09:00"}]))
+    expect_400(server.SchedulePayload(windows=[{"start": "08:00"}, {"start": "09:00", "end": "10:00"}]))
+    expect_400(server.SchedulePayload(weekdays=[]))
+    expect_400(server.SchedulePayload(weekdays=[0]))
+    expect_400(server.SchedulePayload(weekdays=[1, 8]))
+    expect_400(server.SchedulePayload(windows=[{"start": "08:00", "end": "10:00"}], weekdays=[9]))
+
+
+def test_put_schedule_windows_weekdays_persist_and_reload(tmp_path, monkeypatch):
+    make_env(tmp_path, monkeypatch)
+    mgr = server.ScheduleManager()
+    monkeypatch.setattr(server, "SCHEDULER", mgr)
+
+    st = asyncio.run(server.put_schedule(server.SchedulePayload(
+        windows=[{"start": "09:00", "end": "11:00"}, {"start": "20:00", "end": "01:00"}],
+        weekdays=[1, 3, 5])))
+    assert mgr.windows == [("09:00", "11:00"), ("20:00", "01:00")]
+    assert mgr.weekdays == {1, 3, 5}
+    assert (st["start"], st["end"]) == ("09:00", "11:00")  # 对外镜像第一窗口
+
+    reloaded = server.ScheduleManager()
+    assert reloaded.windows == [("09:00", "11:00"), ("20:00", "01:00")]
+    assert reloaded.weekdays == {1, 3, 5}
+    st2 = reloaded.status()
+    assert st2["windows"] == st["windows"]
+    assert st2["weekdays"] == [1, 3, 5]
+
+    data = json.loads((tmp_path / "schedule.json").read_text(encoding="utf-8"))
+    assert data["weekdays"] == [1, 3, 5]
+    assert data["windows"] == [{"start": "09:00", "end": "11:00"},
+                               {"start": "20:00", "end": "01:00"}]
+    assert (data["start"], data["end"]) == ("09:00", "11:00")
+
+
+# ---------------------------------------------------------------------------
+# manual_stop：用户手动停止调度任务后挂起自动调度。
+# 与 tick 的窗口结束自动暂停严格区分：后者不设标记、下个窗口照常续译；
+# 只有明确的用户操作（保存 enabled=true 的计划 / 替换队列）才清除。
+# ---------------------------------------------------------------------------
+
+def test_manual_stop_defaults_false_for_legacy_json(tmp_path, monkeypatch):
+    path = tmp_path / "schedule.json"
+    path.write_text(json.dumps({"enabled": True, "start": "23:00", "end": "07:00"}),
+                    encoding="utf-8")
+    monkeypatch.setattr(server, "SCHEDULE_PATH", path)
+
+    mgr = server.ScheduleManager()
+    assert mgr.manual_stop is False
+    assert mgr.status()["manual_stop"] is False
+
+
+def test_user_stop_of_scheduler_task_sets_persistent_manual_stop(tmp_path, monkeypatch):
+    sched = make_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(server, "SCHEDULER", sched)
+    server.TASK.state = "running"
+    server.TASK.started_by_scheduler = True
+
+    asyncio.run(server.task_stop())
+
+    assert server.TASK.stops == 1
+    assert sched.manual_stop is True
+    # save_json 是 tmp+replace 原子写；落盘内容与服务重启后的 reload 都保留该意图
+    data = json.loads((tmp_path / "schedule.json").read_text(encoding="utf-8"))
+    assert data["manual_stop"] is True
+    reloaded = server.ScheduleManager()
+    assert reloaded.manual_stop is True
+    assert reloaded.status()["manual_stop"] is True
+
+
+def test_manual_stop_visible_and_persisted_during_stop(tmp_path, monkeypatch):
+    # 竞态回归：manual_stop 必须在 await TASK.stop() 之前原子落盘，
+    # 让调度器在停止过程任何时刻（tick / 崩溃重启）都看见挂起标记
+    sched = make_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(server, "SCHEDULER", sched)
+    server.TASK.state = "running"
+    server.TASK.started_by_scheduler = True
+
+    real_stop = server.TASK.stop
+    during: list[tuple[bool, object]] = []
+
+    async def stop_with_yield():
+        # 模拟真实 stop 等待子进程退出的十几秒：让出事件循环后，
+        # 在 stop 协程尚未返回时观察 manual_stop 与落盘状态
+        await asyncio.sleep(0)
+        path = tmp_path / "schedule.json"
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        during.append((sched.manual_stop, data.get("manual_stop")))
+        return await real_stop()
+
+    monkeypatch.setattr(server.TASK, "stop", stop_with_yield)
+
+    asyncio.run(server.task_stop())
+
+    assert server.TASK.stops == 1
+    assert during == [(True, True)]
+
+
+def test_user_stop_of_manual_task_does_not_set_manual_stop(tmp_path, monkeypatch):
+    sched = make_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(server, "SCHEDULER", sched)
+    server.TASK.state = "running"
+    server.TASK.started_by_scheduler = False  # 与调度器无关的手动任务
+
+    asyncio.run(server.task_stop())
+
+    assert server.TASK.stops == 1
+    assert sched.manual_stop is False
+
+
+def test_manual_stop_blocks_every_later_window(tmp_path, monkeypatch):
+    sched = make_env(tmp_path, monkeypatch)
+    sched.start_hm, sched.end_hm = "23:00", "07:00"
+    sched.manual_stop = True
+    sched.save()
+
+    set_now(day(23, 5))
+    asyncio.run(sched.tick())
+    assert server.TASK.starts == []  # 有断点 + auto_resume 也不续译
+
+    set_now(day(23, 5, base=datetime(2026, 3, 11)))
+    asyncio.run(sched.tick())
+    assert server.TASK.starts == []  # 后续窗口同样不自动启动
+
+
+def test_user_stop_mid_window_blocks_next_window_until_reenabled(tmp_path, monkeypatch):
+    sched = make_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(server, "SCHEDULER", sched)
+    sched.start_hm, sched.end_hm = "23:00", "07:00"
+
+    set_now(day(23, 5))
+    asyncio.run(sched.tick())
+    assert len(server.TASK.starts) == 1
+
+    # 用户经 /api/task/stop 手动停止调度器启动的任务
+    server.TASK.state = "running"
+    server.TASK.started_by_scheduler = True
+    asyncio.run(server.task_stop())
+    assert sched.manual_stop is True
+
+    # 同窗口稍后与次日窗口都不再自动启动
+    set_now(day(23, 30))
+    asyncio.run(sched.tick())
+    set_now(day(23, 5, base=datetime(2026, 3, 11)))
+    asyncio.run(sched.tick())
+    assert len(server.TASK.starts) == 1
+
+    # 明确的用户操作：重新保存 enabled=true 的计划 → 清除 → 本窗口立即恢复
+    asyncio.run(server.put_schedule(server.SchedulePayload(enabled=True)))
+    assert sched.manual_stop is False
+    asyncio.run(sched.tick())
+    assert len(server.TASK.starts) == 2
+    assert server.TASK.starts[-1]["resume"] is True
+
+
+def test_replacing_queue_clears_manual_stop(tmp_path, monkeypatch):
+    sched = make_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(server, "SCHEDULER", sched)
+    sched.manual_stop = True
+
+    asyncio.run(server.put_schedule(server.SchedulePayload(queue=[{"book": "book.epub"}])))
+    assert sched.manual_stop is False
+
+    set_now(day(23, 5))
+    asyncio.run(sched.tick())
+    assert len(server.TASK.starts) == 1
+
+
+def test_disabling_or_editing_plan_keeps_manual_stop(tmp_path, monkeypatch):
+    sched = make_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(server, "SCHEDULER", sched)
+    sched.manual_stop = True
+
+    # 停用计划不是恢复自动调度的操作
+    asyncio.run(server.put_schedule(server.SchedulePayload(enabled=False)))
+    assert sched.manual_stop is True
+
+    # 仅修改窗口时间（不带 enabled=true）也不清除
+    asyncio.run(server.put_schedule(server.SchedulePayload(start="22:00", end="06:00")))
+    assert sched.manual_stop is True
+    assert (sched.start_hm, sched.end_hm) == ("22:00", "06:00")
+
+    reloaded = server.ScheduleManager()
+    assert reloaded.manual_stop is True
+
+
+def test_window_end_auto_pause_never_sets_manual_stop_and_still_resumes(tmp_path, monkeypatch):
+    sched = make_env(tmp_path, monkeypatch)
+    sched.start_hm, sched.end_hm = "23:00", "07:00"
+
+    set_now(day(23, 5))
+    asyncio.run(sched.tick())
+    assert len(server.TASK.starts) == 1
+
+    # 窗口结束 → 调度器自动暂停（不经 /api/task/stop，绝不设 manual_stop）
+    set_now(day(7, 0, base=datetime(2026, 3, 11)))
+    asyncio.run(sched.tick())
+    assert server.TASK.stops == 1
+    assert sched.manual_stop is False
+
+    # 下个窗口照常基于检查点续译
+    set_now(day(23, 5, base=datetime(2026, 3, 11)))
+    asyncio.run(sched.tick())
+    assert len(server.TASK.starts) == 2
+    assert server.TASK.starts[-1]["resume"] is True
+    assert sched.manual_stop is False

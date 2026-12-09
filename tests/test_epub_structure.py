@@ -586,6 +586,28 @@ def test_validator_flags_broken_internal_link():
         assert any(i.code == "BROKEN_INTERNAL_LINK" for i in report.issues)
 
 
+def test_validator_ignores_protocol_relative_external_link(tmp_path):
+    from book_maker.epub_validator import validate_epub
+
+    path = tmp_path / "ext.epub"
+    build_rich_epub(
+        path,
+        '<p><a href="//example.invalid/path">external link text</a> and more words here.</p>',
+    )
+    report = validate_epub(path)  # 无 source → 只查结构
+    assert not any(
+        i.code in ("BROKEN_INTERNAL_LINK", "BROKEN_FOOTNOTE_LINK")
+        for i in report.issues
+    )
+    # 内部断链检测本身仍有效：同一校验器应能抓到悬空 fragment
+    bad = tmp_path / "bad.epub"
+    build_rich_epub(
+        bad,
+        '<p><a href="#missing">dangling anchor text</a> and more words here.</p>',
+    )
+    assert not validate_epub(bad).ok
+
+
 def test_validator_flags_illegal_nesting_and_div():
     from book_maker.epub_validator import validate_xhtml_bytes
 

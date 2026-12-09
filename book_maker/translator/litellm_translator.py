@@ -51,6 +51,7 @@ class liteLLM(ChatGPTAPI):
         # )
 
         content = f"{self.context if self.context_flag else ''} {self.prompt_template.format(text=text, language=self.language, crlf=linesep)}"
+        content = self.apply_target_language_directive(content)
 
         sys_content = self.system_content or self.prompt_sys_msg.format(crlf="\n")
 

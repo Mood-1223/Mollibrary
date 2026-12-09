@@ -130,22 +130,36 @@ def raw_original(doc_root: Path, doc_id: str, page: int, block_id: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 0. 集成点：server.py 里 include_router 必须先于 /assets mount 与 SPA catch-all
+# 0. 集成点：server.py 里 include_router(doc_router) 必须先于全部前端静态路由
+#    （新前端 / 根入口 / 旧前端 /legacy/ / SPA catch-all；/assets 与 /legacy/assets
+#    mount 本体在 webui/routers/frontend_legacy.py）
 # ---------------------------------------------------------------------------
 
 
-def test_server_py_registers_doc_router_before_catchall():
+def test_server_py_registers_doc_router_before_frontend_routes():
     """★ 不 import server.py（有全局副作用），用源码索引比较证明注册顺序。
 
-    若 ``app.include_router(doc_router)`` 落在 ``/assets`` mount 或
-    ``/{full_path:path}`` catch-all **之后**，/api/doc/* 就会被 SPA 吞成 index.html。
+    /assets 等静态 mount 已迁入 ``webui/routers/frontend_legacy.py``，server.py
+    只剩前端注册调用（register_frontend_next / register_default_entry /
+    register_frontend_legacy）与 SPA catch-all。若 ``app.include_router(doc_router)``
+    落在任一前端注册或 ``/{full_path:path}`` catch-all **之后**，
+    /api/doc/* 就会被 SPA 吞成 index.html。
     """
     src = (ROOT / "webui" / "server.py").read_text(encoding="utf-8")
     i_reg = src.index("app.include_router(doc_router)")
-    i_assets = src.index('app.mount("/assets"')
+    i_next = src.index("register_frontend_next(app,")
+    i_root = src.index("register_default_entry(app,")
+    i_legacy = src.index("register_frontend_legacy(app,")
     i_catch = src.index('@app.get("/{full_path:path}")')
-    assert i_reg < i_assets, "doc_router 必须注册在 /assets mount 之前"
+    assert i_reg < i_next, "doc_router 必须注册在新前端路由之前"
+    assert i_reg < i_root, "doc_router 必须注册在根入口之前"
+    assert i_reg < i_legacy, "doc_router 必须注册在旧前端路由之前"
     assert i_reg < i_catch, "doc_router 必须注册在 SPA catch-all 之前"
+
+    legacy_src = (ROOT / "webui" / "routers" / "frontend_legacy.py").read_text(
+        encoding="utf-8")
+    assert 'app.mount("/assets"' in legacy_src, "frontend_legacy.py 必须注册 /assets 资源"
+    assert '"/legacy/assets"' in legacy_src, "frontend_legacy.py 必须注册 /legacy/assets 资源"
 
 
 # ---------------------------------------------------------------------------

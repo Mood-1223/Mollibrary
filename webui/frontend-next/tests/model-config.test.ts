@@ -49,6 +49,13 @@ describe('model settings payload', () => {
     expect(keyForModelRequest('local', 'new-key', '****abcd', true)).toBe('')
   })
 
+  it('uses the selected provider key marker after a profile switch', () => {
+    const firstProviderKey = keyForModelRequest('cloud', '', '****1111', true)
+    const secondProviderKey = keyForModelRequest('cloud', '', '****2222', true)
+    expect(firstProviderKey).toBe('****1111')
+    expect(secondProviderKey).toBe('****2222')
+  })
+
   it('never includes cloud credentials when verifying local inference', () => {
     const payload = buildVerificationPayload(form({ modelSource: 'local' }), '****abcd')
     expect(payload).toMatchObject({ model_source: 'local', api_key: '', api_base: '', model_name: '', api_style: '' })

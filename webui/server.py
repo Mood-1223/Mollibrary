@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import pickle
+import posixpath
 import re
 import shutil
 import signal
@@ -31,14 +32,14 @@ from collections import deque
 from datetime import datetime, timedelta
 from functools import lru_cache
 from logging.handlers import RotatingFileHandler
-from urllib.parse import parse_qsl, urlsplit, urlunsplit
+from threading import Lock
+from urllib.parse import parse_qsl, unquote, urlsplit, urlunsplit
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 # ---------------------------------------------------------------------------
@@ -50,13 +51,18 @@ PROJECT_ROOT = HERE.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 BOOKS_DIR = Path(os.environ.get("BBM_WEBUI_BOOKS_DIR", PROJECT_ROOT / "test_books"))
-RUNS_DIR = HERE / "runs"
+RUNS_DIR = Path(os.environ.get("BBM_WEBUI_RUNS_DIR", HERE / "runs"))
 RUNS_DIR.mkdir(exist_ok=True)
 BOOKS_DIR.mkdir(exist_ok=True)
 
-CONFIG_PATH = PROJECT_ROOT / "config.json"
+CONFIG_PATH = Path(os.environ.get("BBM_WEBUI_CONFIG_PATH", PROJECT_ROOT / "config.json"))
 LOCAL_MODEL_PATH = HERE / "local_model.json"
-SCHEDULE_PATH = HERE / "schedule.json"
+_LOCAL_MODEL_SETUP_LOCK = Lock()
+_LOCAL_MODEL_SETUP_STATE = {
+    "state": "idle", "mode": "", "error": "",
+    "started_at": None, "finished_at": None,
+}
+SCHEDULE_PATH = Path(os.environ.get("BBM_WEBUI_SCHEDULE_PATH", HERE / "schedule.json"))
 LAST_TASK_PATH = HERE / "last_task.json"
 DIST_DIR = HERE / "frontend" / "dist"
 NEXT_DIST_DIR = HERE / "frontend-next" / "dist"
@@ -65,6 +71,16 @@ HOST = os.environ.get("BBM_WEBUI_HOST", "127.0.0.1")
 PORT = int(os.environ.get("BBM_WEBUI_PORT", "8723"))
 
 SUPPORTED_EXT = {"epub", "txt", "srt"}
+# /api/outputs/export 支持的转换目标格式（ebook-convert 旁支导出，同名.<fmt>）。
+# 定义在模块头：TRANSLATION_OUTPUT_EXT 要在模块初始化时由它派生。
+EXPORT_FORMATS = ("pdf", "mobi", "azw3", "epub", "txt")
+# Kindle 系格式：局部试译 EPUB 需要专用临时输入（partial_export）。
+KINDLE_EXPORT_FORMATS = ("azw3", "mobi")
+# 可定位双语成品扩展名：SUPPORTED_EXT（源输入口径）之外，加上 EXPORT_FORMATS
+# 全部导出格式（含 pdf）。只用于成品定位守卫（/api/outputs/location、
+# /api/outputs/reveal）；上传 / task/start / 调度队列等源书籍校验仍必须用
+# SUPPORTED_EXT——导出成品绝不能当源书再进翻译管线。
+TRANSLATION_OUTPUT_EXT = SUPPORTED_EXT | set(EXPORT_FORMATS)
 IS_WINDOWS = sys.platform.startswith("win")
 
 from book_maker.checkpoint import (  # noqa: E402
@@ -82,8 +98,15 @@ from book_maker.utils import (  # noqa: E402
     safe_httpx_kwargs,
     safe_proxy_desc,
 )
+from book_maker.bilingual_outputs import classify_bilingual_output  # noqa: E402
 from book_maker.layout_export import LayoutExportError, export_layout_epub  # noqa: E402
+from book_maker.epubcheck import probe as _epubcheck_probe_impl  # noqa: E402
+from book_maker.partial_export import (  # noqa: E402
+    build_partial_kindle_input,
+    read_partial_selection,
+)
 from webui.routers.epub_cover import epub_cover_bytes  # noqa: E402
+from webui.routers.frontend_legacy import register_default_entry, register_frontend_legacy  # noqa: E402
 from webui.routers.frontend_next import register_frontend_next  # noqa: E402
 from webui.routers.system_monitor import router as system_monitor_router  # noqa: E402
 
@@ -260,6 +283,60 @@ def count_epub_paragraphs(book: Path, tags: str = "p") -> int:
     )
 
 
+def _toc_chapter_titles(toc_entries, file_names: set[str]) -> dict[str, str]:
+    """EPUB 目录条目 → 章节文档（manifest file_name）的真实标题映射。
+
+    nav 来源的 href 已被 ebooklib 按 nav 所在目录归一化，NCX 的 src 是
+    原样保留、相对 NCX 所在目录；两者与 file_name（OPF 相对路径、已解码）
+    坐标系可能不同。统一处理：切 #fragment、百分号解码、normpath 后做
+    精确 / 前后缀 / 唯一 basename 匹配。同一文档被多个条目指向时取 TOC
+    顺序首个（通常是章级标题而非文内小节锚点）。
+    """
+    def entries(seq):
+        for e in seq:
+            if isinstance(e, tuple):  # (Section, children)
+                sec, children = e
+                yield getattr(sec, "href", None), getattr(sec, "title", None)
+                yield from entries(children)
+            else:
+                yield getattr(e, "href", None), getattr(e, "title", None)
+
+    basename_map: dict[str, set[str]] = {}
+    for fn in file_names:
+        basename_map.setdefault(posixpath.basename(fn), set()).add(fn)
+
+    def target_of(href) -> Optional[str]:
+        if not href:
+            return None
+        path = unquote(href.split("#", 1)[0]).strip()
+        if not path:
+            return None
+        path = posixpath.normpath(path)
+        if path in (".", "/", ""):
+            return None
+        exact = [fn for fn in file_names if fn == path]
+        if len(exact) == 1:
+            return exact[0]
+        enclosing = [fn for fn in file_names if path.endswith("/" + fn)]
+        if len(enclosing) == 1:
+            return enclosing[0]
+        inside = [fn for fn in file_names if fn.endswith("/" + path)]
+        if len(inside) == 1:
+            return inside[0]
+        cands = basename_map.get(posixpath.basename(path), ())
+        return next(iter(cands)) if len(cands) == 1 else None
+
+    mapping: dict[str, str] = {}
+    for href, title in entries(toc_entries):
+        title = (title or "").strip()
+        if not title:
+            continue
+        fn = target_of(href)
+        if fn and fn not in mapping:
+            mapping[fn] = title
+    return mapping
+
+
 def parse_epub(book: Path) -> dict:
     """解析 epub：元数据 + 目录树 + 章节（供章节选择/排除）。"""
     from bs4 import BeautifulSoup as bs
@@ -284,16 +361,32 @@ def parse_epub(book: Path) -> dict:
                 out.append({"title": e.title, "href": e.href, "children": []})
         return out
 
+    docs = list(b.get_items_of_type(ITEM_DOCUMENT))
+    toc_titles = _toc_chapter_titles(b.toc, {i.file_name for i in docs})
+    book_title = (meta("title") or book.stem).strip()
+
     chapters = []
-    for i in b.get_items_of_type(ITEM_DOCUMENT):
+    for i in docs:
         soup = bs(i.content, "html.parser")
         title_tag = soup.find("title")
         h_tag = soup.find(re.compile(r"^h[1-3]$"))
+        heading = h_tag.get_text(strip=True) if h_tag else ""
+        doc_title = title_tag.get_text(strip=True) if title_tag else ""
+        toc_title = toc_titles.get(i.file_name, "")
+        if toc_title:
+            # 目录条目是最可信的章节名（本书各文档 <title> 均为整书标题）
+            title = toc_title
+        elif heading:
+            title = heading
+        elif doc_title and doc_title.casefold() != book_title.casefold():
+            title = doc_title
+        else:
+            # 无目录匹配且 <title> 重复整书标题时回退章节文件名，
+            # 不把整书标题冒充章节名
+            title = posixpath.splitext(i.file_name)[0].rsplit("/", 1)[-1] or i.file_name
         chapters.append({
             "file_name": i.file_name,
-            "title": (h_tag.get_text(strip=True) if h_tag else "")
-                     or (title_tag.get_text(strip=True) if title_tag else "")
-                     or i.file_name,
+            "title": title,
             "paragraphs": len(soup.findAll("p")),
         })
 
@@ -502,6 +595,58 @@ def _calibre_probe() -> dict:
     except (OSError, subprocess.SubprocessError):
         pass
     return {"available": True, "version": version}
+
+
+@lru_cache(maxsize=1)
+def _epubcheck_probe() -> dict:
+    """EPUBCheck 可用性探测（设置页诊断与排版导出共用；进程内缓存）。
+    实现在 book_maker.epubcheck.probe：必须同时找到 Java 运行时和 EPUBCheck
+    本体（PATH 上的可执行，或 BBM_EPUBCHECK_JAR 指向的 epubcheck.jar）才算
+    可用——只有 Java 不误报为可用。不联网下载；缺失时 reason 给出可读状态键
+    （java_missing / epubcheck_missing / epubcheck_broken），由前端翻译展示。"""
+    return _epubcheck_probe_impl()
+
+
+def _settings_locations() -> dict:
+    """设置页数据目录：路径全部实时取自当前配置来源（env / 代码常量 /
+    local_model.json 契约），不硬编码用户路径。翻译成品（*_bilingual* 与
+    排版版本）与源书同在书库目录，这里如实反映，不虚构独立输出目录。
+    未配置或不存在时 path 为空串 / exists=False，前端据此可读标注。"""
+    def _entry(p: Path) -> dict:
+        try:
+            resolved = p.expanduser().resolve()
+        except OSError:
+            resolved = p.expanduser()
+        return {"path": str(resolved), "exists": resolved.exists()}
+
+    locations: dict[str, dict] = {
+        "books": _entry(BOOKS_DIR),
+        "runs": _entry(RUNS_DIR),
+    }
+    try:
+        from document_processing.config import DocConfig
+        locations["documents"] = _entry(DocConfig().resolved_doc_root())
+    except Exception:  # noqa: BLE001 - 文档子系统未挂载时不得阻塞 /api/info
+        locations["documents"] = {"path": "", "exists": False}
+    try:
+        from webui.local_llm import store as llm_store
+        locations["llm_cache"] = _entry(llm_store.cache_dir(PROJECT_ROOT))
+    except Exception:  # noqa: BLE001
+        locations["llm_cache"] = {"path": "", "exists": False}
+    locations["llm_config"] = _entry(LOCAL_MODEL_PATH)
+    contract = load_json(LOCAL_MODEL_PATH, {})
+    if not isinstance(contract, dict):
+        contract = {}
+    runtime = contract.get("runtime")
+    if not isinstance(runtime, dict):
+        runtime = {}
+    model_path = str(runtime.get("model_path") or "").strip()
+    server_path = str(runtime.get("server_path") or "").strip()
+    locations["llm_model_file"] = (_entry(Path(model_path)) if model_path
+                                   else {"path": "", "exists": False})
+    locations["llm_server_bin"] = (_entry(Path(server_path)) if server_path
+                                   else {"path": "", "exists": False})
+    return locations
 
 
 # ---------------------------------------------------------------------------
@@ -781,7 +926,10 @@ def _folder_opener() -> Optional[str]:
         return shutil.which("explorer.exe") or "explorer.exe"
     if sys.platform == "darwin":
         return shutil.which("open")
-    return shutil.which("xdg-open")
+    # Linux 只搜系统默认路径（os.defpath = /bin:/usr/bin），不跟随完整 PATH：
+    # 用户 PATH 首项可能命中同名包装脚本（本机 ~/.npm-global/bin/xdg-open 是
+    # URL 捕获脚本，不是文件夹打开器），绝不能当系统 opener 启动。
+    return shutil.which("xdg-open", path=os.defpath)
 
 
 def _has_desktop_session() -> bool:
@@ -810,11 +958,11 @@ def local_open_state() -> dict:
 
 
 def _translation_output_path(name: str) -> Path:
-    """翻译成品定位：只认书库内 _bilingual* 命名模式的真实文件，不接受任意路径。"""
+    """翻译成品定位：只认书库内双语成品命名模式（正本/中间/试译/语言变体及其
+    排版版本）的真实文件，不接受任意路径。"""
     p = safe_book_path(name)
-    output_stem = _strip_layout_tails(p.stem)
-    if (not output_stem.endswith(("_bilingual", "_bilingual_temp", "_bilingual_preview"))
-            or p.suffix.lower().lstrip(".") not in SUPPORTED_EXT):
+    if (classify_bilingual_output(p.name) is None
+            or p.suffix.lower().lstrip(".") not in TRANSLATION_OUTPUT_EXT):
         raise HTTPException(400, "只支持定位双语成品及其排版版本")
     if not p.is_file():
         raise HTTPException(404, "成品文件不存在")
@@ -930,6 +1078,7 @@ class TaskManager:
         self.subscribers: set[asyncio.Queue] = set()
         self.history: deque[dict] = deque(maxlen=240)  # 进度采样，前端画 sparkline
         self.started_by_scheduler = False
+        self.active_model_source = "cloud"
         self.stop_requested = False
         self._reader_task: Optional[asyncio.Task] = None
         self.exit_code: Optional[int] = None
@@ -1054,9 +1203,17 @@ class TaskManager:
                     on_complete: Optional[Callable[[], None]] = None) -> dict:
         if self.state in ("running", "stopping"):
             raise HTTPException(409, "已有任务在运行")
+        model_source = str(payload.get("model_source") or "cloud").strip().lower()
+        if model_source == "local":
+            with _LOCAL_MODEL_SETUP_LOCK:
+                if _LOCAL_MODEL_SETUP_STATE["state"] in ("running", "stopping"):
+                    raise HTTPException(409, "本地模型正在配置或停止，暂不能启动翻译")
         book = safe_book_path(payload["book"])
         if not book.is_file() or book.suffix.lower().lstrip(".") not in SUPPORTED_EXT:
             raise HTTPException(404, f"书籍不存在: {payload['book']}")
+        # 双语成品绝不能作为翻译源（调度器直连路径的兜底；/api/task/start 已提前拒绝）
+        if classify_bilingual_output(book.name) is not None:
+            raise HTTPException(400, f"双语成品不能作为翻译源，请选择原始书籍（成品文件：{book.name}）")
 
         # restart：显式从头重译——先把现存正本快照为版本（若有）、清该书 .bin 与
         # *_bilingual_temp.*，然后不带 --resume 启动。正本本身绝不删除。
@@ -1144,7 +1301,9 @@ class TaskManager:
         self._pbar_seen.clear()
         self.started_by_scheduler = on_complete is not None
         self.stop_requested = False
-        self.state = "running"
+        with _LOCAL_MODEL_SETUP_LOCK:
+            self.active_model_source = model_source
+            self.state = "running"
         self._secrets = [s for s in (payload.get("api_key") or "",) if s]
 
         # 运行持久化：run_id + 本次运行的 task.log + runs.json 索引
@@ -1461,15 +1620,49 @@ TASK = TaskManager()
 
 
 # ---------------------------------------------------------------------------
-# 定时计划：每日时间窗口（支持跨天），窗口内自动运行/续译，窗口外自动暂停
+# 定时计划：按星期、多每日时间窗口（支持跨天）自动运行/续译，窗口外自动暂停
 # ---------------------------------------------------------------------------
+
+WEEKDAYS_ALL = (1, 2, 3, 4, 5, 6, 7)  # ISO：1=周一 … 7=周日
+TIME_PATTERN = r"([01]\d|2[0-3]):[0-5]\d"
+WEEK_MINUTES = 7 * 1440
+
+
+def parse_hm(value: str) -> int:
+    """校验 HH:MM 并换算为当日分钟数；不合法时抛 ValueError。"""
+    if not isinstance(value, str) or not re.fullmatch(TIME_PATTERN, value):
+        raise ValueError(f"时间格式应为 HH:MM：{value!r}")
+    h, m = value.split(":")
+    return int(h) * 60 + int(m)
+
+
+def windows_overlap(windows: list[tuple[str, str]], weekdays: set[int]) -> bool:
+    """判断 (星期, 窗口) 组合在一周循环里是否有交集。
+
+    每个窗口展开为所属星期的半开区间 [开始, 结束)，跨天窗口长度取模回绕；
+    周日窗口溢出到周一的部分经 ±一周平移比较。相邻（结束=开始）不算重叠。
+    """
+    spans: list[tuple[int, int]] = []
+    for start_hm, end_hm in windows:
+        s, e = parse_hm(start_hm), parse_hm(end_hm)
+        length = (e - s) % 1440  # start != end 保证非零
+        for wd in weekdays:
+            spans.append(((wd - 1) * 1440 + s, length))
+    for i, (a_start, a_len) in enumerate(spans):
+        for b_start, b_len in spans[i + 1:]:
+            for shift in (-WEEK_MINUTES, 0, WEEK_MINUTES):
+                b_shift = b_start + shift
+                if a_start < b_shift + b_len and b_shift < a_start + a_len:
+                    return True
+    return False
+
 
 class ScheduleManager:
     def __init__(self) -> None:
         data = load_json(SCHEDULE_PATH, {})
         self.enabled: bool = bool(data.get("enabled"))
-        self.start_hm: str = data.get("start", "23:00")
-        self.end_hm: str = data.get("end", "07:00")
+        self.weekdays: set[int] = self._load_weekdays(data)
+        self.windows: list[tuple[str, str]] = self._load_windows(data)
         self.auto_resume: bool = data.get("auto_resume", True)
         legacy_task = data.get("task", {})
         saved_queue = data.get("queue")
@@ -1514,23 +1707,93 @@ class ScheduleManager:
             self.completed = bool(data.get("completed"))
         self.attempted_window: Optional[str] = None
         self.revision = 0
+        # 用户手动停止调度任务后挂起自动调度；旧 JSON 无此键 → False（默认可自动运行）
+        self.manual_stop: bool = bool(data.get("manual_stop"))
         self.events: deque[str] = deque(maxlen=200)
         self._loop: Optional[asyncio.Task] = None
 
     # ---- 持久化 ----
     def save(self) -> None:
         save_json(SCHEDULE_PATH, {
-            "enabled": self.enabled, "start": self.start_hm, "end": self.end_hm,
+            "enabled": self.enabled,
+            # start/end 是第一窗口的兼容镜像，旧客户端与旧 JSON 继续可用
+            "start": self.start_hm, "end": self.end_hm,
+            "weekdays": sorted(self.weekdays),
+            "windows": [{"start": s, "end": e} for s, e in self.windows],
             "auto_resume": self.auto_resume, "task": self.task,
             "queue": self.queue, "queue_index": self.queue_index,
             "completed_books": sorted(self.completed_books),
             "completed": self.completed,
+            "manual_stop": self.manual_stop,
         })
+
+    def request_manual_stop(self) -> None:
+        """用户经 /api/task/stop 手动停止调度器启动的任务：挂起自动调度并立即落盘
+        （save_json 为 tmp+replace 原子写，服务重启后依然生效）。
+        与 tick 的窗口结束自动暂停区分：后者绝不设本标记，下个窗口照常续译。
+        只有明确的用户操作（保存 enabled=true 的计划 / 替换队列）才会清除。"""
+        self.manual_stop = True
+        self.save()
+        self.log("任务被手动停止：后续窗口不再自动启动或续译；"
+                 "重新保存启用的计划或替换队列可恢复自动调度")
 
     def log(self, msg: str) -> None:
         line = f"{now_str()}  {msg}"
         self.events.append(line)
         LOG.info("schedule %s", msg)
+
+    # ---- 加载与兼容镜像 ----
+    @staticmethod
+    def _load_weekdays(data: dict) -> set[int]:
+        raw = data.get("weekdays")
+        if isinstance(raw, list):
+            values = {int(item) for item in raw
+                      if isinstance(item, (int, str)) and str(item).isdigit()
+                      and int(item) in WEEKDAYS_ALL}
+            if values:
+                return values
+        return set(WEEKDAYS_ALL)
+
+    @staticmethod
+    def _load_windows(data: dict) -> list[tuple[str, str]]:
+        raw = data.get("windows")
+        windows: list[tuple[str, str]] = []
+        if isinstance(raw, list):
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                start, end = str(item.get("start", "")), str(item.get("end", ""))
+                try:
+                    parse_hm(start), parse_hm(end)
+                except ValueError:
+                    continue
+                if start != end:
+                    windows.append((start, end))
+        if windows:
+            return windows
+        # 旧 JSON：单一 start/end 窗口迁移
+        start, end = str(data.get("start", "23:00")), str(data.get("end", "07:00"))
+        try:
+            parse_hm(start), parse_hm(end)
+        except ValueError:
+            start, end = "23:00", "07:00"
+        return [(start, end)] if start != end else [("23:00", "07:00")]
+
+    @property
+    def start_hm(self) -> str:
+        return self.windows[0][0]
+
+    @start_hm.setter
+    def start_hm(self, value: str) -> None:
+        self.windows = [(value, self.windows[0][1]), *self.windows[1:]]
+
+    @property
+    def end_hm(self) -> str:
+        return self.windows[0][1]
+
+    @end_hm.setter
+    def end_hm(self, value: str) -> None:
+        self.windows = [(self.windows[0][0], value), *self.windows[1:]]
 
     # ---- 时间窗口 ----
     @staticmethod
@@ -1538,30 +1801,44 @@ class ScheduleManager:
         h, m = hm.split(":")
         return int(h) * 60 + int(m)
 
-    def in_window(self, dt: Optional[datetime] = None) -> bool:
-        dt = dt or datetime.now()
+    def _active_window(self, dt: datetime) -> Optional[tuple[datetime, datetime]]:
+        """当前时刻命中的 (窗口开始时刻, 窗口结束时刻)；跨天窗口归属开始日。"""
+        day0 = dt.replace(hour=0, minute=0, second=0, microsecond=0)
         cur = dt.hour * 60 + dt.minute
-        s, e = self._to_min(self.start_hm), self._to_min(self.end_hm)
-        if s == e:
-            return False
-        if s < e:
-            return s <= cur < e
-        return cur >= s or cur < e  # 跨天
+        for start_hm, end_hm in self.windows:
+            s, e = self._to_min(start_hm), self._to_min(end_hm)
+            if s < e:
+                if s <= cur < e and dt.isoweekday() in self.weekdays:
+                    return (day0 + timedelta(minutes=s), day0 + timedelta(minutes=e))
+            elif s > e:  # 跨天：凌晨尾段归属昨天的开始日
+                if cur >= s:
+                    if dt.isoweekday() in self.weekdays:
+                        return (day0 + timedelta(minutes=s), day0 + timedelta(minutes=e + 1440))
+                elif cur < e:
+                    if (dt - timedelta(days=1)).isoweekday() in self.weekdays:
+                        return (day0 - timedelta(minutes=1440 - s), day0 + timedelta(minutes=e))
+        return None
+
+    def in_window(self, dt: Optional[datetime] = None) -> bool:
+        return self._active_window(dt or datetime.now()) is not None
 
     def next_edge(self, now: Optional[datetime] = None) -> tuple[str, datetime]:
-        """返回 (动作, 发生时刻)：窗口内 → ('stop', 结束时刻)；窗口外 → ('start', 开始时刻)。"""
+        """返回 (动作, 发生时刻)：窗口内 → ('stop', 当前窗口结束)；窗口外 → ('start', 下次开工)。"""
         now = now or datetime.now()
-        s, e = self._to_min(self.start_hm), self._to_min(self.end_hm)
+        active = self._active_window(now)
+        if active:
+            return ("stop", active[1])
         today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-
-        def at(day_offset: int, minutes: int) -> datetime:
-            return today + timedelta(days=day_offset, minutes=minutes)
-
-        if self.in_window(now):
-            return ("stop", at(1 if s > e and now.hour * 60 + now.minute >= s else 0, e))
-        candidates = [at(0, s), at(1, s)]
-        start_at = next(c for c in candidates if c > now)
-        return ("start", start_at)
+        for day_offset in range(8):
+            day0 = today + timedelta(days=day_offset)
+            if day0.isoweekday() not in self.weekdays:
+                continue
+            candidates = [day0 + timedelta(minutes=self._to_min(start_hm))
+                          for start_hm, _ in self.windows]
+            upcoming = [c for c in candidates if c > now]
+            if upcoming:
+                return ("start", min(upcoming))
+        raise AssertionError("一星期内必有窗口起点，不应到达此处")
 
     # ---- 主循环 ----
     async def run(self) -> None:
@@ -1606,16 +1883,17 @@ class ScheduleManager:
             await TASK.stop()
             return
         current_task = self.queue[self.queue_index] if self.queue else self.task
-        if not in_win or not current_task.get("book") or self.completed:
+        if not in_win or not current_task.get("book") or self.completed or self.manual_stop:
             return
         if TASK.state in ("running", "stopping"):
             return
 
-        start = self._to_min(self.start_hm)
-        window_day = now.date()
-        if now.hour * 60 + now.minute < start:
-            window_day -= timedelta(days=1)
-        window = window_day.isoformat()
+        active = self._active_window(now)
+        if active is None:  # 不可达：in_win 已确认在窗内
+            return
+        # 窗口实例以“所属星期的开始时刻”唯一标识：每个所选窗口最多启动一次，
+        # 跨天凌晨尾段与同一窗口的开始日共用同一标识，周日→周一回绕自然区分。
+        window = active[0].isoformat(timespec="minutes")
         if self.attempted_window == window:
             return
 
@@ -1626,7 +1904,8 @@ class ScheduleManager:
             if self.revision == revision:
                 self._mark_queue_item_complete(task["book"])
 
-        self.log(f"进入运行窗口 {self.start_hm}-{self.end_hm}，自动启动任务")
+        window_desc = "、".join(f"{s}-{e}" for s, e in self.windows)
+        self.log(f"进入运行窗口 {window_desc}，自动启动任务")
         try:
             task = self.queue[self.queue_index] if self.queue else self.task
             book = safe_book_path(task["book"])
@@ -1668,6 +1947,8 @@ class ScheduleManager:
         countdown = max(0, int((when - datetime.now()).total_seconds()))
         return {
             "enabled": self.enabled, "start": self.start_hm, "end": self.end_hm,
+            "weekdays": sorted(self.weekdays),
+            "windows": [{"start": s, "end": e} for s, e in self.windows],
             "auto_resume": self.auto_resume, "has_task": bool(self.task.get("book")),
             "completed": self.completed,
             "task_book": Path(self.task["book"]).name if self.task.get("book") else None,
@@ -1686,7 +1967,8 @@ class ScheduleManager:
                 }
                 for i, item in enumerate(self.queue)
             ],
-            "in_window": self.in_window(),
+            "in_window": bool(self.enabled and self.in_window()),
+            "manual_stop": self.manual_stop,
             "next_action": action, "next_at": when.isoformat(timespec="seconds"),
             "countdown": countdown,
             "timezone": server_timezone(),
@@ -1787,6 +2069,8 @@ async def info() -> dict:
         "local_open": open_state["enabled"],
         "local_open_reason": open_state["reason"],
         "calibre": dict(_calibre_probe()),
+        "epubcheck": dict(_epubcheck_probe()),
+        "locations": _settings_locations(),
     }
 
 
@@ -1847,7 +2131,7 @@ def book_row(p: Path) -> dict:
 async def list_books() -> list[dict]:
     rows = [book_row(p) for p in BOOKS_DIR.iterdir()
             if p.is_file() and p.suffix.lower().lstrip(".") in SUPPORTED_EXT
-            and not p.stem.endswith(("_bilingual", "_bilingual_temp", "_bilingual_preview"))]
+            and classify_bilingual_output(p.name) is None]
     rows.sort(key=lambda r: -r["mtime"])
     return rows
 
@@ -2062,6 +2346,7 @@ _CONFIG_STRUCTURED_KEYS = {"api_key", "api_key_set", "local", "cloud", "model_so
 @app.get("/api/config")
 async def get_config() -> dict:
     cfg = load_json(CONFIG_PATH, {})
+    _load_cloud_profiles()  # 首次访问迁移：平铺云端字段 → Default 命名 profile（见云profiles节）
     out = dict(cfg)
     out["api_key"] = mask_key(cfg.get("api_key", ""))
     out["api_key_set"] = bool(cfg.get("api_key"))
@@ -2147,7 +2432,266 @@ async def put_config(cfg: dict) -> dict:
         else:
             cur[k] = v
     save_json(CONFIG_PATH, cur)
+    _sync_active_profile_from_flat(cur)
     return {"ok": True, **await get_config()}
+
+
+# ---------------- 云端命名 profiles ----------------
+# 命名云端 profiles 持久化在 config.json 同目录的 cloud_profiles.json
+# （api_key 磁盘明文、仅后端使用；任何响应只给 mask_key 掩码 + api_key_set）。
+# 双向同步：激活/删除活动项 → 平铺键 api_base/model_name/api_key/api_style；
+# /api/config 平铺保存 → 回写活动 profile。resolve_model_profile("cloud")
+# 仍只读平铺值，任务与调度链路零改动。
+# 密钥保存口径：请求未携带 / None / "****" 掩码 → 保留该 profile 原密钥；
+# 显式 api_key="" → 仅清除该 profile 密钥；其余值 → 保存为新密钥。
+
+CLOUD_PROFILES_SCHEMA = "mollibrary-cloud-profiles-v1"
+DEFAULT_CLOUD_PROFILE_ID = "default"
+_PROFILE_ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")
+_PROFILE_NAME_MAX = 80
+
+
+def _cloud_profiles_path() -> Path:
+    # 与 config.json 同目录（WebUI 用户配置位置）；测试把 CONFIG_PATH 指向 tmp_path
+    # 后 registry 自动随迁，既有测试零改动即隔离，绝不触碰真实用户数据。
+    return CONFIG_PATH.parent / "cloud_profiles.json"
+
+
+def _normalize_profile_entry(raw: dict) -> dict:
+    style = _clean_api_style(raw.get("api_style"))
+    return {
+        "id": str(raw.get("id") or "").strip(),
+        "name": str(raw.get("name") or "").strip()[:_PROFILE_NAME_MAX] or "Unnamed",
+        "api_base": str(raw.get("api_base") or "").strip(),
+        "model_name": str(raw.get("model_name") or "").strip(),
+        "api_key": str(raw.get("api_key") or ""),
+        "api_style": style if style in _API_STYLES else "",
+    }
+
+
+def _load_cloud_profiles() -> dict:
+    """读 registry；文件缺失（首次访问）时把 config.json 平铺云端字段迁移为
+    Default profile 并落盘。文件已存在时原样读取，绝不覆盖既有 profile。"""
+    path = _cloud_profiles_path()
+    data = load_json(path, None)
+    if isinstance(data, dict) and isinstance(data.get("profiles"), list):
+        profiles, seen = [], set()
+        for raw in data["profiles"]:
+            if not isinstance(raw, dict):
+                continue
+            p = _normalize_profile_entry(raw)
+            if not p["id"] or p["id"] in seen or not _PROFILE_ID_RE.fullmatch(p["id"]):
+                continue
+            seen.add(p["id"])
+            profiles.append(p)
+        active = str(data.get("active_id") or "").strip()
+        if active not in seen:
+            active = profiles[0]["id"] if profiles else ""
+        return {"schema": CLOUD_PROFILES_SCHEMA, "active_id": active, "profiles": profiles}
+    cfg = load_json(CONFIG_PATH, {})
+    default = _normalize_profile_entry({
+        "id": DEFAULT_CLOUD_PROFILE_ID, "name": "Default",
+        "api_base": cfg.get("api_base"), "model_name": cfg.get("model_name"),
+        "api_key": cfg.get("api_key"), "api_style": cfg.get("api_style"),
+    })
+    data = {"schema": CLOUD_PROFILES_SCHEMA, "active_id": DEFAULT_CLOUD_PROFILE_ID,
+            "profiles": [default]}
+    save_json(path, data)
+    return data
+
+
+def _profile_public(p: dict) -> dict:
+    """对外视图：明文 api_key 绝不进任何响应。"""
+    return {"id": p["id"], "name": p["name"],
+            "api_base": p["api_base"], "model_name": p["model_name"],
+            "api_key": mask_key(p["api_key"]), "api_key_set": bool(p["api_key"]),
+            "api_style": p["api_style"]}
+
+
+def _profiles_response(data: dict) -> dict:
+    return {"schema": data["schema"], "active_id": data["active_id"],
+            "profiles": [_profile_public(p) for p in data["profiles"]]}
+
+
+def _validated_profile_id(profile_id: str) -> str:
+    pid = str(profile_id or "").strip()
+    if ".." in pid or not _PROFILE_ID_RE.fullmatch(pid):
+        raise HTTPException(404, f"未知的云端 profile：{profile_id}")
+    return pid
+
+
+def _validated_profile_name(value: Any, current: str = "") -> str:
+    s = str(value if value is not None else current).strip()
+    if not s:
+        raise HTTPException(400, "profile 名称不能为空")
+    return s[:_PROFILE_NAME_MAX]
+
+
+def _validated_profile_api_base(value: Any, current: str = "") -> str:
+    s = str(value if value is not None else current).strip()
+    if s and not re.fullmatch(r"https?://\S+", s):
+        raise HTTPException(400, "api_base 必须是 http(s):// 开头的完整端点")
+    return s
+
+
+def _validated_profile_style(value: Any, current: str = "") -> str:
+    if value is None:
+        return current
+    style = validate_api_style_override(value)  # ""/"auto" → None（自动推导）；非法值 400
+    return style or ""
+
+
+def _resolve_profile_key(current: str, incoming: Any) -> str:
+    """密钥口径：None / "****" 掩码 → 保留原密钥；显式 "" → 清除；其余 → 新密钥。"""
+    if incoming is None:
+        return current
+    s = str(incoming)
+    return current if s.startswith("****") else s
+
+
+def _find_profile(data: dict, profile_id: str) -> dict:
+    for p in data["profiles"]:
+        if p["id"] == profile_id:
+            return p
+    raise HTTPException(404, f"未知的云端 profile：{profile_id}")
+
+
+def _new_profile_id(name: str, data: dict) -> str:
+    base = re.sub(r"[^a-z0-9.-]+", "-", name.lower()).strip("-.")[:32] or "profile"
+    existing = {p["id"] for p in data["profiles"]}
+    pid = f"{base}-{hashlib.sha1(os.urandom(16)).hexdigest()[:6]}"
+    while pid in existing:
+        pid = f"{base}-{hashlib.sha1(os.urandom(16)).hexdigest()[:6]}"
+    return pid
+
+
+def _sync_flat_from_profile(profile: dict) -> None:
+    """激活同步：profile 云端四字段写入 config.json 平铺键（空值删键，与 /api/config 口径一致）。"""
+    cur = load_json(CONFIG_PATH, {})
+    for k in ("api_base", "model_name"):
+        v = str(profile.get(k) or "").strip()
+        if v:
+            cur[k] = v
+        else:
+            cur.pop(k, None)
+    if profile.get("api_key"):
+        cur["api_key"] = profile["api_key"]
+    else:
+        cur.pop("api_key", None)
+    if profile["api_style"]:
+        cur["api_style"] = profile["api_style"]
+    else:
+        cur.pop("api_style", None)
+    save_json(CONFIG_PATH, cur)
+
+
+def _clear_flat_cloud_fields() -> None:
+    cur = load_json(CONFIG_PATH, {})
+    for k in ("api_base", "model_name", "api_key", "api_style"):
+        cur.pop(k, None)
+    save_json(CONFIG_PATH, cur)
+
+
+def _sync_active_profile_from_flat(cur: dict) -> None:
+    """/api/config 平铺保存 → 回写活动 profile。registry 空且本次保存带云端内容时，
+    按平铺值重建 Default（删光 profile 后旧单配置流继续闭环）。"""
+    data = _load_cloud_profiles()
+    active = next((p for p in data["profiles"] if p["id"] == data["active_id"]), None)
+    if active is None:
+        if not any([str(cur.get("api_base") or "").strip(),
+                    str(cur.get("model_name") or "").strip(),
+                    str(cur.get("api_key") or "")]):
+            return
+        active = _normalize_profile_entry({
+            "id": DEFAULT_CLOUD_PROFILE_ID, "name": "Default",
+            "api_base": cur.get("api_base"), "model_name": cur.get("model_name"),
+            "api_key": cur.get("api_key"), "api_style": cur.get("api_style"),
+        })
+        data["profiles"].append(active)
+        data["active_id"] = active["id"]
+    active["api_base"] = str(cur.get("api_base") or "").strip()
+    active["model_name"] = str(cur.get("model_name") or "").strip()
+    active["api_key"] = str(cur.get("api_key") or "")
+    style = _clean_api_style(cur.get("api_style"))
+    active["api_style"] = style if style in _API_STYLES else ""
+    save_json(_cloud_profiles_path(), data)
+
+
+class CloudProfilePayload(BaseModel):
+    """None = 未携带（保留现值）；api_key 特例见 _resolve_profile_key。"""
+    model_config = {"protected_namespaces": ()}
+
+    name: Optional[str] = None
+    api_base: Optional[str] = None
+    model_name: Optional[str] = None
+    api_key: Optional[str] = None
+    api_style: Optional[str] = None
+
+
+@app.get("/api/cloud-profiles")
+async def get_cloud_profiles() -> dict:
+    return _profiles_response(_load_cloud_profiles())
+
+
+@app.post("/api/cloud-profiles")
+async def create_cloud_profile(payload: CloudProfilePayload) -> dict:
+    data = _load_cloud_profiles()
+    name = _validated_profile_name(payload.name)  # 创建时必填
+    profile = _normalize_profile_entry({
+        "id": _new_profile_id(name, data), "name": name,
+        "api_base": _validated_profile_api_base(payload.api_base),
+        "model_name": str(payload.model_name or "").strip(),
+        "api_key": _resolve_profile_key("", payload.api_key),
+        "api_style": _validated_profile_style(payload.api_style),
+    })
+    data["profiles"].append(profile)
+    save_json(_cloud_profiles_path(), data)
+    return _profiles_response(data)
+
+
+@app.put("/api/cloud-profiles/{profile_id}")
+async def update_cloud_profile(profile_id: str, payload: CloudProfilePayload) -> dict:
+    data = _load_cloud_profiles()
+    p = _find_profile(data, _validated_profile_id(profile_id))
+    p["name"] = _validated_profile_name(payload.name, p["name"])
+    p["api_base"] = _validated_profile_api_base(payload.api_base, p["api_base"])
+    p["model_name"] = str(payload.model_name if payload.model_name is not None
+                          else p["model_name"]).strip()
+    p["api_key"] = _resolve_profile_key(p["api_key"], payload.api_key)
+    p["api_style"] = _validated_profile_style(payload.api_style, p["api_style"])
+    save_json(_cloud_profiles_path(), data)
+    if data["active_id"] == p["id"]:
+        _sync_flat_from_profile(p)
+    return _profiles_response(data)
+
+
+@app.post("/api/cloud-profiles/{profile_id}/activate")
+async def activate_cloud_profile(profile_id: str) -> dict:
+    data = _load_cloud_profiles()
+    p = _find_profile(data, _validated_profile_id(profile_id))
+    data["active_id"] = p["id"]
+    save_json(_cloud_profiles_path(), data)
+    _sync_flat_from_profile(p)
+    return _profiles_response(data)
+
+
+@app.delete("/api/cloud-profiles/{profile_id}")
+async def delete_cloud_profile(profile_id: str) -> dict:
+    data = _load_cloud_profiles()
+    p = _find_profile(data, _validated_profile_id(profile_id))
+    data["profiles"] = [q for q in data["profiles"] if q["id"] != p["id"]]
+    if data["active_id"] == p["id"]:
+        if data["profiles"]:
+            data["active_id"] = data["profiles"][0]["id"]
+            save_json(_cloud_profiles_path(), data)
+            _sync_flat_from_profile(data["profiles"][0])  # 换活动项，平铺跟随
+        else:
+            data["active_id"] = ""
+            save_json(_cloud_profiles_path(), data)
+            _clear_flat_cloud_fields()  # 删光：清空当前云端值，旧单配置流可随时重建
+    else:
+        save_json(_cloud_profiles_path(), data)
+    return _profiles_response(data)
 
 
 # ---------------- 本地模型健康探测 ----------------
@@ -2169,6 +2713,106 @@ async def local_model_health(model_source: str = "local") -> dict:
     except HTTPException as exc:
         return {**st, "healthy": False, "probe": str(exc.detail)[:200],
                 "models": [], "hint": "本地模型服务未就绪，请重启：终端运行启动器或 bootstrap.py --local auto"}
+
+
+class LocalModelSetupPayload(BaseModel):
+    model_config = {"extra": "forbid"}
+    mode: str = "auto"
+
+
+def _local_model_setup_snapshot() -> dict:
+    with _LOCAL_MODEL_SETUP_LOCK:
+        return dict(_LOCAL_MODEL_SETUP_STATE)
+
+
+def _run_local_model_setup(mode: str) -> None:
+    """后台复用既有 local_llm stage；该函数只由用户触发的 API 作业调用。"""
+    with _LOCAL_MODEL_SETUP_LOCK:
+        _LOCAL_MODEL_SETUP_STATE.update(
+            state="running", mode=mode, error="",
+            started_at=_LOCAL_MODEL_SETUP_STATE["started_at"] or time.time(), finished_at=None)
+    try:
+        from webui.local_llm import runtime as local_runtime
+        from webui.local_llm import stage as stage_local_model
+        ready = stage_local_model(PROJECT_ROOT, configure=True, local_mode=mode, interactive=False)
+        active_base = local_runtime.running_healthy(PROJECT_ROOT) if ready else None
+        if not active_base:
+            # Do not let the WebUI keep routing to the pre-reconfiguration port.
+            os.environ.pop("BBM_ACTIVE_LOCAL_MODEL", None)
+            raise RuntimeError("本地模型配置后没有检测到健康的托管服务")
+        # bootstrap.py performs the same handoff before starting the WebUI. Keep
+        # this process environment in sync when setup is initiated from Model Hub.
+        os.environ["BBM_ACTIVE_LOCAL_MODEL"] = active_base
+    except Exception as exc:  # noqa: BLE001 - 记录为 UI 可读的失败状态
+        os.environ.pop("BBM_ACTIVE_LOCAL_MODEL", None)
+        with _LOCAL_MODEL_SETUP_LOCK:
+            _LOCAL_MODEL_SETUP_STATE.update(
+                state="failed", error=f"{type(exc).__name__}: {exc}"[:400],
+                finished_at=time.time())
+        return
+    with _LOCAL_MODEL_SETUP_LOCK:
+        _LOCAL_MODEL_SETUP_STATE.update(state="succeeded", error="", finished_at=time.time())
+
+
+@app.get("/api/local-model/devices")
+def local_model_devices() -> dict:
+    """用户打开本地模型设置时按需枚举设备；健康轮询不重复扫描硬件。"""
+    from webui.local_llm import devices
+    os_name = devices.detect_os()
+    kind = devices.build_kind_for("auto", os_name)
+    rows = devices.enumerate_gpus(os_name=os_name)
+    return {"os": os_name, "gpu_supported": kind != "cpu", "devices": rows}
+
+
+@app.get("/api/local-model/setup/status")
+def local_model_setup_status() -> dict:
+    return _local_model_setup_snapshot()
+
+
+@app.post("/api/local-model/setup")
+async def setup_local_model(payload: LocalModelSetupPayload,
+                            background_tasks: BackgroundTasks) -> dict:
+    from webui.local_llm import devices
+    try:
+        mode = devices.normalize_mode(payload.mode)
+    except ValueError as exc:
+        raise HTTPException(400, "本地模型模式只支持 auto、cpu 或 gpu:<序号>") from exc
+    if mode == "skip":
+        raise HTTPException(400, "请选择 auto、cpu 或 gpu:<序号> 模式")
+    with _LOCAL_MODEL_SETUP_LOCK:
+        if TASK.state in ("running", "stopping") and TASK.active_model_source == "local":
+            raise HTTPException(409, "本地模型正在用于翻译任务，暂不能重新配置")
+        if _LOCAL_MODEL_SETUP_STATE["state"] in ("running", "stopping"):
+            raise HTTPException(409, "本地模型配置或停止操作正在运行")
+        _LOCAL_MODEL_SETUP_STATE.update(
+            state="running", mode=mode, error="",
+            started_at=time.time(), finished_at=None)
+    background_tasks.add_task(_run_local_model_setup, mode)
+    return _local_model_setup_snapshot()
+
+
+@app.post("/api/local-model/stop")
+def stop_local_model() -> dict:
+    """停止由 Mollibrary 登记且身份核验通过的本地服务；外部服务不受影响。"""
+    with _LOCAL_MODEL_SETUP_LOCK:
+        if TASK.state in ("running", "stopping") and TASK.active_model_source == "local":
+            raise HTTPException(409, "本地模型正在用于翻译任务，暂不能停止")
+        if _LOCAL_MODEL_SETUP_STATE["state"] in ("running", "stopping"):
+            raise HTTPException(409, "本地模型配置正在运行，暂不能停止")
+        previous_state = _LOCAL_MODEL_SETUP_STATE["state"]
+        _LOCAL_MODEL_SETUP_STATE["state"] = "stopping"
+    try:
+        from webui.local_llm import runtime
+        result = runtime.stop_managed(PROJECT_ROOT)
+    finally:
+        with _LOCAL_MODEL_SETUP_LOCK:
+            if _LOCAL_MODEL_SETUP_STATE["state"] == "stopping":
+                _LOCAL_MODEL_SETUP_STATE["state"] = previous_state
+    if result in ("stopped", "stale"):
+        # 只有托管服务确已停止（或登记早已失效）时活动地址才确定无效；
+        # external/foreign/unverified/none 下外部或未核验端点仍可能存活，变量保留。
+        os.environ.pop("BBM_ACTIVE_LOCAL_MODEL", None)
+    return {"status": result, "local": local_model_state(probe=False)}
 
 
 # ---------------- 任务 ----------------
@@ -2214,6 +2858,12 @@ async def task_start(p: StartPayload) -> dict:
         raise HTTPException(400, "未知的翻译策略")
     if not 0 <= p.max_segment_chars <= 5000:
         raise HTTPException(400, "智能分段长度应在 0 到 5000 之间")
+    # 双语成品（正本/语言变体/排版版本/中间文件）绝不能作为翻译源：
+    # 在模型解析与本地健康检查之前就拒绝，绝不浪费一次健康门禁重试循环
+    if classify_bilingual_output(p.book) is not None:
+        raise HTTPException(
+            400, "双语成品不能作为翻译源，请选择原始书籍"
+                 f"（成品文件：{p.book}）")
     payload = p.model_dump()
     payload["provider"] = "chatgptapi"  # 忽略入参 provider，固定 OpenAI 兼容路线
     payload["source_language"] = normalize_source_language(p.source_language)
@@ -2242,6 +2892,15 @@ async def task_start(p: StartPayload) -> dict:
 
 @app.post("/api/task/stop")
 async def task_stop() -> dict:
+    # 与 ScheduleManager.tick 的窗口结束自动停止区分开：只有用户经此端点停止
+    # 调度器启动的任务才挂起自动调度（manual_stop 持久化，重启后仍生效）。
+    # 必须在 await TASK.stop() 之前落盘：stop 最多等待子进程退出十几秒，
+    # 期间任何时刻的 tick 或崩溃重启都必须已看见挂起标记，否则调度器可能在
+    # 停止尚未完成时照常自动启动或续译。tick 的窗口结束自动暂停不走此端点，
+    # 手动任务（started_by_scheduler=False）也不会设置。
+    scheduler_started = TASK.state in ("running", "stopping") and TASK.started_by_scheduler
+    if scheduler_started:
+        SCHEDULER.request_manual_stop()
     return await TASK.stop()
 
 
@@ -2327,9 +2986,70 @@ class SchedulePayload(BaseModel):
     enabled: Optional[bool] = None
     start: Optional[str] = None
     end: Optional[str] = None
+    weekdays: Optional[list[int]] = None
+    windows: Optional[list[dict]] = None
     auto_resume: Optional[bool] = None
     task: Optional[dict] = None
     queue: Optional[list[dict]] = None
+
+
+def _parse_schedule_windows(raw_windows: Optional[list[dict]],
+                            legacy_start: Optional[str],
+                            legacy_end: Optional[str],
+                            current: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """解析请求窗口；未提供 windows 时旧 start/end 迁移为单一每日窗口。"""
+    if raw_windows is None:
+        if legacy_start is None and legacy_end is None:
+            return current
+        start = current[0][0] if legacy_start is None else legacy_start
+        end = current[0][1] if legacy_end is None else legacy_end
+        try:
+            parse_hm(start)
+            parse_hm(end)
+        except ValueError as exc:
+            raise HTTPException(400, f"时间格式应为 HH:MM：{exc}") from exc
+        if start == end:
+            raise HTTPException(400, "开始和结束时间必须不同")
+        return [(start, end)]
+
+    if not isinstance(raw_windows, list) or not raw_windows:
+        raise HTTPException(400, "至少需要一个运行窗口")
+    windows: list[tuple[str, str]] = []
+    for raw in raw_windows:
+        if not isinstance(raw, dict):
+            raise HTTPException(400, "窗口格式应为 {start, end}")
+        start, end = str(raw.get("start", "")), str(raw.get("end", ""))
+        try:
+            parse_hm(start)
+            parse_hm(end)
+        except ValueError as exc:
+            raise HTTPException(400, f"时间格式应为 HH:MM：{exc}") from exc
+        if start == end:
+            raise HTTPException(400, f"窗口 {start} 的开始和结束时间必须不同")
+        windows.append((start, end))
+    return windows
+
+
+def _parse_schedule_weekdays(raw_weekdays: Optional[list[int]],
+                             current: set[int]) -> set[int]:
+    if raw_weekdays is None:
+        return current
+    weekdays: set[int] = set()
+    for item in raw_weekdays:
+        if item not in WEEKDAYS_ALL:
+            raise HTTPException(400, "星期取值应为 1（周一）到 7（周日）")
+        weekdays.add(item)
+    if not weekdays:
+        raise HTTPException(400, "至少选择一个运行日")
+    return weekdays
+
+
+def _describe_schedule(windows: list[tuple[str, str]], weekdays: set[int]) -> str:
+    day_names = {1: "一", 2: "二", 3: "三", 4: "四", 5: "五", 6: "六", 7: "日"}
+    days = ("每天" if set(weekdays) == set(WEEKDAYS_ALL)
+            else "每周" + "、".join(day_names[wd] for wd in sorted(weekdays)))
+    spans = " + ".join(f"{s} → {e}" for s, e in windows)
+    return f"{days} {spans}"
 
 
 @app.get("/api/schedule")
@@ -2339,12 +3059,11 @@ async def get_schedule() -> dict:
 
 @app.put("/api/schedule")
 async def put_schedule(p: SchedulePayload) -> dict:
-    start = SCHEDULER.start_hm if p.start is None else p.start
-    end = SCHEDULER.end_hm if p.end is None else p.end
-    if any(not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", value) for value in (start, end)):
-        raise HTTPException(400, "时间格式应为 HH:MM")
-    if start == end:
-        raise HTTPException(400, "开始和结束时间必须不同")
+    windows = _parse_schedule_windows(p.windows, p.start, p.end, SCHEDULER.windows)
+    weekdays = _parse_schedule_weekdays(p.weekdays, SCHEDULER.weekdays)
+    if (p.windows is not None or p.start is not None or p.end is not None
+            or p.weekdays is not None) and windows_overlap(windows, weekdays):
+        raise HTTPException(400, "运行窗口相互重叠（已考虑跨天溢出与周日→周一回绕）")
 
     queue = None
     if p.queue is not None or p.task is not None:
@@ -2363,6 +3082,8 @@ async def put_schedule(p: SchedulePayload) -> dict:
             book = safe_book_path(task["book"])
             if not book.is_file() or book.suffix.lower().lstrip(".") not in SUPPORTED_EXT:
                 raise HTTPException(404, "书库中找不到此书")
+            if classify_bilingual_output(book.name) is not None:
+                raise HTTPException(400, "双语成品不能加入定时队列，请选择原始书籍")
             if task["test"]:
                 raise HTTPException(400, "请选择正式翻译任务加入定时计划")
             if book.name.casefold() in seen_books:
@@ -2382,11 +3103,18 @@ async def put_schedule(p: SchedulePayload) -> dict:
             task.pop("restart")  # 定时计划只续译，绝不从头重译
             queue.append(_scrub_payload_urls(task))  # 计划档不落任何 URL 凭据
 
-    SCHEDULER.start_hm = start
-    SCHEDULER.end_hm = end
+    SCHEDULER.windows = windows  # start_hm/end_hm 第一窗口镜像经 property 同步
+    SCHEDULER.weekdays = weekdays
+    manual_stop_cleared = False
     if p.enabled is not None:
         if p.enabled and not SCHEDULER.enabled:
             SCHEDULER.attempted_window = None
+        if p.enabled and SCHEDULER.manual_stop:
+            # 重新启用计划是明确的用户操作：清除手动停止挂起；
+            # 同时重置窗口标记，让当前窗口内的这次保存立即恢复自动启动
+            SCHEDULER.manual_stop = False
+            SCHEDULER.attempted_window = None
+            manual_stop_cleared = True
         SCHEDULER.enabled = p.enabled
     if p.auto_resume is not None:
         SCHEDULER.auto_resume = p.auto_resume
@@ -2414,12 +3142,17 @@ async def put_schedule(p: SchedulePayload) -> dict:
             SCHEDULER.task = {}
             SCHEDULER.completed_books.clear()
             SCHEDULER.completed = False
+        if SCHEDULER.manual_stop:  # 替换队列同样是明确的用户操作
+            SCHEDULER.manual_stop = False
+            manual_stop_cleared = True
         SCHEDULER.attempted_window = None
         SCHEDULER.revision += 1
     SCHEDULER.save()
+    if manual_stop_cleared:
+        SCHEDULER.log("手动停止已清除：调度器恢复自动启动与续译")
     SCHEDULER.log("计划已更新: "
                   f"{'启用' if SCHEDULER.enabled else '停用'} "
-                  f"{SCHEDULER.start_hm} → {SCHEDULER.end_hm}")
+                  + _describe_schedule(SCHEDULER.windows, SCHEDULER.weekdays))
     return SCHEDULER.status()
 
 
@@ -2655,7 +3388,10 @@ async def verify_model(p: VerifyModelPayload) -> dict:
                         messages=[{"role": "user", "content": prompt}],
                     )
                 blocks = getattr(result, "content", None) or []
-                text = "".join(getattr(b, "text", "") for b in blocks).strip()
+                # 某些兼容端点会返回 text=None 的内容块（getattr 的默认值对
+                # 显式 None 不生效），直接 join 会抛 TypeError——只取 str 文本
+                text = "".join(b.text for b in blocks
+                               if isinstance(getattr(b, "text", None), str)).strip()
             else:
                 t = create_verify_translator(api_key or "test", lang_name, api_base,
                                              p.translation_profile, src_name)
@@ -2854,16 +3590,6 @@ async def fetch_models(p: FetchModelsPayload) -> dict:
 
 # ---------------- 成品 / 导出 / 版本 ----------------
 
-_BILINGUAL_TAIL = re.compile(r"_bilingual(_temp|_preview)?$")
-_LAYOUT_TAIL = re.compile(r"_layout_[0-9a-f]{12}$")
-
-
-def _strip_layout_tails(stem: str) -> str:
-    while _LAYOUT_TAIL.search(stem):
-        stem = _LAYOUT_TAIL.sub("", stem)
-    return stem
-
-
 def _runs_output_map() -> dict[str, str]:
     """文件名 → 最近一次产出它的 run_id（runs.json 新→旧，先到先得）。"""
     mapping: dict[str, str] = {}
@@ -2880,42 +3606,45 @@ async def outputs() -> list[dict]:
     run_map = _runs_output_map()
     rows = []
     for p in BOOKS_DIR.iterdir():
-        layout = bool(_LAYOUT_TAIL.search(p.stem))
-        classified_stem = _strip_layout_tails(p.stem) if layout else p.stem
-        if p.is_file() and classified_stem.endswith(
-                ("_bilingual", "_bilingual_temp", "_bilingual_preview")):
-            temp = classified_stem.endswith("_bilingual_temp")
-            preview = classified_stem.endswith("_bilingual_preview")
-            src_stem = _BILINGUAL_TAIL.sub("", classified_stem)
-            # 源书显示名：书库里存在的同 stem 源文件优先（epub/txt/srt 任一）；
-            # 源书已删除时按输出扩展名回落。转换产物（如 *_bilingual.pdf）据此归到 epub 源书。
-            src_name, src_ext = None, p.suffix.lower()
-            for ext in SUPPORTED_EXT:
-                cand = BOOKS_DIR / f"{src_stem}.{ext}"
-                if cand.is_file():
-                    src_name, src_ext = cand.name, f".{ext}"
-                    break
-            if src_name is None:
-                src_name = f"{src_stem}{src_ext}"
-            canonical = (not layout and not temp and not preview
-                         and classified_stem.endswith("_bilingual")
-                         and p.suffix.lower() == src_ext)
-            rows.append({"name": p.name, "size": p.stat().st_size,
-                         "mtime": p.stat().st_mtime,
-                         "temp": temp,
-                         "preview": preview,
-                         "layout": layout,
-                         "book": src_name,
-                         "format": p.suffix.lower().lstrip("."),
-                         "canonical": canonical,
-                         "run_id": run_map.get(p.name)})
+        if not p.is_file():
+            continue
+        classified = classify_bilingual_output(p.name)
+        if classified is None:
+            continue
+        edition = str(classified["edition"])
+        locale = classified["locale"]
+        layout = bool(classified["layout"])
+        temp = edition == "temp"
+        preview = edition == "preview"
+        src_stem = str(classified["src_stem"])
+        # 源书显示名：书库里存在的同 stem 源文件优先（epub/txt/srt 任一）；
+        # 源书已删除时按输出扩展名回落。转换产物（如 *_bilingual.pdf）据此归到 epub 源书。
+        src_name, src_ext = None, p.suffix.lower()
+        for ext in SUPPORTED_EXT:
+            cand = BOOKS_DIR / f"{src_stem}.{ext}"
+            if cand.is_file():
+                src_name, src_ext = cand.name, f".{ext}"
+                break
+        if src_name is None:
+            src_name = f"{src_stem}{src_ext}"
+        canonical = (not layout and not temp and not preview and locale is None
+                     and p.suffix.lower() == src_ext)
+        rows.append({"name": p.name, "size": p.stat().st_size,
+                     "mtime": p.stat().st_mtime,
+                     "temp": temp,
+                     "preview": preview,
+                     "layout": layout,
+                     "locale": locale,
+                     "book": src_name,
+                     "format": p.suffix.lower().lstrip("."),
+                     "canonical": canonical,
+                     "run_id": run_map.get(p.name)})
     rows.sort(key=lambda r: -r["mtime"])
     return rows
 
 
 # ---------------- 导出（ebook-convert 转换，绝不改正本） ----------------
-
-EXPORT_FORMATS = ("pdf", "mobi", "azw3", "epub", "txt")
+# EXPORT_FORMATS / KINDLE_EXPORT_FORMATS 定义在模块头（TRANSLATION_OUTPUT_EXT 由其派生）。
 
 
 class ExportPayload(BaseModel):
@@ -2938,8 +3667,9 @@ def _export_fail(error: str, cause: str, status: int = 200,
 
 @app.post("/api/outputs/export")
 async def outputs_export(p: ExportPayload) -> JSONResponse:
-    """把双语正本用 ebook-convert 转出旁支文件（<stem>_bilingual.<fmt>，放书库目录）。
-    绝不修改/删除/覆盖正本；temp/preview 拒绝转换（400）；全程结构化错误。"""
+    """把双语成品用 ebook-convert 转出旁支文件（同名.<fmt>，放书库目录）。
+    绝不修改/删除/覆盖正本；temp 与未排版的 preview 拒绝转换（400）；
+    正本、语言变体及一切排版版本可转换；全程结构化错误。"""
     fmt = (p.format or "").strip().lower().lstrip(".")
     if fmt not in EXPORT_FORMATS:
         return _export_fail(f"导出格式仅支持 {'/'.join(EXPORT_FORMATS)}",
@@ -2947,10 +3677,9 @@ async def outputs_export(p: ExportPayload) -> JSONResponse:
     src = safe_book_path(p.name)
     if not src.is_file():
         return _export_fail("成品文件不存在", "unsupported_conversion", 404)
-    is_layout = bool(_LAYOUT_TAIL.search(src.stem))
-    base_stem = _strip_layout_tails(src.stem) if is_layout else src.stem
-    if not (base_stem.endswith("_bilingual")
-            or (is_layout and base_stem.endswith("_bilingual_preview"))):
+    classified = classify_bilingual_output(src.name)
+    if (classified is None or classified["edition"] == "temp"
+            or (classified["edition"] == "preview" and not classified["layout"])):
         return _export_fail("只支持导出双语正本或排版版本；temp/preview 文件不可转换",
                             "unsupported_conversion", 400)
     src_fmt = src.suffix.lower().lstrip(".")
@@ -2966,44 +3695,88 @@ async def outputs_export(p: ExportPayload) -> JSONResponse:
     exports_dir.mkdir(parents=True, exist_ok=True)
     log_path = exports_dir / f"{src.stem}.{fmt}.log"
     started = time.time()
-    loop = asyncio.get_running_loop()
-    try:
-        # ebook-convert 转换最长可达 120s：放线程池执行，绝不阻塞事件循环
-        # （否则 SSE / 状态查询 / 停止任务 / 定时调度全部冻结）
-        proc = await asyncio.wait_for(
-            loop.run_in_executor(
-                None, lambda: subprocess.run([exe, str(src), str(target)],
-                                             capture_output=True, text=True,
-                                             timeout=120, check=False)),
-            timeout=125)
-    except subprocess.TimeoutExpired:
-        with contextlib.suppress(OSError):
-            target.unlink(missing_ok=True)  # 清理半成品，正本不受影响
-        return _export_fail("转换超时（120s）：请重试或换一个格式", "conversion_failed",
-                            log_hint=str(log_path))
-    except (OSError, asyncio.TimeoutError) as exc:
-        if isinstance(exc, asyncio.TimeoutError):
+    # 局部试译 Kindle 导出：带 Mollibrary 局部试译标记的 EPUB 先构建一份
+    # 仅含选中章节的 Calibre 专用临时输入（完整书/普通 EPUB/其它格式仍直接
+    # 转正本，行为不变）。否则 Calibre 会把 linear="no" 的链接依赖文档拍平
+    # 进 Kindle 线性阅读流，未选章节的原文正文会出现在 AZW3/MOBI 成品里。
+    temp_input: Optional[Path] = None
+    if src_fmt == "epub" and fmt in KINDLE_EXPORT_FORMATS:
+        try:
+            selection = read_partial_selection(src)
+        except Exception as exc:  # noqa: BLE001 - 标记损坏/空选择/坏引用必须
+            # 拦在转换之前，绝不允许 fail-open 回退成整本书进 Kindle
+            LOG.exception("partial marker unreadable name=%s", src.name)
             with contextlib.suppress(OSError):
                 target.unlink(missing_ok=True)
-            return _export_fail("转换超时（120s）：请重试或换一个格式", "conversion_failed",
+            return _export_fail(f"局部试译标记读取失败：{exc}", "conversion_failed",
                                 log_hint=str(log_path))
-        return _export_fail(f"启动 ebook-convert 失败：{exc}", "conversion_failed",
-                            log_hint=str(log_path))
-    output = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+        # selection 只会是 None（无标记 → 原行为）或非空列表；空标记/坏引用
+        # 已在上面结构化失败，这里不存在空列表吞掉的分支
+        if selection is not None:
+            fd, raw_name = tempfile.mkstemp(
+                suffix=".epub",
+                prefix=f"{src.stem}.{fmt}.kindle-input-",
+                dir=exports_dir)
+            os.close(fd)
+            temp_input = Path(raw_name)
+            try:
+                removed = build_partial_kindle_input(src, temp_input)
+                LOG.info("partial kindle input name=%s removed_docs=%d",
+                         src.name, len(removed))
+            except Exception as exc:  # noqa: BLE001
+                with contextlib.suppress(OSError):
+                    temp_input.unlink(missing_ok=True)
+                LOG.exception("partial kindle input failed name=%s", src.name)
+                with contextlib.suppress(OSError):
+                    target.unlink(missing_ok=True)
+                return _export_fail(f"Kindle 转换输入准备失败：{exc}",
+                                    "conversion_failed", log_hint=str(log_path))
+    loop = asyncio.get_running_loop()
     try:
-        log_path.write_text(scrub_url_credentials(output)[-20000:], encoding="utf-8")
-    except OSError:
-        pass
-    if proc.returncode != 0 or not target.is_file():
-        with contextlib.suppress(OSError):
-            target.unlink(missing_ok=True)  # 清理半成品，正本不受影响
-        tail = scrub_url_credentials(output).strip().splitlines()
-        reason = (tail[-1] if tail else "").strip()[:200] or f"exit={proc.returncode}"
-        return _export_fail(f"转换失败：{reason}", "conversion_failed", log_hint=str(log_path))
-    return JSONResponse(status_code=200, content={
-        "ok": True, "name": target.name, "format": fmt,
-        "size": target.stat().st_size,
-        "duration_ms": int((time.time() - started) * 1000)})
+        try:
+            # ebook-convert 转换最长可达 120s：放线程池执行，绝不阻塞事件循环
+            # （否则 SSE / 状态查询 / 停止任务 / 定时调度全部冻结）
+            proc = await asyncio.wait_for(
+                loop.run_in_executor(
+                    None, lambda: subprocess.run(
+                        [exe, str(temp_input or src), str(target)],
+                        capture_output=True, text=True,
+                        timeout=120, check=False)),
+                timeout=125)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                target.unlink(missing_ok=True)  # 清理半成品，正本不受影响
+            return _export_fail("转换超时（120s）：请重试或换一个格式",
+                                "conversion_failed", log_hint=str(log_path))
+        except (OSError, asyncio.TimeoutError) as exc:
+            if isinstance(exc, asyncio.TimeoutError):
+                with contextlib.suppress(OSError):
+                    target.unlink(missing_ok=True)
+                return _export_fail("转换超时（120s）：请重试或换一个格式",
+                                    "conversion_failed", log_hint=str(log_path))
+            return _export_fail(f"启动 ebook-convert 失败：{exc}",
+                                "conversion_failed", log_hint=str(log_path))
+        output = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+        try:
+            log_path.write_text(scrub_url_credentials(output)[-20000:],
+                                encoding="utf-8")
+        except OSError:
+            pass
+        if proc.returncode != 0 or not target.is_file():
+            with contextlib.suppress(OSError):
+                target.unlink(missing_ok=True)  # 清理半成品，正本不受影响
+            tail = scrub_url_credentials(output).strip().splitlines()
+            reason = (tail[-1] if tail else "").strip()[:200] or f"exit={proc.returncode}"
+            return _export_fail(f"转换失败：{reason}", "conversion_failed",
+                                log_hint=str(log_path))
+        return JSONResponse(status_code=200, content={
+            "ok": True, "name": target.name, "format": fmt,
+            "size": target.stat().st_size,
+            "duration_ms": int((time.time() - started) * 1000)})
+    finally:
+        if temp_input is not None:
+            with contextlib.suppress(OSError):
+                temp_input.unlink(missing_ok=True)  # 专用临时输入用完即清
 
 
 @app.post("/api/outputs/layout")
@@ -3012,9 +3785,9 @@ async def outputs_layout(p: LayoutExportPayload) -> JSONResponse:
     src = safe_book_path(p.name)
     if not src.is_file():
         return _export_fail("成品文件不存在", "source_unavailable", 404)
-    source_stem = _strip_layout_tails(src.stem)
-    if src.suffix.lower() != ".epub" or not source_stem.endswith(
-            ("_bilingual", "_bilingual_preview")):
+    classified = classify_bilingual_output(src.name)
+    if (src.suffix.lower() != ".epub" or classified is None
+            or classified["edition"] == "temp"):
         return _export_fail("排版来源必须是书库内双语 EPUB 成品", "source_unavailable", 400)
 
     loop = asyncio.get_running_loop()
@@ -3029,6 +3802,9 @@ async def outputs_layout(p: LayoutExportPayload) -> JSONResponse:
             "unknown_layout": 422,
             "input_validation_failed": 422,
             "validation_failed": 422,
+            "epubcheck_failed": 422,
+            "epubcheck_error": 500,
+            "font_asset_missing": 500,
         }.get(exc.cause, 400)
         return JSONResponse(status_code=status, content={
             "ok": False, "error": str(exc), "cause": exc.cause,
@@ -3157,9 +3933,8 @@ def _cache_inventory() -> dict:
     grand = 0
     for p in BOOKS_DIR.iterdir():
         if not (p.is_file() and p.suffix.lower().lstrip(".") in SUPPORTED_EXT
-                and not p.stem.endswith("_bilingual")
-                and not p.stem.endswith("_bilingual_temp")):
-            continue  # 与 list_books 相同的扩展名过滤
+                and classify_bilingual_output(p.name) is None):
+            continue  # 与 list_books 相同的扩展名与成品过滤（含语言变体/排版版本）
         bin_e = _cache_file_entry(bin_path_for(p))
         terms_e = _cache_file_entry(terms_path_for(p))
         temp = [e for e in (_cache_file_entry(f) for f in
@@ -3222,9 +3997,10 @@ async def download(name: str) -> FileResponse:
 # ---------------- 文档处理子系统（/api/doc/*，纯追加集成）----------------
 
 if doc_router is not None:
-    # ★ 注册位置至关重要：必须在下面 DIST_DIR 块里的 /assets mount 与 SPA catch-all
-    #   （``@app.get("/{full_path:path}``)）之前，否则 /api/doc/* 会被 catch-all 吞掉、
-    #   返回 index.html 而不是 JSON。
+    # ★ 注册位置至关重要：必须在下面全部前端静态路由（新前端 / 根入口 / 旧前端
+    #   register_frontend_legacy——/assets 与 /legacy/assets mount 在其内部——以及
+    #   SPA catch-all ``@app.get("/{full_path:path}``)）之前，否则 /api/doc/* 会被
+    #   catch-all 吞掉、返回 index.html 而不是 JSON。
     app.include_router(doc_router)
 
 # Read-only host metrics and bounded local-model log tail for the system console.
@@ -3251,8 +4027,12 @@ async def _doc_startup() -> None:
 # 新前端入口必须在旧 SPA catch-all 之前注册；其 /assets 与文档路由保持独立。
 register_frontend_next(app, NEXT_DIST_DIR)
 
+# 根入口默认进入新前端；旧界面固定在 /legacy/（其资源挂在 /assets 与 /legacy/assets）。
+register_default_entry(app, NEXT_DIST_DIR, DIST_DIR)
+
 if DIST_DIR.exists():
-    app.mount("/assets", StaticFiles(directory=DIST_DIR / "assets", check_dir=False), name="assets")
+    # 旧前端页面/资源路由同样必须先于旧 SPA catch-all 注册。
+    register_frontend_legacy(app, DIST_DIR)
 
     @app.get("/{full_path:path}")
     async def spa(full_path: str) -> Any:
@@ -3260,10 +4040,6 @@ if DIST_DIR.exists():
         if full_path and str(target).startswith(str(DIST_DIR)) and target.is_file():
             return FileResponse(target)
         return FileResponse(DIST_DIR / "index.html")
-else:
-    @app.get("/")
-    async def root() -> JSONResponse:
-        return JSONResponse({"hint": "前端尚未构建：cd webui/frontend && npm install && npm run build"})
 
 
 if __name__ == "__main__":
@@ -3287,7 +4063,11 @@ if __name__ == "__main__":
         print(f"[network] {_net_warn}")
         LOG.warning("webui network_config %s", _net_warn)
     LOG.info("webui launching http://%s:%s log=%s", HOST, PORT, LOG_FILE)
-    uvicorn.run(app, host=HOST, port=PORT, log_level="warning", log_config={
+    # 长驻 SSE（/api/task/stream 无限 keepalive）会让默认 graceful shutdown 无限
+    # 等待连接关闭、Ctrl-C 后进程永不退出；设上限到点强制取消请求任务。uvicorn
+    # 0.55 超时路径仍会执行 lifespan shutdown（TASK.stop 的子进程检查点流程不变）。
+    uvicorn.run(app, host=HOST, port=PORT, log_level="warning",
+                timeout_graceful_shutdown=5, log_config={
         "version": 1,
         "disable_existing_loggers": False,
         "formatters": {

@@ -8,7 +8,9 @@
     "build": "vite build",
     "preview": "vite preview",
     "typecheck": "vue-tsc --noEmit",
-    "test": "vitest run"
+    "typecheck:e2e": "tsc --noEmit -p tsconfig.e2e.json",
+    "test": "vitest run",
+    "test:e2e": "npm run build && node e2e/run.mjs"
   },
   "dependencies": {
     "@lucide/vue": "^1.87.0",
@@ -27,18 +29,21 @@
     "vue-router": "^4.5.0"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.2",
     "@tailwindcss/vite": "^4.1.4",
     "@types/node": "^26.6.11",
     "@vitejs/plugin-vue": "^5.2.1",
-    "@vue/test-utils": "^2.4.6",
-    "happy-dom": "^15.11.7",
+    "@vue/test-utils": "^2.6.0",
+    "happy-dom": "^21.0.4",
     "tailwindcss": "^4.1.4",
     "typescript": "~5.8.3",
     "vite": "^6.0.7",
-    "vitest": "^3.0.8",
-    "vue-tsc": "^2.2.8"
+    "vitest": "^5.1.2",
+    "vue-tsc": "^3.4.0"
   },
   "overrides": {
-    "@xmldom/xmldom": "0.8.15"
+    "@xmldom/xmldom": "0.8.15",
+    "editorconfig": "^4.0.3",
+    "glob": "^14.0.7"
   }
 }

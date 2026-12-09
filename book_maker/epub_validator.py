@@ -560,7 +560,8 @@ def _inspect_epub_zip(epub_path: Path) -> _ParsedBookInfo:
 def _resolve_internal_link(doc_path: str, href: str) -> tuple[str | None, str]:
     """Return (resolved_zip_path, fragment) for internal links, or (None, '') for external."""
     parsed = urlsplit(href)
-    if parsed.scheme:
+    if parsed.scheme or parsed.netloc:
+        # 协议相对外链（如 //example.invalid/path）scheme 为空但 netloc 非空，同样是外链
         return None, ""
     path_part, fragment = urldefrag(href)
     fragment = unquote(fragment)

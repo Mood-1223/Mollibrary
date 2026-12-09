@@ -357,7 +357,7 @@ onUnmounted(() => {
         <Card v-if="selected">
           <CardHeader>
             <div class="flex flex-wrap items-start justify-between gap-3">
-              <div><CardTitle class="break-words">{{ selected.title || t('documents.untitled') }}</CardTitle><CardDescription class="mt-1">{{ selected.doc_kind || t('documents.notAnalyzed') }} · {{ selected.page_count ?? '—' }} {{ t('documents.pages') }}</CardDescription></div>
+              <div><CardTitle class="wrap-anywhere">{{ selected.title || t('documents.untitled') }}</CardTitle><CardDescription class="mt-1">{{ selected.doc_kind || t('documents.notAnalyzed') }} · {{ selected.page_count ?? '—' }} {{ t('documents.pages') }}</CardDescription></div>
               <Button variant="outline" @click="analyze" :disabled="analyzing || active"><FileSearch class="mr-2 h-4 w-4" />{{ analyzing ? t('documents.analyzing') : t('documents.analyze') }}</Button>
             </div>
           </CardHeader>
@@ -418,7 +418,7 @@ onUnmounted(() => {
             <div><CardTitle>{{ t('documents.logs') }}</CardTitle><CardDescription>{{ status?.msg || statusLabel(status?.state) }}</CardDescription></div>
             <div class="flex gap-1"><Button variant="ghost" size="icon-sm" :aria-label="t('common.copy')" @click="copyLogs"><FileText class="h-4 w-4" /></Button><Button variant="ghost" size="icon-sm" :aria-label="t('common.download')" @click="downloadLogs"><Download class="h-4 w-4" /></Button></div>
           </CardHeader>
-          <CardContent><pre class="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-md bg-ink px-3 py-3 text-xs leading-relaxed text-paper">{{ logs.join('\n') || t('documents.noLogs') }}</pre></CardContent>
+          <CardContent><pre class="max-h-72 overflow-auto whitespace-pre-wrap wrap-anywhere rounded-md bg-ink px-3 py-3 text-xs leading-relaxed text-paper">{{ logs.join('\n') || t('documents.noLogs') }}</pre></CardContent>
         </Card>
 
         <Card v-if="report">

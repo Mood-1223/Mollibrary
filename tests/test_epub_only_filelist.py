@@ -6,10 +6,16 @@
 缺失文档与内部断链。
 
 本文件验证：
-* spine 只含选中章节（保持原顺序），且每个 idref 都能在 manifest 解析；
+* spine 的线性阅读顺序只含选中章节（保持原顺序），且每个 idref 都能在
+  manifest 解析；仅作链接依赖保留的文档以 linear="no" 进入 spine
+  （EPUB 3 要求超链接目标内容文档必须是 spine 成员，EPUBCheck RSC-011）；
 * manifest 与实际保留文档一致（选中章节 + 内部链接依赖 + 重新生成的 nav）；
 * 选中章节内部链接指向的文档（脚注页、相邻章节）被传递闭包保留，链接可用；
-* nav.xhtml / toc.ncx 由裁剪后的 book.toc 重新生成，不再引用被裁掉的章节；
+* nav.xhtml / toc.ncx 由裁剪后的 book.toc 重新生成，不再引用被裁掉的章节，
+  且只列出用户选中的章节——仅作链接依赖保留的文档（脚注页、相邻章节等）
+  留在 manifest/正文/spine(linear="no") 中，但不出现在可见目录
+  （nav/NCX/guide）里，目录第一项可导航且位于 spine 线性部分中
+  （阅读器 epub.js 取首个 TOC 项 display）；
 * 选中章节所需的图片、CSS 与脚注锚点仍存在；
 * 只有选中章节被翻译（FakeModel 调用次数受控）；
 * 产后校验 validate_epub（整书对比按 keep_only_docs 裁剪）通过；
@@ -147,8 +153,8 @@ def build_sample_epub(path, *, toc_style="flat"):
     )
 
     if toc_style == "nested":
-        # "Part One" 指向会被裁掉的 c1，但其子条目（c2/notes）在选中 c2 时
-        # 仍被保留——验证 Section 头被裁时子条目被提升、nav 不残留死标题
+        # "Part One" 指向会被裁掉的 c1：选中 c2 时其选中子条目 c2 被提升到
+        # 顶层、nav 不残留死标题；notes 仅作链接依赖保留在书中，不进可见目录
         book.toc = [
             (
                 epub.Section("Part One", "text/c1.xhtml"),
@@ -201,6 +207,19 @@ def opf_manifest_and_spine(zf, opf_name="EPUB/content.opf"):
         if etree.QName(el).localname == "itemref":
             spine.append(el.get("idref"))
     return manifest, spine
+
+
+def opf_spine_linear(zf, opf_name="EPUB/content.opf"):
+    """返回 [(idref, linear)]，linear 缺省按规范视为 yes。"""
+    root = etree.fromstring(
+        zip_read(zf, opf_name),
+        parser=etree.XMLParser(resolve_entities=False, no_network=True),
+    )
+    return [
+        (el.get("idref"), el.get("linear", "yes"))
+        for el in root.iter()
+        if etree.QName(el).localname == "itemref"
+    ]
 
 
 def all_xhtml_names(zf):
@@ -265,25 +284,34 @@ def test_only_filelist_structure_consistent_and_links_kept(tmp_path):
         assert "EPUB/style/book.css" in names
         assert "EPUB/style/bilingual.css" in names
 
-        # manifest 与 spine 一致：每个 spine idref 都能解析，且只指向选中章节
+        # manifest 与 spine 一致：每个 spine idref 都能解析；线性阅读顺序
+        # 只含选中章节，依赖文档（c3/notes）以 linear="no" 成为 spine 成员
+        # （EPUB 3 要求超链接目标必须是 spine item，EPUBCheck RSC-011）
         manifest, spine = opf_manifest_and_spine(zf)
         assert spine, "spine 不应为空"
         for idref in spine:
             assert idref in manifest, f"spine 引用了 manifest 缺失的 id {idref!r}"
-        assert {manifest[i] for i in spine} == {"text/c2.xhtml"}
+        spine_linear = opf_spine_linear(zf)
+        assert {manifest[i] for i, lin in spine_linear if lin == "yes"} == {
+            "text/c2.xhtml"
+        }
+        assert {manifest[i] for i, lin in spine_linear if lin == "no"} == {
+            "text/c3.xhtml",
+            "text/notes.xhtml",
+        }
 
-        # nav.xhtml 不再引用被裁掉的章节，其余链接全部可解析
+        # nav.xhtml 只暴露选中章节：c3/notes 仅作链接依赖留在包内，
+        # 不进可见目录（目录第一项必须是 spine 中的 c2）
         hrefs = nav_hrefs(zf)
-        assert all("text/c1.xhtml" not in (h or "") for h in hrefs)
+        assert hrefs == ["text/c2.xhtml"]
         targets = {
             "EPUB/" + h.split("#")[0] for h in hrefs if h and not h.startswith("#")
         }
         assert targets <= names
 
-        # toc.ncx 同样不再引用 c1，content src 全部存在
+        # toc.ncx 同样只列 c2，content src 全部存在
         srcs = ncx_content_srcs(zf)
-        assert srcs, "NCX navMap 不应为空"
-        assert all("text/c1.xhtml" not in (s or "") for s in srcs)
+        assert srcs == ["text/c2.xhtml"]
         assert {"EPUB/" + s.split("#")[0] for s in srcs} <= names
 
         # c2 的脚注引用与锚点仍可用；相邻章节链接保留
@@ -300,6 +328,38 @@ def test_only_filelist_structure_consistent_and_links_kept(tmp_path):
 
     # 只有选中章节被翻译（c2 共 3 个段落）
     assert loader.translate_model.calls == 3
+
+
+def test_only_filelist_does_not_duplicate_existing_bilingual_css(tmp_path):
+    """Repackaging a bilingual EPUB keeps its existing CSS as one ZIP item."""
+    src = build_sample_epub(tmp_path / "sample.epub")
+    loader = make_loader(src, "text/c2.xhtml")
+    loader.origin_book.add_item(
+        epub.EpubItem(
+            uid="existing-bilingual-css",
+            file_name="style/bilingual.css",
+            media_type="text/css",
+            content=b"/* existing bilingual stylesheet */",
+        )
+    )
+
+    loader.make_bilingual_book()
+    output = tmp_path / "sample_bilingual.epub"
+
+    with zipfile.ZipFile(str(output)) as zf:
+        names = zf.namelist()
+        assert names.count("EPUB/style/bilingual.css") == 1
+        opf = next(n for n in names if n.endswith(".opf"))
+        root = etree.fromstring(
+            zip_read(zf, opf),
+            parser=etree.XMLParser(resolve_entities=False, no_network=True),
+        )
+        css_items = [
+            el for el in root.iter()
+            if etree.QName(el).localname == "item"
+            and el.get("href") == "style/bilingual.css"
+        ]
+        assert len(css_items) == 1
 
 
 def test_only_filelist_only_selected_chapter_translated(tmp_path):
@@ -336,14 +396,23 @@ def test_only_filelist_closure_keeps_transitive_dependencies(tmp_path):
     output = tmp_path / "sample_bilingual.epub"
     with zipfile.ZipFile(str(output)) as zf:
         manifest, spine = opf_manifest_and_spine(zf)
-        assert {manifest[i] for i in spine} == {"text/c1.xhtml"}
+        spine_linear = opf_spine_linear(zf)
+        assert {manifest[i] for i, lin in spine_linear if lin == "yes"} == {
+            "text/c1.xhtml"
+        }
+        assert {manifest[i] for i, lin in spine_linear if lin == "no"} == {
+            "text/c2.xhtml",
+            "text/c3.xhtml",
+            "text/notes.xhtml",
+        }
         # c1 译文写入，其余文档保持原文
         assert b"ZH:" in zip_read(zf, "EPUB/text/c1.xhtml")
         assert b"ZH:" not in zip_read(zf, "EPUB/text/c3.xhtml")
 
 
 # ---------------------------------------------------------------------------
-# 3) toc 层级：Section 自身被裁但子条目保留时提升子级，nav 无断链
+# 3) toc 层级：Section 自身被裁但仍有选中子条目时提升子级，nav 无断链；
+#    仅依赖保留的子条目（notes）不进可见目录但文档保留
 # ---------------------------------------------------------------------------
 
 def test_only_filelist_toc_section_flattened_when_head_cropped(tmp_path):
@@ -358,7 +427,12 @@ def test_only_filelist_toc_section_flattened_when_head_cropped(tmp_path):
         assert all("text/c1.xhtml" not in (h or "") for h in hrefs)
         joined = " ".join(h or "" for h in hrefs)
         assert "text/c2.xhtml" in joined
-        assert "text/notes.xhtml" in joined
+        # notes 仅作链接依赖保留：文档仍在包内，但不再出现在可见目录
+        assert "text/notes.xhtml" not in joined
+        assert "EPUB/text/notes.xhtml" in zf.namelist()
+        assert ncx_content_srcs(zf) == ["text/c2.xhtml"]
+        # 被 Section 头裁掉后存活的选中子条目被提升，目录只暴露 c2
+        assert hrefs == ["text/c2.xhtml"]
         nav_text = BeautifulSoup(
             zip_read(zf, "EPUB/nav.xhtml"), "html.parser"
         ).get_text()
@@ -446,3 +520,62 @@ def test_only_filelist_output_passes_validation_with_keep_set(tmp_path):
     full_report = validate_epub(output, source_epub_path=src)
     assert not full_report.ok
     assert any(i.code == "MISSING_DOCUMENT" for i in full_report.issues)
+
+
+# ---------------------------------------------------------------------------
+# 6) 目录暴露缺陷回归：c2 链到未选中 c3 与脚注页，依赖文档只在 manifest，
+#    nav/NCX 只暴露选中章节且第一项在 spine 中（epub.js 取首项 display）
+# ---------------------------------------------------------------------------
+
+def test_only_filelist_toc_exposes_only_selected_spine_chapter(tmp_path):
+    """真实缺陷回归：仅作链接依赖保留的文档不得进入用户可见目录。
+
+    产物曾把依赖闭包文档（相邻章节、Contents/Preface 等被选中章节内部
+    链接引用的页面）保留在 nav/NCX 中，阅读器从目录第一项进入 spine 之外
+    的页面导致整本书无法打开。现在：依赖文档继续留在 manifest/正文保证
+    链接可达，但可见目录只列用户明确选择的章节。
+    """
+    src = build_sample_epub(tmp_path / "sample.epub")
+    loader = make_loader(src, "text/c2.xhtml")
+    loader.make_bilingual_book()
+    output = tmp_path / "sample_bilingual.epub"
+
+    assert loader.last_validation_report.ok, loader.last_validation_report.summary()
+
+    with zipfile.ZipFile(str(output)) as zf:
+        names = set(zf.namelist())
+        manifest, spine = opf_manifest_and_spine(zf)
+
+        # spine 线性部分只有选中的 c2；依赖文档是 linear="no" 成员
+        spine_linear = opf_spine_linear(zf)
+        assert [i for i, lin in spine_linear if lin == "yes"] == ["c2"]
+        assert {i for i, lin in spine_linear if lin == "no"} == {"c3", "notes"}
+
+        # nav/NCX 只暴露 c2：依赖文档（c3/notes）绝不进入可见目录
+        hrefs = nav_hrefs(zf)
+        srcs = ncx_content_srcs(zf)
+        assert hrefs == ["text/c2.xhtml"]
+        assert srcs == ["text/c2.xhtml"]
+        for entry in hrefs + srcs:
+            assert "text/c1.xhtml" not in (entry or "")
+            assert "text/c3.xhtml" not in (entry or "")
+            assert "text/notes.xhtml" not in (entry or "")
+
+        # 目录第一项可导航且在 spine 中（epub.js 从首项 display 打开全书）
+        first_target = "EPUB/" + hrefs[0].split("#")[0]
+        assert first_target in names
+        assert manifest.get(spine[0]) == hrefs[0].split("#")[0] == srcs[0]
+
+        # 依赖文档仍在 manifest 与包内，c2 内部链接保持可达
+        assert {"text/c3.xhtml", "text/notes.xhtml"} <= set(manifest.values())
+        assert "EPUB/text/c3.xhtml" in names
+        assert "EPUB/text/notes.xhtml" in names
+        c2_soup = BeautifulSoup(zip_read(zf, "EPUB/text/c2.xhtml"), "html.parser")
+        resolved = {
+            posixpath.normpath(
+                posixpath.join("text", (a["href"] or "").split("#")[0])
+            )
+            for a in c2_soup.find_all("a", href=True)
+            if (a.get("href") or "").split("#")[0]
+        }
+        assert {"text/c3.xhtml", "text/notes.xhtml"} <= resolved

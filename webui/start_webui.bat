@@ -9,6 +9,19 @@ title Mollibrary WebUI
 cd /d "%~dp0.."
 set "PYTHONIOENCODING=utf-8"
 
+REM Optional: discover the project-local portable EPUBCheck runtime
+REM (webui\.llm-cache\epubcheck-runtime). Discovery only - never downloads
+REM or installs anything; missing files leave the environment untouched.
+set "EPUBCHECK_RT=%CD%\webui\.llm-cache\epubcheck-runtime"
+if exist "%EPUBCHECK_RT%\java\bin\java.exe" (
+    where java >nul 2>nul
+    if errorlevel 1 (
+        set "PATH=%EPUBCHECK_RT%\java\bin;%PATH%"
+        if not defined JAVA_HOME set "JAVA_HOME=%EPUBCHECK_RT%\java"
+    )
+)
+if not defined BBM_EPUBCHECK_JAR if exist "%EPUBCHECK_RT%\epubcheck-5.4.0\epubcheck.jar" set "BBM_EPUBCHECK_JAR=%EPUBCHECK_RT%\epubcheck-5.4.0\epubcheck.jar"
+
 set "BOOT="
 
 REM Prefer the py launcher (only present with a real Python install)

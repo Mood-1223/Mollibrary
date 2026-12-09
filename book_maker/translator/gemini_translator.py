@@ -116,7 +116,9 @@ class Gemini(Base):
         while attempt_count < max_attempts:
             try:
                 self.convo.send_message(
-                    self.prompt.format(text=text, language=self.language)
+                    self.apply_target_language_directive(
+                        self.prompt.format(text=text, language=self.language)
+                    )
                 )
                 t_text = self.convo.last.text.strip()
                 break

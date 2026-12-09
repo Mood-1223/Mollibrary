@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { BookOpen, RotateCcw, Save, Trash2 } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { api, type OutputRow } from '../api'
+import { isLayoutSourceOutput } from '../lib/bilingual-outputs'
 import EpubReaderPanel from '../components/EpubReaderPanel.vue'
 import {
   cloneLayoutSettings,
@@ -16,8 +18,13 @@ import {
   type LayoutPreset,
   type LayoutSettings,
 } from '../lib/layout-presets'
+import { cssFontStack, ensureAppFontFace, formatFontBytes, NOTO_FONT_ASSETS } from '../lib/noto-fonts'
 
 const { t } = useI18n()
+const route = useRoute()
+const router = useRouter()
+// `?source=` 只在首次加载生效；导出产生的排版版仍以导出结果为准。
+let sourceQueryApplied = false
 const presets = ref<LayoutPreset[]>(loadLayoutPresets())
 const selectedId = ref(ORIGINAL_DEFAULT_ID)
 const draft = reactive<LayoutSettings>(cloneLayoutSettings(presets.value[0]!.settings))
@@ -28,9 +35,13 @@ const selectedSourceName = ref('')
 const exportingLayout = ref(false)
 const readerKey = ref(0)
 
-const layoutSources = computed(() => sourceOutputs.value.filter((output) =>
-  output.format.toLowerCase() === 'epub' && !output.temp
-  && (output.canonical || output.preview || output.layout)))
+const layoutSources = computed(() => sourceOutputs.value.filter(isLayoutSourceOutput))
+
+// `?source=` 指向合法成品时，把它同时作为阅读器首次打开的文件。
+const readerInitialName = computed(() => {
+  const requested = typeof route.query.source === 'string' ? route.query.source : ''
+  return layoutSources.value.some((output) => output.name === requested) ? requested : undefined
+})
 
 const selectedPreset = computed(() => presets.value.find((preset) => preset.id === selectedId.value)
   ?? presets.value[0]!)
@@ -47,6 +58,10 @@ const previewBlocks = computed(() => {
     ? [{ side: 'source' as const, text: pair.source }, { side: 'translation' as const, text: pair.translation }]
     : [{ side: 'translation' as const, text: pair.translation }, { side: 'source' as const, text: pair.source }])
 })
+const embeddedFontCandidates = computed(() => {
+  const values = new Set([draft.source.fontFamily, draft.translation.fontFamily])
+  return NOTO_FONT_ASSETS.filter((asset) => values.has(asset.value))
+})
 
 function choosePreset(): void {
   Object.assign(draft, cloneLayoutSettings(selectedPreset.value.settings))
@@ -57,7 +72,13 @@ watch(selectedId, choosePreset)
 async function loadLayoutSources(): Promise<void> {
   try {
     sourceOutputs.value = await api.outputs()
-    if (!layoutSources.value.some((output) => output.name === selectedSourceName.value)) {
+    const requested = !sourceQueryApplied && typeof route.query.source === 'string'
+      ? route.query.source
+      : ''
+    sourceQueryApplied = true
+    if (requested && layoutSources.value.some((output) => output.name === requested)) {
+      selectedSourceName.value = requested
+    } else if (!layoutSources.value.some((output) => output.name === selectedSourceName.value)) {
       selectedSourceName.value = layoutSources.value[0]?.name ?? ''
     }
   } catch {
@@ -66,12 +87,19 @@ async function loadLayoutSources(): Promise<void> {
   }
 }
 
-onMounted(loadLayoutSources)
+onMounted(() => {
+  ensureAppFontFace()
+  void loadLayoutSources()
+})
 
 function sourceLabel(output: OutputRow): string {
   const kind = output.layout
     ? t('layout.readerLayout')
-    : output.preview ? t('layout.readerTrial') : t('layout.readerFinal')
+    : output.preview
+      ? t('layout.readerTrial')
+      : output.locale
+        ? t('layout.readerLocale', { locale: output.locale })
+        : t('layout.readerFinal')
   return `${output.book} · ${kind}`
 }
 
@@ -84,8 +112,19 @@ async function exportLayout(): Promise<void> {
       notice.value = `${t('layout.exportFailed')}${result.error ? `: ${result.error}` : ''}`
       return
     }
-    notice.value = t('layout.exportSuccess', { name: result.name })
+    const base = result.epubcheck?.checked && result.epubcheck.ok
+      ? t('layout.exportSuccessEpubcheck', { name: result.name, version: result.epubcheck.version ?? '' })
+      : t('layout.exportSuccessInternalOnly', { name: result.name })
+    const fonts = result.embedded_fonts?.length
+      ? ' ' + t('layout.exportFontsEmbedded', {
+          names: result.embedded_fonts.map((font) => font.family).join(', '),
+          size: formatFontBytes(result.embedded_fonts_size ?? 0),
+        })
+      : ''
+    notice.value = base + fonts
     selectedSourceName.value = result.name
+    // 清掉入口查询参数，避免 remount 的阅读器被旧 ?source= 拉回原文件。
+    if (route.query.source) void router.replace({ query: {} })
     await loadLayoutSources()
     selectedSourceName.value = result.name
     readerKey.value += 1
@@ -97,10 +136,7 @@ async function exportLayout(): Promise<void> {
 }
 
 function fontFamily(side: 'source' | 'translation'): string {
-  const family = draft[side].fontFamily
-  if (family === 'serif') return 'Georgia, "Times New Roman", serif'
-  if (family === 'sans') return 'Arial, Helvetica, sans-serif'
-  return 'inherit'
+  return cssFontStack(draft[side].fontFamily)
 }
 
 function textStyle(side: 'source' | 'translation'): Record<string, string | number> {
@@ -206,6 +242,8 @@ function resetDraft(): void {
                   <option value="original">{{ t('layout.fontOriginal') }}</option>
                   <option value="serif">{{ t('layout.fontSerif') }}</option>
                   <option value="sans">{{ t('layout.fontSans') }}</option>
+                  <option value="noto-sans-sc">{{ t('layout.fontNotoSans') }}</option>
+                  <option value="noto-serif-sc">{{ t('layout.fontNotoSerif') }}</option>
                 </select>
               </label>
               <label class="block space-y-1 text-sm text-ink">
@@ -299,12 +337,23 @@ function resetDraft(): void {
             </option>
           </select>
         </label>
-        <Button type="button" :disabled="!selectedSourceName || exportingLayout" @click="void exportLayout">
+        <div class="flex min-w-64 flex-1 flex-col gap-1.5">
+          <label class="inline-flex items-center gap-2 text-sm text-ink">
+            <input v-model="draft.embedFonts" type="checkbox" class="accent-pine" />{{ t('layout.embedFonts') }}
+          </label>
+          <p class="text-xs text-ink-soft">{{ t('layout.embedFontsHint') }}</p>
+          <ul v-if="draft.embedFonts && embeddedFontCandidates.length" class="space-y-0.5 text-xs text-ink-soft">
+            <li v-for="asset in embeddedFontCandidates" :key="asset.value">
+              {{ asset.family }} · {{ formatFontBytes(asset.bytes) }}
+            </li>
+          </ul>
+        </div>
+        <Button type="button" :disabled="!selectedSourceName || exportingLayout" @click="void exportLayout()">
           {{ exportingLayout ? t('layout.exportingLayout') : t('layout.exportLayout') }}
         </Button>
       </CardContent>
     </Card>
 
-    <EpubReaderPanel :key="readerKey" :settings="draft" />
+    <EpubReaderPanel :key="readerKey" :settings="draft" :presets="presets" :initial-name="readerInitialName" />
   </div>
 </template>

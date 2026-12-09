@@ -16,7 +16,10 @@ from urllib.parse import unquote, urlsplit
 from ebooklib import ITEM_DOCUMENT, epub
 from lxml import etree
 
+from book_maker import epubcheck
+from book_maker.bilingual_outputs import classify_bilingual_output, strip_layout_tails
 from book_maker.epub_validator import EpubValidationReport, validate_epub
+from book_maker.epubcheck import EpubcheckFailure
 from book_maker.loader.epub_loader import (
     BILINGUAL_CSS_FILE_NAME,
     BILINGUAL_SOURCE_CLASS,
@@ -28,13 +31,32 @@ from book_maker.loader.epub_loader import (
 _CSS_START = "/* mollibrary-layout:start */"
 _CSS_END = "/* mollibrary-layout:end */"
 _CSS_BLOCK_RE = re.compile(re.escape(_CSS_START) + r".*?" + re.escape(_CSS_END), re.S)
-_LAYOUT_TAIL = re.compile(r"_layout_[0-9a-f]{12}$")
 
-
-def _strip_layout_tails(stem: str) -> str:
-    while _LAYOUT_TAIL.search(stem):
-        stem = _LAYOUT_TAIL.sub("", stem)
-    return stem
+# 内置可再分发 Noto CJK 字体（完整静态 OpenType Collection，未做子集化/转格式）。
+# bundled_path 相对仓库根（webui/frontend-next/public/fonts/）；浏览器/阅读器通过
+# URL 片段标识符（PostScript 名）选择 TTC 内的 SC 面，不支持片段选择的老引擎会
+# 退回集合首个字面（JP）或通用回退，见 docs/PROGRESS.md 的兼容性说明。
+FONT_ASSET_DIR = Path(__file__).resolve().parents[1] / "webui" / "frontend-next" / "public" / "fonts"
+NOTO_FONTS: dict[str, dict[str, str]] = {
+    "noto-sans-sc": {
+        "family": "Noto Sans CJK SC",
+        "postscript": "NotoSansCJKsc-Regular",
+        "bundled_file": "NotoSansCJK-Regular.ttc",
+        "book_path": "fonts/NotoSansCJK-Regular.ttc",
+        "media_type": "font/collection",
+    },
+    "noto-serif-sc": {
+        "family": "Noto Serif CJK SC",
+        "postscript": "NotoSerifCJKsc-Regular",
+        "bundled_file": "NotoSerifCJK-Regular.ttc",
+        "book_path": "fonts/NotoSerifCJK-Regular.ttc",
+        "media_type": "font/collection",
+    },
+}
+_FONT_FAMILIES = frozenset({"original", "serif", "sans", *NOTO_FONTS})
+_STALE_FONT_ITEM_RE = re.compile(
+    r"^fonts/Noto(?:Sans|Serif)CJK-Regular(?:-[0-9]+)?\.ttc$")
+_FONT_ITEM_ID_RE = re.compile(r"mollibrary-font(?:-\d+)?")
 
 
 class LayoutExportError(ValueError):
@@ -85,7 +107,7 @@ def normalize_layout_settings(settings: dict[str, Any]) -> dict[str, Any]:
         font = raw.get("fontFamily")
         alignment = raw.get("alignment")
         weight = raw.get("fontWeight")
-        if not isinstance(font, str) or font not in {"original", "serif", "sans"}:
+        if not isinstance(font, str) or font not in _FONT_FAMILIES:
             raise LayoutExportError(f"Invalid {side} font family", cause="invalid_layout")
         if not isinstance(alignment, str) or alignment not in {"left", "justify"}:
             raise LayoutExportError(f"Invalid {side} alignment", cause="invalid_layout")
@@ -109,20 +131,39 @@ def normalize_layout_settings(settings: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(order, str) or order not in {
             "source-first", "translation-first", "source-only", "translation-only"}:
         raise LayoutExportError("Invalid reading order", cause="invalid_layout")
+    embed_fonts = settings.get("embedFonts", False)
+    if not isinstance(embed_fonts, bool):
+        raise LayoutExportError("Invalid embedFonts setting", cause="invalid_layout")
     normalized["pageMargin"] = _integer(settings.get("pageMargin"), "pageMargin", 16, 80)
     normalized["readingOrder"] = order
+    normalized["embedFonts"] = embed_fonts
     return normalized
 
 
 def _font_family(value: str) -> str:
+    if value in NOTO_FONTS:
+        return f'"{NOTO_FONTS[value]["family"]}", {"serif" if value == "noto-serif-sc" else "sans-serif"}'
     return {"original": "inherit", "serif": "serif", "sans": "sans-serif"}[value]
 
 
-def build_layout_css(settings: dict[str, Any]) -> str:
+def build_layout_css(settings: dict[str, Any],
+                     font_references: dict[str, str] | None = None) -> str:
     settings = normalize_layout_settings(settings)
     rules: list[str] = [
         f"body {{ margin: {settings['pageMargin']}px !important; }}",
     ]
+    for value in dict.fromkeys(settings[side]["fontFamily"]
+                               for side in ("source", "translation")):
+        asset = NOTO_FONTS.get(value)
+        if not asset or not settings["embedFonts"]:
+            continue
+        in_book = (font_references or {}).get(value, asset["book_path"])
+        rules.append(
+            "@font-face {\n"
+            f"  font-family: \"{asset['family']}\";\n"
+            f"  src: url(\"../{in_book}#{asset['postscript']}\") format(\"collection\");\n"
+            "}"
+        )
     for side, class_name in (
         ("source", BILINGUAL_SOURCE_CLASS),
         ("translation", BILINGUAL_TRANSLATION_CLASS),
@@ -160,6 +201,15 @@ def _class_has(element: etree._Element, class_name: str) -> bool:
 
 
 def _reorder_document(root: etree._Element, order: str, file_name: str) -> int:
+    mixed = [node for node in root.iter()
+             if _class_has(node, BILINGUAL_SOURCE_CLASS)
+             and _class_has(node, BILINGUAL_TRANSLATION_CLASS)]
+    if mixed:
+        # 同一节点身兼源文与译文会被配对逻辑误当成另一侧，必须在配对前拒绝。
+        raise LayoutExportError(
+            f"A bilingual block in {file_name} is both source and translation",
+            cause="unknown_layout",
+        )
     sources = [node for node in root.iter() if _class_has(node, BILINGUAL_SOURCE_CLASS)]
     translations = [node for node in root.iter() if _class_has(node, BILINGUAL_TRANSLATION_CLASS)]
     if len(sources) != len(translations):
@@ -281,7 +331,8 @@ def _css_item(book):
     return item
 
 
-def _layout_css_content(existing: bytes, settings: dict[str, Any]) -> bytes:
+def _layout_css_content(existing: bytes, settings: dict[str, Any],
+                        font_references: dict[str, str] | None = None) -> bytes:
     try:
         text = existing.decode("utf-8") if existing else ""
     except UnicodeDecodeError as exc:
@@ -289,8 +340,108 @@ def _layout_css_content(existing: bytes, settings: dict[str, Any]) -> bytes:
     if text.count(_CSS_START) != text.count(_CSS_END):
         raise LayoutExportError("The existing layout override is incomplete", cause="unknown_layout")
     text = _CSS_BLOCK_RE.sub("", text).rstrip()
-    block = build_layout_css(settings)
+    block = build_layout_css(settings, font_references)
     return ((text + "\n\n" if text else "") + block + "\n").encode("utf-8")
+
+
+def _bundled_font_path(asset: dict[str, str]) -> Path:
+    path = FONT_ASSET_DIR / asset["bundled_file"]
+    if not path.is_file():
+        raise LayoutExportError(
+            f"Bundled font asset is missing: {asset['bundled_file']}",
+            cause="font_asset_missing")
+    return path
+
+
+def _asset_font_path_re(asset: dict[str, str]) -> re.Pattern[str]:
+    stem, _, extension = asset["book_path"].rpartition(".")
+    return re.compile(rf"^{re.escape(stem)}(?:-[0-9]+)?\.{re.escape(extension)}$")
+
+
+def _own_embedded_font_item(book, asset: dict[str, str], content: bytes):
+    """识别此前由 Mollibrary 嵌入的同一字体：ID、路径、媒体类型与字节须全部吻合。"""
+    path_re = _asset_font_path_re(asset)
+    for entry in book.get_items():
+        if not path_re.match(str(getattr(entry, "file_name", "") or "")):
+            continue
+        if getattr(entry, "media_type", "") != asset["media_type"]:
+            continue
+        if not _FONT_ITEM_ID_RE.fullmatch(str(getattr(entry, "id", "") or "")):
+            continue
+        item_content = entry.get_content()
+        if isinstance(item_content, bytes) and item_content == content:
+            return entry
+    return None
+
+
+def _add_embedded_font(book, value: str) -> str:
+    """Copy the bundled font into the book byte-for-byte; return the in-book path."""
+    asset = NOTO_FONTS[value]
+    font_path = _bundled_font_path(asset)
+    content = font_path.read_bytes()
+    matches = [entry for entry in book.get_items()
+               if getattr(entry, "file_name", None) == asset["book_path"]]
+    if matches:
+        item = matches[0]
+        if (getattr(item, "media_type", "") == asset["media_type"]
+                and item.get_content() == content):
+            return asset["book_path"]
+        # Canonical path被不同类型或不同字节内容占用时改用编号旁路名，保留原资源。
+    own = _own_embedded_font_item(book, asset, content)
+    if own is not None:
+        return str(getattr(own, "file_name"))
+    used_names = {str(getattr(entry, "file_name", "") or "") for entry in book.get_items()}
+    used_ids = {getattr(entry, "id", "") for entry in book.get_items()}
+    book_path = asset["book_path"]
+    suffix = 1
+    while book_path in used_names:
+        suffix += 1
+        book_path = asset["book_path"].replace(".ttc", f"-{suffix}.ttc")
+    uid = "mollibrary-font"
+    while uid in used_ids:
+        suffix += 1
+        uid = f"mollibrary-font-{suffix}"
+    item = epub.EpubItem(
+        uid=uid,
+        file_name=book_path,
+        media_type=asset["media_type"],
+        content=content,
+    )
+    book.add_item(item)
+    return book_path
+
+
+def _remove_stale_embedded_fonts(book, keep_contents: set[bytes] | None = None) -> int:
+    """Drop embedded bundled fonts (exact byte match) that are not in keep_contents."""
+    candidates = [
+        entry for entry in book.get_items()
+        if _STALE_FONT_ITEM_RE.match(str(getattr(entry, "file_name", "") or ""))
+        and getattr(entry, "media_type", "") == "font/collection"
+        and _FONT_ITEM_ID_RE.fullmatch(str(getattr(entry, "id", "") or ""))
+    ]
+    if not candidates:
+        return 0
+    bundled = {path.read_bytes() for path in
+               (_bundled_font_path(asset) for asset in NOTO_FONTS.values())}
+    keep = keep_contents or set()
+    stale = []
+    for entry in candidates:
+        content = entry.get_content()
+        if isinstance(content, bytes) and content in bundled and content not in keep:
+            stale.append(entry)
+    for entry in stale:
+        book.items.remove(entry)
+    return len(stale)
+
+
+def _embedded_font_payload(value: str, in_book: str) -> dict[str, Any]:
+    asset = NOTO_FONTS[value]
+    return {
+        "family": asset["family"],
+        "file_name": in_book,
+        "size": _bundled_font_path(asset).stat().st_size,
+        "media_type": asset["media_type"],
+    }
 
 
 def _issue_payload(report: EpubValidationReport) -> list[dict[str, str]]:
@@ -306,12 +457,12 @@ def export_layout_epub(source_path: str | Path, books_dir: str | Path,
     """Create and validate a sibling EPUB; never mutate the selected input."""
     source = Path(source_path).resolve()
     root = Path(books_dir).resolve()
-    base_stem = _strip_layout_tails(source.stem)
+    classified = classify_bilingual_output(source.name)
     if (not source.is_relative_to(root) or not source.is_file()
             or source.suffix.lower() != ".epub"
-            or not (base_stem.endswith("_bilingual")
-                    or base_stem.endswith("_bilingual_preview"))):
+            or classified is None or classified["edition"] == "temp"):
         raise LayoutExportError("The selected EPUB is unavailable", cause="source_unavailable")
+    base_stem = strip_layout_tails(source.stem)
     normalized = normalize_layout_settings(settings)
     source_hash = _sha256(source)
 
@@ -328,12 +479,41 @@ def export_layout_epub(source_path: str | Path, books_dir: str | Path,
         raise LayoutExportError("The selected EPUB could not be read", cause="source_unavailable") from exc
 
     css_item = _css_item(book)
-    css_item.content = _layout_css_content(css_item.get_content() or b"", normalized)
+    font_references: dict[str, str] = {}
+    embedded_fonts: list[dict[str, Any]] = []
+    selected_fonts = [value for value in dict.fromkeys(
+        normalized[side]["fontFamily"] for side in ("source", "translation"))
+        if value in NOTO_FONTS]
+    if normalized["embedFonts"]:
+        keep = {_bundled_font_path(NOTO_FONTS[value]).read_bytes()
+                for value in selected_fonts}
+        _remove_stale_embedded_fonts(book, keep)
+        for value in selected_fonts:
+            font_references[value] = _add_embedded_font(book, value)
+    else:
+        _remove_stale_embedded_fonts(book)
+    css_item.content = _layout_css_content(
+        css_item.get_content() or b"", normalized, font_references)
+    embedded_fonts = [_embedded_font_payload(value, in_book)
+                      for value, in_book in font_references.items()]
     pair_count = 0
     moved_count = 0
     for item in book.get_items_of_type(ITEM_DOCUMENT):
         file_name = str(getattr(item, "file_name", "") or "")
-        content = item.get_content()
+        # EpubHtml.get_content() rebuilds a fresh document from its parsed BODY
+        # and drops source HEAD markup that EbookLib does not model (for
+        # example Project Gutenberg's <link rel="icon" id="...">).  Preserve
+        # the original XHTML bytes when editing a layout so IDs, metadata and
+        # publisher links survive a zero-translation export.
+        content = getattr(item, "content", None)
+        if isinstance(content, str):
+            content = content.encode("utf-8")
+        elif isinstance(content, bytearray):
+            content = bytes(content)
+        if not content:
+            content = item.get_content()
+            if isinstance(content, str):
+                content = content.encode("utf-8")
         if not file_name or not content:
             continue
         tree = _document_tree(content, file_name)
@@ -377,6 +557,14 @@ def export_layout_epub(source_path: str | Path, books_dir: str | Path,
                 "The generated EPUB failed structural validation",
                 cause="validation_failed", issues=_issue_payload(report),
             )
+        try:
+            external = epubcheck.check_file(
+                temp_path, timeout=epubcheck.EPUBCHECK_TIMEOUT_SECONDS)
+        except EpubcheckFailure as exc:
+            # 外部校验失败/超时：转成用户可读错误，由下方统一清理临时文件，
+            # 绝不发布或覆盖任何 EPUB；来源保持不变。
+            raise LayoutExportError(
+                str(exc), cause=exc.reason, issues=exc.issues) from exc
         if _sha256(source) != source_hash:
             raise LayoutExportError("The source EPUB changed during export", cause="source_changed")
         try:
@@ -413,4 +601,7 @@ def export_layout_epub(source_path: str | Path, books_dir: str | Path,
         },
         "bilingual_pairs": pair_count,
         "reordered_pairs": moved_count,
+        "embedded_fonts": embedded_fonts,
+        "embedded_fonts_size": sum(entry["size"] for entry in embedded_fonts),
+        "epubcheck": external,
     }

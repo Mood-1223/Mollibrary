@@ -320,6 +320,24 @@ def test_task_start_real_start_persists_last_task_and_temp_config(cloud_env, mon
     monkeypatch.setattr(server, "LAST_TASK_PATH", tmp_path / "last_task.json")
     monkeypatch.setattr(server, "TASK", server.TaskManager())
     monkeypatch.setattr(server.subprocess, "Popen", lambda *a, **kw: FakeProc())
+    # This test runner can leave asyncio.run_in_executor futures pending even
+    # after the worker completes. Run the fake subprocess reader inline so the
+    # test covers TaskManager persistence without depending on that executor.
+    actual_get_running_loop = asyncio.get_running_loop
+
+    class InlineLoop:
+        def __getattr__(self, name):
+            return getattr(actual_get_running_loop(), name)
+
+        def run_in_executor(self, _executor, function):
+            future = actual_get_running_loop().create_future()
+            try:
+                future.set_result(function())
+            except Exception as exc:  # deliver errors like an executor future
+                future.set_exception(exc)
+            return future
+
+    monkeypatch.setattr(server.asyncio, "get_running_loop", lambda: InlineLoop())
 
     async def scenario():
         await server.task_start(server.StartPayload(
@@ -446,7 +464,13 @@ def test_custom_prompt_without_source_placeholder_still_works():
     tpl = "Translate `{text}` to {language}"
     for src in ("auto", "french"):
         t = make_translator(prompt_template=tpl, source_language=src)
-        assert t.create_messages("hi")[-1]["content"] == "Translate `hi` to simplified chinese"
+        content = t.create_messages("hi")[-1]["content"]
+        # 回环 api_base + 简体目标按设计把字形约束前置（before_source=True），
+        # 自定义模板正文原样保留在约束之后；模板无 {source_language} 占位符，
+        # 源语言（auto/french）不会出现在提示里
+        assert content.startswith("[Target Language Requirement]")
+        assert content.endswith("Translate `hi` to simplified chinese")
+        assert src not in content
 
 
 def test_custom_prompt_auto_placeholder_not_language_name():
@@ -647,6 +671,21 @@ class CaptureTranslator:
 def capture_translator(monkeypatch):
     monkeypatch.setattr("book_maker.translator.ChatGPTAPI", CaptureTranslator)
     monkeypatch.setattr("openai.OpenAI", StubOpenAI)  # models 列表 / chat 阶段全程离线
+    actual_get_running_loop = asyncio.get_running_loop
+
+    class InlineLoop:
+        def __getattr__(self, name):
+            return getattr(actual_get_running_loop(), name)
+
+        def run_in_executor(self, _executor, function):
+            future = actual_get_running_loop().create_future()
+            try:
+                future.set_result(function())
+            except Exception as exc:
+                future.set_exception(exc)
+            return future
+
+    monkeypatch.setattr(server.asyncio, "get_running_loop", lambda: InlineLoop())
     CaptureTranslator.calls.clear()
     return CaptureTranslator
 

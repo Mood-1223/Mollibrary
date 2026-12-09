@@ -22,6 +22,11 @@ dependencies = [
     "langdetect",
     "litellm",
     "openai>=1.1.1",
+    # 钉 1.1.9：1.4.x 线不再提供 Python 3.9 的 wheel（项目 floor >=3.9），
+    # 1.1.9 提供 CPython 3.9–3.12 的 Windows/Linux/macOS x86_64 wheel；
+    # Python 3.13 与非 x86_64 组合的安装未验证。
+    "opencc==1.1.9",
+    "protobuf==4.25.9",
     "PyDeepLX",
     "requests",
     "rich",

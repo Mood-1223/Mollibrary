@@ -9,6 +9,7 @@ import { api, documentApi, type AppConfig, type CacheInventory, type ConfigUpdat
 import { useUiStore } from '../stores/ui'
 import { formatSize } from '../utils/format'
 import { sanitizeApiBaseForBackup } from '../lib/settings-backup'
+import { epubcheckState, locationRows } from '../lib/settings-diagnostics'
 
 const { t } = useI18n()
 const router = useRouter()
@@ -29,7 +30,8 @@ const clearTarget = ref<{ all: boolean; name?: string } | null>(null)
 const calibre = computed(() => serverInfo.value?.calibre as { available?: boolean; version?: string | null } | undefined)
 const openEnabled = computed(() => serverInfo.value?.local_open === true)
 const proxyLabel = computed(() => config.value?.proxy ? t('settings.proxyConfigured') : t('settings.proxyTaskOnly'))
-const documentRoot = computed(() => typeof documentInfo.value?.doc_root === 'string' ? documentInfo.value.doc_root : '')
+const epubcheck = computed(() => epubcheckState(serverInfo.value?.epubcheck))
+const locations = computed(() => locationRows(serverInfo.value?.locations))
 
 function failure(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause)
@@ -226,6 +228,7 @@ onMounted(() => { void refresh() })
           <div class="flex justify-between gap-3"><span class="text-ink-soft">{{ t('settings.webuiVersion') }}</span><span class="text-ink">{{ serverInfo?.version || '—' }}</span></div>
           <div class="flex justify-between gap-3"><span class="text-ink-soft">Python</span><span class="text-ink">{{ serverInfo?.python || '—' }}</span></div>
           <div class="flex justify-between gap-3"><span class="text-ink-soft">{{ t('settings.calibre') }}</span><span :class="calibre?.available ? 'text-pine' : 'text-ink-soft'">{{ calibre?.available ? `${t('settings.available')} ${calibre.version || ''}` : t('settings.missing') }}</span></div>
+          <div class="flex justify-between gap-3"><span class="text-ink-soft">{{ t('settings.epubcheck') }}</span><span :class="epubcheck.ok ? 'text-pine' : 'text-ink-soft'">{{ epubcheck.ok ? `${t(epubcheck.key)} ${epubcheck.version || ''}` : t(epubcheck.key) }}</span></div>
           <div class="flex justify-between gap-3"><span class="text-ink-soft">PyMuPDF</span><span :class="documentInfo?.pymupdf ? 'text-pine' : 'text-ink-soft'">{{ documentInfo?.pymupdf ? t('settings.available') : t('settings.missing') }}</span></div>
           <div class="flex justify-between gap-3"><span class="text-ink-soft">RapidOCR / ONNX</span><span :class="documentInfo?.rapidocr && documentInfo?.onnxruntime ? 'text-pine' : 'text-ink-soft'">{{ documentInfo?.rapidocr && documentInfo?.onnxruntime ? t('settings.available') : t('settings.missing') }}</span></div>
           <div class="flex justify-between gap-3"><span class="text-ink-soft">{{ t('settings.tesseract') }}</span><span :class="documentInfo?.tesseract ? 'text-pine' : 'text-ink-soft'">{{ documentInfo?.tesseract ? t('settings.available') : t('settings.missing') }}</span></div>
@@ -237,10 +240,15 @@ onMounted(() => { void refresh() })
     <Card>
       <CardHeader><CardTitle>{{ t('settings.locations') }}</CardTitle><CardDescription>{{ t('settings.locationsHint') }}</CardDescription></CardHeader>
       <CardContent class="space-y-3">
-        <div class="grid gap-3 md:grid-cols-3">
-          <div class="rounded-md border border-line p-3"><p class="text-xs text-ink-soft">{{ t('settings.booksDirectory') }}</p><p class="mt-1 break-all font-mono text-xs text-ink">{{ serverInfo?.books_dir || '—' }}</p><Button class="mt-2" size="sm" variant="outline" :disabled="!openEnabled" @click="reveal('books')"><FolderOpen class="mr-2 h-3.5 w-3.5" />{{ t('settings.openFolder') }}</Button></div>
-          <div class="rounded-md border border-line p-3"><p class="text-xs text-ink-soft">{{ t('settings.documentsDirectory') }}</p><p class="mt-1 break-all font-mono text-xs text-ink">{{ documentRoot || '—' }}</p><Button class="mt-2" size="sm" variant="outline" :disabled="!openEnabled || !documentRoot" @click="reveal('documents')"><FolderOpen class="mr-2 h-3.5 w-3.5" />{{ t('settings.openFolder') }}</Button></div>
-          <div class="rounded-md border border-line p-3"><p class="text-xs text-ink-soft">{{ t('settings.runsDirectory') }}</p><p class="mt-1 break-all font-mono text-xs text-ink">{{ serverInfo?.runs_dir || '—' }}</p><Button class="mt-2" size="sm" variant="outline" :disabled="!openEnabled" @click="reveal('runs')"><FolderOpen class="mr-2 h-3.5 w-3.5" />{{ t('settings.openFolder') }}</Button></div>
+        <div v-if="!locations.length" class="rounded-md bg-panel-soft px-4 py-6 text-center text-sm text-ink-soft">{{ t('settings.locationsUnavailable') }}</div>
+        <div v-for="row in locations" :key="row.key" class="flex flex-wrap items-start justify-between gap-x-4 gap-y-2 rounded-md border border-line p-3">
+          <div class="min-w-0 flex-1">
+            <p class="text-xs text-ink-soft">{{ t(row.labelKey) }}</p>
+            <p v-if="row.path" class="mt-1 break-all font-mono text-xs text-ink">{{ row.path }}</p>
+            <p v-else class="mt-1 text-xs text-ink-soft">{{ t('settings.pathNotConfigured') }}</p>
+            <p v-if="row.path && !row.exists" class="mt-1 text-xs text-danger/80">{{ t('settings.pathMissing') }}</p>
+          </div>
+          <Button v-if="row.openable" class="shrink-0" size="sm" variant="outline" :disabled="!openEnabled" @click="reveal(row.key as 'books' | 'runs' | 'documents')"><FolderOpen class="mr-2 h-3.5 w-3.5" />{{ t('settings.openFolder') }}</Button>
         </div>
         <p class="text-xs text-ink-soft">{{ openEnabled ? t('settings.folderOpenEnabled') : t('settings.folderOpenDisabled', { reason: serverInfo?.local_open_reason || t('settings.remoteOrHeadless') }) }}</p>
       </CardContent>
