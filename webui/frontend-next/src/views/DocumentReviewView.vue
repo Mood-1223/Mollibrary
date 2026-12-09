@@ -6,6 +6,8 @@ import { ArrowLeft, ChevronLeft, ChevronRight, CircleCheck, Download, RotateCcw,
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Progress } from '@/components/ui/progress'
+import VisionDocumentReview from '@/components/VisionDocumentReview.vue'
+import type { VisionPages } from '../api/documents'
 import { documentApi, type DocumentBlock, type DocumentPage, type DocumentPageBlocks, type DocumentReviewPages } from '../api'
 
 const { t } = useI18n()
@@ -13,6 +15,8 @@ const route = useRoute()
 const router = useRouter()
 const docId = computed(() => String(route.params.id || ''))
 const review = ref<DocumentReviewPages | null>(null)
+const vision = ref<VisionPages | null>(null)
+const checkingMode = ref(true)
 const bundle = ref<DocumentPageBlocks | null>(null)
 const pages = computed(() => review.value?.pages || [])
 const pageCount = computed(() => Number(review.value?.page_count) || 0)
@@ -217,8 +221,17 @@ function onKey(event: KeyboardEvent): void {
   else if (event.altKey && event.key === 'ArrowRight' && bundle.value?.next_page != null) { event.preventDefault(); void loadPage(bundle.value.next_page) }
 }
 
-watch(filter, () => { void loadList() })
-onMounted(() => {
+watch(filter, () => { if (!vision.value) void loadList() })
+onMounted(async () => {
+  try {
+    const result = await documentApi.visionPages(docId.value)
+    if (result.enabled) vision.value = result
+  } catch {
+    // Older document backends do not have the vision review endpoint.
+  } finally {
+    checkingMode.value = false
+  }
+  if (vision.value) return
   window.addEventListener('keydown', onKey)
   void Promise.all([loadList(), documentApi.info().then((value) => { info.value = value }).catch(() => undefined)])
 })
@@ -230,11 +243,14 @@ onUnmounted(() => window.removeEventListener('keydown', onKey))
     <header class="flex flex-wrap items-center justify-between gap-3">
       <div class="flex items-center gap-3">
         <Button variant="outline" size="icon" :aria-label="t('review.back')" @click="router.push({ path: '/documents', query: { id: docId } })"><ArrowLeft class="h-4 w-4" /></Button>
-        <div><p class="text-xs font-semibold uppercase tracking-wide text-pine">{{ t('review.eyebrow') }}</p><h2 class="text-xl font-semibold text-ink">{{ t('review.title') }} · {{ currentPage + 1 }} / {{ pageCount || '—' }}</h2></div>
+        <div><p class="text-xs font-semibold uppercase tracking-wide text-pine">{{ t('review.eyebrow') }}</p><h2 class="text-xl font-semibold text-ink">{{ t('review.title') }}<template v-if="!vision && !checkingMode"> · {{ currentPage + 1 }} / {{ pageCount || '—' }}</template></h2></div>
       </div>
-      <div class="flex items-center gap-2"><Button variant="outline" size="icon" :disabled="bundle?.prev_page == null" :aria-label="t('review.previousPage')" @click="bundle?.prev_page != null && loadPage(bundle.prev_page)"><ChevronLeft class="h-4 w-4" /></Button><Button variant="outline" size="icon" :disabled="bundle?.next_page == null" :aria-label="t('review.nextPage')" @click="bundle?.next_page != null && loadPage(bundle.next_page)"><ChevronRight class="h-4 w-4" /></Button><Button :disabled="!dirtyBlocks.length || saving" @click="savePage"><Save class="mr-2 h-4 w-4" />{{ saving ? t('review.saving') : t('review.savePage') }}</Button></div>
+      <div v-if="!vision && !checkingMode" class="flex items-center gap-2"><Button variant="outline" size="icon" :disabled="bundle?.prev_page == null" :aria-label="t('review.previousPage')" @click="bundle?.prev_page != null && loadPage(bundle.prev_page)"><ChevronLeft class="h-4 w-4" /></Button><Button variant="outline" size="icon" :disabled="bundle?.next_page == null" :aria-label="t('review.nextPage')" @click="bundle?.next_page != null && loadPage(bundle.next_page)"><ChevronRight class="h-4 w-4" /></Button><Button :disabled="!dirtyBlocks.length || saving" @click="savePage"><Save class="mr-2 h-4 w-4" />{{ saving ? t('review.saving') : t('review.savePage') }}</Button></div>
     </header>
 
+    <VisionDocumentReview v-if="vision" :doc-id="docId" :initial="vision" />
+    <p v-else-if="checkingMode" class="text-sm text-ink-soft">{{ t('common.loading') }}</p>
+    <template v-else>
     <div v-if="error" role="alert" class="rounded-md border border-danger/30 bg-danger/5 px-4 py-3 text-sm text-danger">{{ error }}</div>
     <div v-if="notice" role="status" class="rounded-md border border-pine/30 bg-accent-soft px-4 py-3 text-sm text-pine">{{ notice }}</div>
 
@@ -293,5 +309,6 @@ onUnmounted(() => window.removeEventListener('keydown', onKey))
       <CardHeader><CardTitle class="flex items-center gap-2"><CircleCheck class="h-5 w-5" />{{ t('review.buildTitle') }}</CardTitle><CardDescription>{{ t('review.buildHint') }}</CardDescription></CardHeader>
       <CardContent class="flex flex-wrap items-center gap-3"><label v-for="format in ['epub', 'azw3', 'mobi']" :key="format" class="flex items-center gap-2 text-sm text-ink"><input type="checkbox" :checked="buildFormats.includes(format)" :disabled="!formats.includes(format) || ((format === 'azw3' || format === 'mobi') && !canCalibre)" @change="toggleFormat(format)" />{{ format.toUpperCase() }}</label><Button :disabled="actionBusy || !buildFormats.length" @click="build"><CircleCheck class="mr-2 h-4 w-4" />{{ t('review.build') }}</Button><a v-for="format in (['epub', 'azw3', 'mobi'] as const)" :key="`download-${format}`" v-show="(review && review.doc_id)" class="inline-flex items-center rounded-md border border-line px-3 py-2 text-sm text-ink hover:bg-panel-soft" :href="documentApi.downloadUrl(docId, format)"><Download class="mr-2 h-4 w-4" />{{ t('review.download', { format: format.toUpperCase() }) }}</a></CardContent>
     </Card>
+    </template>
   </div>
 </template>

@@ -17,6 +17,7 @@
   python bootstrap.py --reinstall     强制重装依赖
   python bootstrap.py --recreate-venv 重建 .venv
   python bootstrap.py --python <path> 指定解释器
+  python bootstrap.py --setup         打开完整安装向导，支持多个本地模型
   python bootstrap.py --configure-local      交互式重新配置本地模型
   python bootstrap.py --local auto|cpu|gpu:N|skip   非交互指定本地模型模式
   python bootstrap.py --extras pdf|ocr|skip|ask   可选 PDF/OCR 依赖（默认首次启动询问）
@@ -388,6 +389,7 @@ def install_deps(vpy, reinstall):
 # ---------------------------------------------------------------- 可选依赖（PDF / OCR）
 
 EXTRAS_FILE = VENV / ".bbm-extras"
+SETUP_FILE = VENV / ".bbm-setup.json"
 # protobuf 必须钉在翻译栈兼容区间内，否则 google.generativeai 会损坏（见 requirements-pdf.txt）
 EXTRAS_PINS = ["protobuf>=4.25.8,<5"]
 EXTRAS_PACKAGES = {
@@ -404,12 +406,13 @@ def _read_extras():
         return None
 
 
-def _ask_extras():
+def _ask_extras(*, full_setup=False):
     print("-" * 62, flush=True)
-    info("可选功能：PDF 转 EPUB/AZW3（文档处理页）。不装不影响翻译/排版/导出。")
-    info("  [1] PDF 文字层转换（PyMuPDF，约几十 MB）")
-    info("  [2] PDF + OCR 扫描件识别（再加 RapidOCR/onnxruntime，较大）")
-    info("  [s] 暂不安装（之后可用 --extras ask 再选）")
+    info("可选功能：PDF 文档处理")
+    info("  [1] 文字 PDF：提取已有文字（PyMuPDF）")
+    info("  [2] 文字 PDF + OCR：另装 RapidOCR 和 ONNX Runtime 识别扫描页文字")
+    info("  [s] 跳过（选择视觉直译时自动补齐 PDF 基础组件）" if full_setup else
+         "  [s] 暂不安装（之后可用 --extras ask 再选）")
     while True:
         try:
             raw = input("请选择 [1/2/s]: ").strip().lower()
@@ -441,10 +444,15 @@ def run_extras_stage(vpy, args):
         want = _ask_extras()
         if want is None:
             return
+    install_extras(vpy, want)
+
+
+def install_extras(vpy, want):
+    """Install the selected PDF components and record a successful choice."""
     if want == "skip":
         EXTRAS_FILE.write_text("skip", encoding="utf-8")
         info("已跳过可选依赖（记住此选择）。")
-        return
+        return True
     pkgs = EXTRAS_PACKAGES[want] + EXTRAS_PINS
     info("正在安装可选依赖 [%s]：%s" % (want, " ".join(pkgs)))
     cmd = [vpy, "-m", "pip", "install", "--disable-pip-version-check",
@@ -456,13 +464,181 @@ def run_extras_stage(vpy, args):
     rc, tail = run_streaming(cmd, env=env)
     if rc != 0:
         warn("可选依赖安装失败（不影响其他功能）。pip 输出末尾：\n  " + "\n  ".join(tail[-8:]))
-        return
+        return False
     # 验证翻译栈未被破坏
     rc2, tail2 = run_streaming([vpy, "-c", "import google.generativeai, proto; print('translation stack OK')"])
     if rc2 != 0:
         warn("安装后翻译栈 (google.generativeai) 导入失败，请反馈：\n  " + "\n  ".join(tail2[-4:]))
+        return False
     EXTRAS_FILE.write_text(want, encoding="utf-8")
     info("可选依赖安装完成。")
+    return True
+
+
+# ---------------------------------------------------------------- 首次启动向导
+
+
+def _select_models(prompt, entries):
+    keys = list(entries)
+    for i, key in enumerate(keys, 1):
+        info("  [%d] %s" % (i, entries[key]))
+    info("  [s] 跳过")
+    while True:
+        raw = input(prompt).strip().lower()
+        if raw in ("", "s"):
+            return []
+        try:
+            choices = [int(item) for item in raw.replace("，", ",").split(",")]
+            if all(1 <= i <= len(keys) for i in choices):
+                return list(dict.fromkeys(keys[i - 1] for i in choices))
+        except ValueError:
+            pass
+        info("请输入有效编号，多个编号用逗号分隔。")
+
+
+def _cached_model_file(cache, entry):
+    try:
+        return (cache / entry["file"]).stat().st_size == entry["bytes"]
+    except OSError:
+        return False
+
+
+def _choose_startup_model(llm, choices):
+    keys = list(choices)
+    for i, key in enumerate(keys, 1):
+        info("  [%d] %s%s" % (i, llm.manifest.MODEL_CATALOG[key]["label"],
+                              "（视觉）" if choices[key] else ""))
+    while True:
+        raw = input("请选择一个启动模型，或 [s/回车] 只准备文件: ").strip().lower()
+        if raw in ("", "s"):
+            return None, None
+        if raw.isdecimal() and 1 <= int(raw) <= len(keys):
+            key = keys[int(raw) - 1]
+            break
+        info("请输入有效编号。")
+    while True:
+        try:
+            mode = llm.devices.normalize_mode(input("设备 [auto/回车 / cpu / gpu:序号]: "))
+            if mode != "skip":
+                return key, mode
+        except ValueError as exc:
+            info(str(exc))
+
+
+def _collect_setup(llm):
+    catalog = llm.manifest.MODEL_CATALOG
+    cache = llm.store.cache_dir(ROOT) / "models"
+    saved = llm.store.load(ROOT) or {}
+    while True:
+        info("Mollibrary 首次启动配置")
+        info("1/4 PDF 组件")
+        extras = _ask_extras(full_setup=True)
+        if extras is None:
+            return None
+        info("2/4 普通本地翻译模型")
+        text_keys = _select_models("选择编号（可多选）[回车跳过]: ",
+                                   {key: entry["label"] for key, entry in catalog.items()})
+        info("3/4 扫描页视觉直译模型")
+        vision_keys = _select_models("选择编号（可多选）[回车跳过]: ", {
+            key: "%s + 视觉投影（共 %.2f GB）" % (
+                key, (entry["bytes"] + entry["mmproj"]["bytes"]) / 1e9)
+            for key, entry in catalog.items() if entry.get("mmproj")
+        })
+        if vision_keys and extras == "skip":
+            extras = "pdf"
+        choices = {
+            key: key == saved.get("model_key") and bool(saved.get("vision_enabled"))
+            for key, entry in catalog.items() if _cached_model_file(cache, entry)
+        }
+        models = dict.fromkeys(text_keys, False)
+        models.update(dict.fromkeys(vision_keys, True))
+        choices.update(models)
+        info("4/4 启动时加载一个模型")
+        active, mode = _choose_startup_model(llm, choices) if choices else (None, None)
+        if active:
+            models[active] = choices[active]
+
+        info("安装摘要  ·  PDF 组件 %s" % {"skip": "跳过", "pdf": "文字 PDF", "ocr": "文字 PDF + OCR"}[extras])
+        download = 0
+        for key, vision in models.items():
+            entry = catalog[key]
+            for item in (entry, entry["mmproj"]) if vision else (entry,):
+                cached = _cached_model_file(cache, item)
+                info("  %s [%s]" % (item["file"], "已有，待校验" if cached else "待下载"))
+                if not cached:
+                    download += item["bytes"]
+        info("预计下载模型 %.2f GB，Python 依赖另计。" % (download / 1e9))
+        if active:
+            kind = llm.devices.build_kind_for(mode, llm.devices.detect_os())
+            info("llama.cpp  ·  %s 构建（按需下载）" % kind)
+        info("启动模型  ·  %s" % ("%s / %s" % (active, mode) if active else "暂不加载"))
+        info("Calibre  ·  " + ("已检测到 ebook-convert" if shutil.which("ebook-convert")
+                             else "未检测到 ebook-convert，AZW3/MOBI 需要另装 Calibre"))
+        info("云端接口可在 WebUI「模型中心」配置。")
+        while True:
+            answer = input("[Enter] 安装  [b] 重选  [q] 退出: ").strip().lower()
+            if answer in ("", "b", "q"):
+                break
+        if answer == "q":
+            return None
+        if not answer:
+            return {"extras": extras, "models": models, "active": active, "mode": mode,
+                    "active_vision": choices.get(active, False)}
+
+
+def _save_setup(plan):
+    tmp = SETUP_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(plan, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(SETUP_FILE)
+
+
+def run_first_setup(vpy, args, llm, plan):
+    os.environ.pop("BBM_ACTIVE_LOCAL_MODEL", None)
+    if args.setup or plan is None:
+        try:
+            plan = _collect_setup(llm)
+        except (EOFError, KeyboardInterrupt):
+            print(flush=True)
+            return False
+        if plan is None:
+            return False
+        _save_setup(plan)
+    else:
+        info("继续首次安装中尚未完成的组件。可用 --setup 重新选择。")
+
+    if plan["extras"] is not None and (
+            _read_extras() == plan["extras"] or install_extras(vpy, plan["extras"])):
+        plan["extras"] = None
+        _save_setup(plan)
+    for key, vision in list(plan["models"].items()):
+        try:
+            llm.manifest.select_model(key)
+            llm.fetch.ensure_model(ROOT)
+            if vision:
+                llm.fetch.ensure_mmproj(ROOT)
+        except Exception as exc:
+            warn("%s 未准备好：%s" % (key, exc))
+        else:
+            info("%s 已就绪%s。" % (key, "（含视觉投影）" if vision else ""))
+            del plan["models"][key]
+            _save_setup(plan)
+
+    active = plan["active"]
+    if active and active not in plan["models"]:
+        if run_local_stage(args, local_mode=plan["mode"], model_key=active,
+                           enable_vision=plan["active_vision"]):
+            plan["active"] = None
+    elif not active and not args.setup:
+        # A retry for another component still starts a previously configured model.
+        if plan.get("resume_saved_model"):
+            run_local_stage(args, interactive=False)
+    if active and plan["active"] is None:
+        plan["resume_saved_model"] = True
+    plan["complete"] = plan["extras"] is None and not plan["models"] and not plan["active"]
+    _save_setup(plan)
+    if not plan["complete"]:
+        warn("部分组件未就绪。WebUI 将继续启动，下次交互启动可继续安装。")
+    return True
 
 
 # ---------------------------------------------------------------- 本地模型阶段
@@ -477,21 +653,24 @@ def import_local_llm():
     return local_llm
 
 
-def run_local_stage(args):
+def run_local_stage(args, *, local_mode=None, model_key=None, enable_vision=None, interactive=None):
     """本地模型：配置/复用/拉起。任何失败都只告警，不阻断 WebUI。"""
     llm = import_local_llm()
     if llm is None:
         return
-    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    if interactive is None:
+        interactive = sys.stdin.isatty() and sys.stdout.isatty()
     os.environ.pop("BBM_ACTIVE_LOCAL_MODEL", None)
     try:
+        options = {} if enable_vision is None else {"enable_vision": enable_vision}
         ready = llm.stage(ROOT, configure=args.configure_local,
-                  local_mode=args.local, interactive=interactive,
-                  model_key=args.local_model)
+                          local_mode=local_mode or args.local, interactive=interactive,
+                          model_key=model_key or args.local_model, **options)
         if ready and llm.runtime.running_healthy(ROOT):
             cfg = llm.store.load(ROOT)
             if cfg and cfg.get("enabled"):
                 os.environ["BBM_ACTIVE_LOCAL_MODEL"] = cfg["api_base"]
+                return True
     except KeyboardInterrupt:
         warn("本地模型配置被中断，跳过；WebUI 将使用外部 API 设置。")
     except Exception as e:  # noqa: BLE001 - 本地模型任何问题都不应挡住 WebUI
@@ -604,6 +783,7 @@ def parse_args(argv):
     p.add_argument("--recreate-venv", action="store_true", help="删除并重建 .venv 虚拟环境")
     p.add_argument("--python", default=None, help="指定用于创建虚拟环境的 Python 解释器")
     p.add_argument("--check", action="store_true", help="只做诊断，不做任何修改")
+    p.add_argument("--setup", action="store_true", help="打开完整安装向导，选择 PDF 组件和多个本地模型")
     p.add_argument("--configure-local", "--setup-local", action="store_true",
                    help="重新配置本地翻译模型（交互式选择设备）")
     p.add_argument("--local", default=None, metavar="MODE",
@@ -614,12 +794,18 @@ def parse_args(argv):
                    help="停止本启动器此前拉起的本地 llama-server")
     p.add_argument("--extras", default=None, choices=["pdf", "ocr", "skip", "ask", "auto"],
                    help="可选 PDF/OCR 依赖：pdf / ocr / skip / ask（重新询问）；默认首次交互询问")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.setup and (args.configure_local or args.local or args.local_model or args.extras):
+        p.error("--setup 请单独使用，由向导选择 PDF 组件和本地模型")
+    return args
 
 
 def main(argv=None):
     args = parse_args(argv)
     setup_stdio()
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    if args.setup and not interactive:
+        die("--setup 需要交互终端。")
     info("Mollibrary WebUI 启动器（bootstrap）")
     if args.check:
         return run_check(args)
@@ -662,9 +848,24 @@ def main(argv=None):
             remove_venv()
         vpy = create_with_detected(args)
     install_deps(vpy, args.reinstall)
-    run_extras_stage(vpy, args)
     host, port = check_port()
-    run_local_stage(args)
+    plan = None
+    if SETUP_FILE.is_file():
+        try:
+            plan = json.loads(SETUP_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            warn("无法读取安装记录，可用 --setup 重新配置。")
+    explicit = args.configure_local or args.local or args.local_model or args.extras
+    first_setup = plan is None and _read_extras() is None
+    pending_setup = isinstance(plan, dict) and not plan.get("complete")
+    use_wizard = args.setup or (interactive and not explicit and (first_setup or pending_setup))
+    if use_wizard:
+        llm = import_local_llm()
+        if llm is None or not run_first_setup(vpy, args, llm, plan):
+            return 1
+    else:
+        run_extras_stage(vpy, args)
+        run_local_stage(args, interactive=interactive and (plan is None or args.configure_local))
     launch(vpy, host, port)
     return 0
 

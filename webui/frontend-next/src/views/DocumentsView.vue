@@ -34,6 +34,8 @@ const stream = ref<TaskStreamHandle | null>(null)
 let pollTimer: ReturnType<typeof setInterval> | undefined
 
 const form = reactive({
+  vision: false, target: 'zh-hans', visionOutput: 'translated', visionPages: '',
+  visionSplit: true, visionMixed: true, visionStyle: '', visionGlossary: '', visionFigures: false,
   profile: 'auto', parser: 'auto', visual: 'ignore', ocr: 'auto',
   ocrLang: 'chinese+english', tesseractLang: 'chi_sim+eng', dpi: 200,
   chapters: 'auto', formats: ['epub'] as string[], proofread: false,
@@ -145,6 +147,12 @@ function startPayload(): DocumentStartPayload {
     title: current?.title || undefined,
     author: current?.author || undefined,
     language: current?.language || undefined,
+    ...(form.vision ? {
+      vlm_enabled: true, vlm_target: form.target, vlm_pages: form.visionPages,
+      vlm_output: form.visionOutput, vlm_split: form.visionSplit, vlm_mixed: form.visionMixed,
+      vlm_style: form.visionStyle, vlm_glossary: form.visionGlossary,
+      vlm_embed_figures: form.visionFigures,
+    } : {}),
     processing_profile: form.profile,
     parser_backend: form.parser,
     visual_mode: form.visual,
@@ -153,7 +161,7 @@ function startPayload(): DocumentStartPayload {
     tesseract_lang: form.tesseractLang,
     ocr_dpi: Number(form.dpi) || 200,
     chapters: form.chapters,
-    formats: form.formats.length ? form.formats : ['epub'],
+    formats: form.vision ? ['epub', ...form.formats.filter((f) => f === 'azw3' || f === 'mobi')] : (form.formats.length ? form.formats : ['epub']),
     proofread: { enabled: form.proofread },
     stitch_paragraphs: form.stitchParagraphs,
     remove_headers: form.removeHeaders,
@@ -224,9 +232,13 @@ async function sendToLibrary(): Promise<void> {
     if (!response.ok) throw new Error(`${response.status} ${response.statusText}`)
     const title = (selected.value.title || 'document').replace(/[\\/:*?"<>|]/g, '_').slice(0, 80)
     const file = new File([await response.blob()], `${title || 'document'}.epub`, { type: 'application/epub+zip' })
-    await api.uploadBook(file, () => undefined)
+    const output = selected.value.outputs.find((item) => item.format === 'epub')
+    const outputName = output?.path?.split(/[\\/]/).pop()
+    const bilingual = outputName?.includes('_vlm_') && outputName.endsWith('_bilingual.epub')
+    const upload = bilingual && outputName ? new File([file], outputName, { type: file.type }) : file
+    await api.uploadBook(upload, () => undefined)
     notice.value = t('documents.sentToLibrary')
-    await router.push('/library')
+    await router.push(bilingual ? { path: '/layout', query: { source: outputName } } : '/library')
   } catch (cause) { error.value = message(cause) }
   finally { sendingToLibrary.value = false }
 }
@@ -362,9 +374,28 @@ onUnmounted(() => {
             </div>
           </CardHeader>
           <CardContent class="space-y-5">
-            <div class="grid gap-3 sm:grid-cols-3">
+            <label class="space-y-1 text-sm text-ink">
+              {{ t('documents.parser') }}
+              <select :value="form.vision ? 'vlm' : form.parser" class="ml-2 rounded-md border border-line bg-panel px-3 py-2"
+                @change="form.vision = ($event.target as HTMLSelectElement).value === 'vlm'; if (!form.vision) form.parser = ($event.target as HTMLSelectElement).value">
+                <option v-for="value in parsers" :key="value" :value="value">{{ value }}</option>
+                <option value="vlm">{{ t('documents.visionMode') }}</option>
+              </select>
+            </label>
+            <div v-if="form.vision" class="grid gap-3 sm:grid-cols-2">
+              <label class="space-y-1 text-sm">{{ t('documents.visionTarget') }}<input v-model.trim="form.target" class="block w-full rounded border border-line bg-panel p-2" /></label>
+              <label class="space-y-1 text-sm">{{ t('documents.visionPages') }}<input v-model.trim="form.visionPages" placeholder="1-5" class="block w-full rounded border border-line bg-panel p-2" /></label>
+              <label class="space-y-1 text-sm">{{ t('documents.visionOutput') }}<select v-model="form.visionOutput" class="block w-full rounded border border-line bg-panel p-2">
+                <option value="translated">{{ t('documents.visionTranslated') }}</option><option value="bilingual">{{ t('documents.visionBilingual') }}</option>
+              </select></label>
+              <label class="space-y-1 text-sm">{{ t('documents.visionStyle') }}<input v-model="form.visionStyle" maxlength="4000" class="block w-full rounded border border-line bg-panel p-2" /></label>
+              <label class="space-y-1 text-sm sm:col-span-2">{{ t('documents.visionGlossary') }}<textarea v-model="form.visionGlossary" maxlength="4000" rows="2" class="block w-full rounded border border-line bg-panel p-2" /></label>
+              <label class="flex items-center gap-2 text-sm"><input v-model="form.visionSplit" type="checkbox" />{{ t('documents.visionSplit') }}</label>
+              <label class="flex items-center gap-2 text-sm"><input v-model="form.visionMixed" type="checkbox" />{{ t('documents.visionMixed') }}</label>
+              <label class="flex items-center gap-2 text-sm"><input v-model="form.visionFigures" type="checkbox" />{{ t('documents.visionFigures') }}</label>
+            </div>
+            <div v-else class="grid gap-3 sm:grid-cols-3">
               <label class="space-y-1 text-xs text-ink-soft">{{ t('documents.profile') }}<select v-model="form.profile" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm text-ink"> <option v-for="value in profiles" :key="value" :value="value">{{ value }}</option></select></label>
-              <label class="space-y-1 text-xs text-ink-soft">{{ t('documents.parser') }}<select v-model="form.parser" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm text-ink"><option v-for="value in parsers" :key="value" :value="value">{{ value }}</option></select></label>
               <label class="space-y-1 text-xs text-ink-soft">{{ t('documents.visualMode') }}<select v-model="form.visual" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm text-ink"><option v-for="value in visualModes" :key="value" :value="value">{{ value }}</option></select></label>
               <label class="space-y-1 text-xs text-ink-soft">{{ t('documents.ocrEngine') }}<select v-model="form.ocr" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm text-ink"><option v-for="value in ocrEngines" :key="value" :value="value" :disabled="ocrUnavailable(value)">{{ value }}{{ ocrUnavailable(value) ? ` · ${t('common.unavailable')}` : '' }}</option></select></label>
               <label class="space-y-1 text-xs text-ink-soft">{{ t('documents.ocrLanguage') }}<select v-model="form.ocrLang" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm text-ink"><option v-for="value in options('ocr_langs', ['chinese+english', 'chinese', 'english'])" :key="value" :value="value">{{ value }}</option></select></label>
@@ -372,22 +403,22 @@ onUnmounted(() => {
               <label class="space-y-1 text-xs text-ink-soft">{{ t('documents.chapterMode') }}<select v-model="form.chapters" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm text-ink"><option v-for="value in chapterModes" :key="value" :value="value">{{ value }}</option></select></label>
             </div>
             <div class="flex flex-wrap items-center gap-3">
-              <label class="flex items-center gap-2 text-sm text-ink"><input v-model.number="form.dpi" type="number" min="72" max="600" class="w-24 rounded-md border border-line bg-panel px-2 py-1.5" />{{ t('documents.ocrDpi') }}</label>
+              <label v-if="!form.vision" class="flex items-center gap-2 text-sm text-ink"><input v-model.number="form.dpi" type="number" min="72" max="600" class="w-24 rounded-md border border-line bg-panel px-2 py-1.5" />{{ t('documents.ocrDpi') }}</label>
               <label v-for="item in [{ key: 'epub', label: 'EPUB' }, { key: 'azw3', label: 'AZW3' }, { key: 'mobi', label: 'MOBI' }, { key: 'txt', label: 'TXT' }]" :key="item.key" class="flex items-center gap-2 text-sm text-ink">
-                <input type="checkbox" :checked="form.formats.includes(item.key)" :disabled="!formats.includes(item.key) || ((item.key === 'azw3' || item.key === 'mobi') && info?.calibre === false)" @change="toggleFormat(item.key)" />{{ item.label }}
+                <input type="checkbox" :checked="form.vision ? item.key === 'epub' || (item.key !== 'txt' && form.formats.includes(item.key)) : form.formats.includes(item.key)" :disabled="(form.vision && (item.key === 'epub' || item.key === 'txt')) || !formats.includes(item.key) || ((item.key === 'azw3' || item.key === 'mobi') && info?.calibre === false)" @change="toggleFormat(item.key)" />{{ item.label }}
               </label>
             </div>
             <div class="grid gap-2 sm:grid-cols-2">
               <label class="flex items-center gap-2 text-sm text-ink"><input v-model="form.stitchParagraphs" type="checkbox" />{{ t('documents.stitchParagraphs') }}</label>
-              <label class="flex items-center gap-2 text-sm text-ink"><input v-model="form.removeHeaders" type="checkbox" />{{ t('documents.removeHeaders') }}</label>
-              <label class="flex items-center gap-2 text-sm text-ink"><input v-model="form.joinLines" type="checkbox" />{{ t('documents.joinLines') }}</label>
-              <label class="flex items-center gap-2 text-sm text-ink"><input v-model="form.proofread" type="checkbox" />{{ t('documents.llmProofread') }}</label>
+              <label v-if="!form.vision" class="flex items-center gap-2 text-sm text-ink"><input v-model="form.removeHeaders" type="checkbox" />{{ t('documents.removeHeaders') }}</label>
+              <label v-if="!form.vision" class="flex items-center gap-2 text-sm text-ink"><input v-model="form.joinLines" type="checkbox" />{{ t('documents.joinLines') }}</label>
+              <label v-if="!form.vision" class="flex items-center gap-2 text-sm text-ink"><input v-model="form.proofread" type="checkbox" />{{ t('documents.llmProofread') }}</label>
             </div>
 
             <div v-if="active" class="rounded-md border border-line bg-panel-soft p-4">
               <div class="flex items-center justify-between gap-3"><div class="flex min-w-0 items-center gap-2 text-sm font-medium text-ink"><Activity class="h-4 w-4 shrink-0" />{{ statusLabel(status?.state) }} · {{ status?.stage || t('common.unavailable') }}</div><Button variant="outline" size="sm" @click="stopDialog = true"><Square class="mr-2 h-3.5 w-3.5" />{{ t('documents.stop') }}</Button></div>
               <Progress class="mt-3" :model-value="percent" />
-              <div class="mt-2 flex justify-between text-xs text-ink-soft"><span>{{ status?.done ?? 0 }} / {{ status?.total ?? '—' }}</span><span>{{ percent.toFixed(1) }}%</span></div>
+              <div class="mt-2 flex justify-between text-xs text-ink-soft"><span>{{ status?.done ?? 0 }} / {{ status?.total ?? '—' }}</span><span>{{ percent.toFixed(1) }}%<template v-if="status?.stage === 'vlm' && status.eta"> · {{ status.eta }}</template></span></div>
               <p v-if="status?.msg" class="mt-2 text-xs text-ink-soft">{{ status.msg }}</p>
             </div>
             <div v-else class="flex flex-wrap gap-2">

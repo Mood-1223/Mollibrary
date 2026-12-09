@@ -565,7 +565,7 @@ def running_healthy(root):
 
 
 def build_args(server_path, model_path, host, port, ctx, parallel, threads,
-               kind, ngl, extra_args=None):
+               kind, ngl, extra_args=None, mmproj_path=None):
     args = [
         str(server_path), "-m", str(model_path),
         "--alias", manifest.MODEL_ALIAS,
@@ -582,13 +582,15 @@ def build_args(server_path, model_path, host, port, ctx, parallel, threads,
         # verify_offload 会如实失败，绝不无证据放行。
         verbosity = (os.environ.get("BBM_LLM_LOG_VERBOSITY") or "4").strip() or "4"
         args += ["--n-gpu-layers", str(ngl), "--verbosity", verbosity]
+    if mmproj_path:
+        args += ["--mmproj", str(mmproj_path)]
     if extra_args:
         args += list(extra_args)
     return args
 
 
 def start(root, server_path, model_path, host, port, ctx, parallel,
-          kind, ngl, device=None, extra_args=None):
+          kind, ngl, device=None, extra_args=None, mmproj_path=None):
     lp = log_path(root)
     lp.parent.mkdir(parents=True, exist_ok=True)
     threads = max(2, min(4, os.cpu_count() or 2))
@@ -598,7 +600,7 @@ def start(root, server_path, model_path, host, port, ctx, parallel,
     if extra_args is None:
         extra_args = getattr(manifest, "MODEL_EXTRA_ARGS", ())
     args = build_args(server_path, model_path, host, port, ctx, parallel,
-                      threads, kind, ngl, extra_args=extra_args)
+                      threads, kind, ngl, extra_args=extra_args, mmproj_path=mmproj_path)
     if device:
         args += ["--device", device]
     popen_kw = dict(
@@ -1025,7 +1027,36 @@ def verify_offload(root, mode, kind, expect_gpu_name=None):
 # ---------------------------------------------------------------- 短试译
 
 
-def test_translate(api_base, timeout=None):
+# 128×64 PNG containing “A red apple”, used during bootstrap without PDF dependencies.
+_VISION_PROBE_PNG = (
+    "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"
+    "vnK+AAAAAElFTkSuQmCC"
+)
+
+
+def test_translate(api_base, timeout=None, *, vision=False):
     """一次 OpenAI 兼容短翻译（直连不走代理），非空即通过。返回译文。"""
     timeout = timeout or manifest.TEST_TIMEOUT_S
     payload = {
@@ -1042,6 +1073,11 @@ def test_translate(api_base, timeout=None):
         "temperature": 0,
         "stream": False,
     }
+    if vision:
+        payload["messages"] = [{"role": "user", "content": [
+            {"type": "text", "text": "Translate the text in the image into Simplified Chinese."},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + _VISION_PROBE_PNG}},
+        ]}]
     url = api_base.rstrip("/") + "/chat/completions"
     req = urllib.request.Request(
         url,
@@ -1067,6 +1103,8 @@ def test_translate(api_base, timeout=None):
         raise ServerError("试译响应格式异常：%s" % json.dumps(data)[:300])
     if not text:
         raise ServerError("试译返回空内容")
+    if vision and "苹果" not in text and "蘋果" not in text:
+        raise ServerError("视觉试译未识别测试图中的 apple")
     return text
 
 

@@ -46,6 +46,7 @@ const localSetup = ref<LocalModelSetupStatus>({
 })
 const localMode = ref('auto')
 const localModelKey = ref('hymt2-1.8b')
+const enableVision = ref(false)
 const localCatalogInitialized = ref(false)
 const models = ref<string[]>([])
 const verification = ref<ModelVerificationResult | null>(null)
@@ -114,7 +115,8 @@ const localModeOptions = computed(() => [
   ...(localDevices.value?.gpu_supported
     ? (localDevices.value.devices || []).map((device) => ({
       value: `gpu:${device.index}`,
-      label: t('models.localGpuMode', { index: device.index, name: device.name }),
+      label: t('models.localGpuMode', { index: device.index, name: device.name })
+        + (device.vram_mib ? ` · ${(device.vram_mib / 1024).toFixed(1)} GiB` : ''),
     }))
     : []),
   { value: 'cpu', label: t('models.localCpuMode') },
@@ -359,9 +361,15 @@ async function verifyModel(): Promise<void> {
   }
 }
 
+watch(localModelKey, (key) => {
+  enableVision.value = Boolean(localCatalog.value?.models.find((item) => item.key === key)?.vision_enabled)
+})
+const selectedLocalModel = computed(() => localCatalog.value?.models.find((item) => item.key === localModelKey.value))
+
 function applyLocalCatalog(value: LocalModelCatalog): void {
   localCatalog.value = value
   if (!localCatalogInitialized.value) {
+    enableVision.value = Boolean(value.models.find((item) => item.key === value.current)?.vision_enabled)
     localModelKey.value = value.current || value.default || 'hymt2-1.8b'
     if (value.current_mode === 'cpu' || value.current_mode === 'auto') {
       localMode.value = value.current_mode
@@ -439,7 +447,7 @@ async function startLocalSetup(): Promise<void> {
   notice.value = ''
   try {
     if (!localDevices.value) await refreshLocalDevices()
-    localSetup.value = await api.setupLocalModel(localMode.value, localModelKey.value)
+    localSetup.value = await api.setupLocalModel(localMode.value, localModelKey.value, enableVision.value && !!selectedLocalModel.value?.supports_vision)
     notice.value = t('models.localSetupStarted')
     scheduleLocalSetupPolling()
   } catch (err) {
@@ -531,6 +539,11 @@ onMounted(load)
                     </option>
                     <option v-if="!localCatalog?.models?.length" value="hymt2-1.8b">Hy-MT2 1.8B</option>
                   </select>
+                </label>
+                <label v-if="selectedLocalModel?.supports_vision" class="flex flex-wrap items-center gap-2 text-sm text-ink">
+                  <input v-model="enableVision" type="checkbox" :disabled="localSetupRunning" />
+                  {{ t('models.visionEnable') }} · {{ formatSize(selectedLocalModel.mmproj_bytes ?? 0) }}
+                  <span v-if="selectedLocalModel.mmproj_cached">{{ t('models.localModelCached') }}</span>
                 </label>
                 <div class="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto_auto] sm:items-end">
                   <label class="block min-w-0 space-y-1.5 text-sm font-medium text-ink">

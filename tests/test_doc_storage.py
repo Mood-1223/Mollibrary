@@ -850,7 +850,8 @@ def test_migrate_v2_to_v3_adds_review_note(tmp_path):
 
     conn = storage.open_db(path)                      # ← v2 → v3 升级发生在这里
     assert "review_note" in _columns(conn, "page_states")
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == storage.SCHEMA_VERSION == 3
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == storage.SCHEMA_VERSION == 4
+    assert "edited_md" in _columns(conn, "vlm_pages")
     st = storage.get_page_state(conn, "old", 0)
     assert st["page_kind"] == "scanned" and st["needs_review"] == 1
     assert st["review_status"] == "flagged" and st["review_note"] is None

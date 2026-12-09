@@ -283,6 +283,9 @@ class _Runner:
             pass
 
     def run(self) -> int:
+        if self.cfg.vlm_enabled:
+            from . import vlm_pipeline
+            return vlm_pipeline.run(self)
         self._open_job()
         storage.set_document_state(
             self.conn, self.doc_id,

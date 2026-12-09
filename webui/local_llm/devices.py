@@ -187,8 +187,12 @@ def enumerate_runtime_gpus(server_path):
     for index, name in re.findall(r"^\s*Vulkan(\d+):\s*(.+)$", result.stdout, re.M):
         if re.search(r"llvmpipe|lavapipe|swiftshader|software", name, re.I):
             continue
-        name = re.sub(r"\s+\(\d+ MiB, \d+ MiB free\)\s*$", "", name).strip()
-        devices.append({"index": int(index), "name": name, "via": "Vulkan"})
+        memory = re.search(r"\s+\((\d+) MiB, (\d+) MiB free\)\s*$", name)
+        device = {"index": int(index), "name": name.strip(), "via": "Vulkan"}
+        if memory:
+            device.update(name=name[:memory.start()].strip(),
+                          vram_mib=int(memory[1]), free_vram_mib=int(memory[2]))
+        devices.append(device)
     return devices
 
 
