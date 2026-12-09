@@ -262,3 +262,19 @@ def test_setup_rejects_unknown_model_key():
             server.LocalModelSetupPayload(mode="auto", model_key="nonexistent-model"), tasks))
     assert exc.value.status_code == 400
     assert tasks.tasks == []
+
+
+def test_local_model_state_exposes_model_label(local_model_env):
+    import json
+    from webui.local_llm import manifest
+
+    (local_model_env / "local_model.json").write_text(json.dumps({
+        "api_base": "http://127.0.0.1:8724/v1",
+        "model": "hymt2-local",
+        "model_key": "translategemma-4b",
+        "device_label": "Test GPU",
+    }), encoding="utf-8")
+    st = server.local_model_state(probe=False)
+    assert st["model_name"] == "hymt2-local"
+    assert st["model_key"] == "translategemma-4b"
+    assert st["model_label"] == manifest.MODEL_CATALOG["translategemma-4b"]["label"]

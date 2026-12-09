@@ -222,7 +222,7 @@ function docStateVariant(state: string | null): 'default' | 'secondary' | 'destr
                 <Badge :tone="modelHealth.healthy ? 'green' : 'amber'">
                   {{ modelHealth.healthy ? t('dashboard.modelHealthy') : t('dashboard.modelUnhealthy') }}
                 </Badge>
-                <span v-if="modelHealth.model_name" class="truncate text-xs text-ink-soft">{{ modelHealth.model_name }}</span>
+                <span v-if="modelHealth.model_label || modelHealth.model_name" class="truncate text-xs text-ink-soft">{{ modelHealth.model_label || modelHealth.model_key || modelHealth.model_name }}</span>
               </div>
               <p v-if="!modelHealth.healthy && modelHealth.hint" class="text-xs leading-relaxed text-warn">{{ modelHealth.hint }}</p>
             </template>

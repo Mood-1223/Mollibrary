@@ -1,13 +1,18 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { BookOpen, Download, Languages, Play, Square, Wifi, WifiOff } from 'lucide-vue-next'
+import { BookOpen, Cpu, Download, Languages, LoaderCircle, Play, Square, Wifi, WifiOff } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Progress } from '@/components/ui/progress'
-import { api, downloadUrl, type AppConfig, type BookMeta, type BookRow, type LanguageRow, type LocalModelHealth, type OutputRow, type TaskStartPayload } from '../api'
+import {
+  api, downloadUrl,
+  type AppConfig, type BookMeta, type BookRow, type CloudProfile, type LanguageRow,
+  type LocalModelCatalog, type LocalModelHealth, type LocalModelSetupStatus,
+  type OutputRow, type TaskStartPayload,
+} from '../api'
 import { buildOnlyFilelist, buildTranslatePayload } from '../lib/translate-payload'
 import { errorMessage } from '../stores/library'
 import { useTaskStore } from '../stores/task'
@@ -25,8 +30,18 @@ const task = useTaskStore()
 const books = ref<BookRow[]>([])
 const languages = ref<LanguageRow[]>([])
 const config = ref<AppConfig | null>(null)
+const cloudProfiles = ref<CloudProfile[]>([])
+const selectedCloudProfileId = ref('')
+const switchingCloudProfile = ref(false)
 const localHealth = ref<LocalModelHealth | null>(null)
 const localHealthLoading = ref(false)
+const localCatalog = ref<LocalModelCatalog | null>(null)
+const selectedLocalModelKey = ref('')
+const localSetup = ref<LocalModelSetupStatus>({
+  state: 'idle', mode: '', error: '', started_at: null, finished_at: null,
+})
+const switchingLocalModel = ref(false)
+let localSetupPollTimer: ReturnType<typeof setTimeout> | null = null
 const meta = ref<BookMeta | null>(null)
 const metaError = ref<string | null>(null)
 const loading = ref(true)
@@ -77,13 +92,27 @@ const stateLabel = computed(() => {
   const state = task.status?.state ?? 'idle'
   return t(keys[state] ?? 'common.unavailable')
 })
+const activeLocalModelKey = computed(() =>
+  localHealth.value?.model_key || config.value?.local?.model_key || localCatalog.value?.current || '')
+const localSetupRunning = computed(() =>
+  localSetup.value.state === 'running' || localSetup.value.state === 'stopping'
+  || switchingLocalModel.value)
+const localModelMismatch = computed(() =>
+  form.model_source === 'local'
+  && !!selectedLocalModelKey.value
+  && !!activeLocalModelKey.value
+  && selectedLocalModelKey.value !== activeLocalModelKey.value)
 const startDisabled = computed(() =>
-  loading.value || busy.value || running.value || localHealthLoading.value || !form.book ||
-  (form.model_source === 'local' && (!localHealth.value?.available || !localHealth.value?.healthy)),
+  loading.value || busy.value || running.value || localHealthLoading.value
+  || localSetupRunning.value || switchingCloudProfile.value || !form.book
+  || (form.model_source === 'local' && (!localHealth.value?.available || !localHealth.value?.healthy || localModelMismatch.value)),
 )
 const modelSummary = computed(() => {
   if (form.model_source === 'local') {
-    return localHealth.value?.model_name || config.value?.local?.model_name || '—'
+    const key = activeLocalModelKey.value
+    const item = localCatalog.value?.models.find((m) => m.key === key)
+    return localHealth.value?.model_label || config.value?.local?.model_label || item?.label
+      || key || localHealth.value?.model_name || config.value?.local?.model_name || '—'
   }
   return config.value?.cloud?.model_name || t('studio.defaultModel')
 })
@@ -150,8 +179,97 @@ async function loadData(): Promise<void> {
     ? routeBook
     : books.value.some((book) => book.name === form.book) ? form.book : (books.value[0]?.name ?? '')
   loading.value = false
+  void loadCloudProfiles()
   if (form.book) await loadMeta(form.book)
-  if (form.model_source === 'local') await checkLocalHealth()
+  if (form.model_source === 'local') await Promise.all([checkLocalHealth(), loadLocalCatalog(), refreshLocalSetupStatus()])
+}
+
+async function loadCloudProfiles(): Promise<void> {
+  if (typeof api.cloudProfiles !== 'function') return
+  try {
+    const res = await api.cloudProfiles()
+    cloudProfiles.value = res.profiles || []
+    selectedCloudProfileId.value = res.active_id || ''
+  } catch {
+    // 非致命：保持只读摘要
+  }
+}
+
+async function onCloudProfileChange(): Promise<void> {
+  const id = selectedCloudProfileId.value
+  if (!id || typeof api.activateCloudProfile !== 'function') return
+  switchingCloudProfile.value = true
+  pageError.value = null
+  try {
+    const res = await api.activateCloudProfile(id)
+    cloudProfiles.value = res.profiles || []
+    selectedCloudProfileId.value = res.active_id || ''
+    config.value = await api.config()
+  } catch (err) {
+    pageError.value = errorMessage(err)
+  } finally {
+    switchingCloudProfile.value = false
+  }
+}
+
+async function loadLocalCatalog(syncSelection = false): Promise<void> {
+  if (typeof api.localModelCatalog !== 'function') return
+  try {
+    const res = await api.localModelCatalog()
+    localCatalog.value = res
+    if (syncSelection || !selectedLocalModelKey.value) {
+      selectedLocalModelKey.value = res.current || res.default || ''
+    }
+  } catch {
+    // 非致命：回落到健康接口返回的名称
+  }
+}
+
+function stopLocalSetupPolling(): void {
+  if (localSetupPollTimer !== null) clearTimeout(localSetupPollTimer)
+  localSetupPollTimer = null
+}
+
+function scheduleLocalSetupPolling(): void {
+  stopLocalSetupPolling()
+  if (!['running', 'stopping'].includes(localSetup.value.state)) return
+  localSetupPollTimer = setTimeout(() => void refreshLocalSetupStatus(), 2000)
+}
+
+async function refreshLocalSetupStatus(): Promise<void> {
+  if (typeof api.localModelSetupStatus !== 'function') return
+  const wasBusy = ['running', 'stopping'].includes(localSetup.value.state)
+  try {
+    localSetup.value = await api.localModelSetupStatus()
+    if (['running', 'stopping'].includes(localSetup.value.state)) scheduleLocalSetupPolling()
+    else {
+      stopLocalSetupPolling()
+      if (wasBusy) {
+        await Promise.all([
+          checkLocalHealth(),
+          loadLocalCatalog(true),
+          api.config().then((v) => { config.value = v }).catch(() => {}),
+        ])
+      }
+    }
+  } catch {
+    stopLocalSetupPolling()
+  }
+}
+
+async function switchLocalModel(): Promise<void> {
+  if (!selectedLocalModelKey.value || typeof api.setupLocalModel !== 'function') return
+  switchingLocalModel.value = true
+  pageError.value = null
+  try {
+    const mode = localCatalog.value?.current_mode || 'auto'
+    localSetup.value = await api.setupLocalModel(mode, selectedLocalModelKey.value)
+    scheduleLocalSetupPolling()
+  } catch (err) {
+    pageError.value = errorMessage(err)
+  } finally {
+    switchingLocalModel.value = false
+  }
 }
 
 async function loadMeta(bookName: string): Promise<void> {
@@ -195,10 +313,15 @@ watch(() => route.query.book, (name) => {
   if (typeof name === 'string' && books.value.some((book) => book.name === name)) form.book = name
 })
 watch(() => form.model_source, (source) => {
-  if (source === 'local') void checkLocalHealth()
+  if (source === 'local') {
+    void checkLocalHealth()
+    void loadLocalCatalog()
+    void refreshLocalSetupStatus()
+  }
   if (source === 'cloud' && form.translation_profile !== 'standard') form.translation_profile = 'standard'
 })
 
+onUnmounted(stopLocalSetupPolling)
 onMounted(loadData)
 task.useStreamLifetime()
 
@@ -300,17 +423,64 @@ function statusTime(value: number | null | undefined): string {
                 <Button type="button" size="sm" :variant="form.model_source === 'cloud' ? 'default' : 'outline'" @click="form.model_source = 'cloud'">{{ t('studio.cloud') }}</Button>
                 <Button type="button" size="sm" :variant="form.model_source === 'local' ? 'default' : 'outline'" @click="form.model_source = 'local'">{{ t('studio.local') }}</Button>
               </div>
-              <div v-if="form.model_source === 'cloud'" class="rounded-md border border-line bg-panel-soft px-3 py-2 text-xs text-ink-soft">
-                <p>{{ t('studio.model') }}: <span class="text-ink">{{ modelSummary }}</span></p>
+              <div v-if="form.model_source === 'cloud'" class="space-y-2 rounded-md border border-line bg-panel-soft px-3 py-2 text-xs text-ink-soft">
+                <label v-if="cloudProfiles.length > 0" class="block space-y-1 text-xs font-medium text-ink">
+                  <span>{{ t('studio.cloudProfile') }}</span>
+                  <select
+                    v-model="selectedCloudProfileId"
+                    class="w-full rounded-md border border-line bg-panel px-2.5 py-1.5 text-sm font-normal text-ink"
+                    :disabled="loading || running || switchingCloudProfile"
+                    @change="void onCloudProfileChange()"
+                  >
+                    <option v-for="profile in cloudProfiles" :key="profile.id" :value="profile.id">
+                      {{ profile.name }}{{ profile.model_name ? ` (${profile.model_name})` : '' }}
+                    </option>
+                  </select>
+                </label>
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <p>{{ t('studio.model') }}: <span class="text-ink">{{ modelSummary }}</span></p>
+                  <RouterLink to="/models" class="text-pine hover:underline">{{ t('studio.manageModels') }}</RouterLink>
+                </div>
                 <p>{{ t(config?.cloud?.api_key_set ? 'studio.cloudKeyReady' : 'studio.cloudKeyMissing') }}</p>
                 <p v-if="config?.cloud?.api_base" class="break-all">{{ config.cloud.api_base }}</p>
               </div>
-              <div v-else class="rounded-md border border-line bg-panel-soft px-3 py-2 text-xs text-ink-soft" role="status">
-                <p class="flex items-center gap-1.5">
-                  <Badge :tone="localHealth?.healthy ? 'green' : 'amber'">{{ localHealth?.healthy ? t('studio.localReady') : t('studio.localUnavailable') }}</Badge>
-                  <span>{{ modelSummary }}</span>
-                </p>
-                <p v-if="localHealthLoading" class="mt-1">{{ t('studio.checkingLocal') }}</p>
+              <div v-else class="space-y-2 rounded-md border border-line bg-panel-soft px-3 py-2 text-xs text-ink-soft" role="status">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <p class="flex items-center gap-1.5">
+                    <Badge :tone="localHealth?.healthy ? 'green' : 'amber'">{{ localHealth?.healthy ? t('studio.localReady') : t('studio.localUnavailable') }}</Badge>
+                    <span class="text-ink">{{ modelSummary }}</span>
+                  </p>
+                  <RouterLink to="/models" class="text-pine hover:underline">{{ t('studio.manageModels') }}</RouterLink>
+                </div>
+                <div v-if="localCatalog?.models?.length" class="flex flex-wrap items-end gap-2 pt-1">
+                  <label class="min-w-0 flex-1 space-y-1 text-xs font-medium text-ink">
+                    <span>{{ t('studio.localModel') }}</span>
+                    <select
+                      v-model="selectedLocalModelKey"
+                      class="w-full rounded-md border border-line bg-panel px-2.5 py-1.5 text-sm font-normal text-ink"
+                      :disabled="localSetupRunning || running"
+                    >
+                      <option v-for="item in localCatalog.models" :key="item.key" :value="item.key">
+                        {{ item.label }}{{ item.cached ? ` · ${t('studio.localModelCached')}` : '' }}
+                      </option>
+                    </select>
+                  </label>
+                  <Button
+                    v-if="localModelMismatch || !localHealth?.healthy || localSetupRunning"
+                    type="button"
+                    size="sm"
+                    :disabled="localSetupRunning || running || !selectedLocalModelKey"
+                    @click="void switchLocalModel()"
+                  >
+                    <LoaderCircle v-if="localSetupRunning" class="size-3.5 animate-spin" />
+                    <Cpu v-else class="size-3.5" />
+                    {{ localSetupRunning ? t('studio.switchingLocalModel') : t('studio.switchLocalModel') }}
+                  </Button>
+                </div>
+                <p v-if="localSetup.state === 'running'" class="text-xs text-ink-soft">{{ t('models.localSetupProgressHint') }}</p>
+                <p v-else-if="localSetup.state === 'failed' && localSetup.error" class="wrap-anywhere text-xs text-danger" role="alert">{{ localSetup.error }}</p>
+                <p v-else-if="localModelMismatch" class="text-xs text-warn">{{ t('studio.localModelNotLoaded') }}</p>
+                <p v-else-if="localHealthLoading" class="mt-1">{{ t('studio.checkingLocal') }}</p>
                 <p v-else-if="localHealth?.hint" class="mt-1">{{ localHealth.hint }}</p>
               </div>
             </fieldset>
@@ -463,7 +633,10 @@ function statusTime(value: number | null | undefined): string {
                 <Square class="size-4" />{{ t('studio.stop') }}
               </Button>
             </div>
-            <p v-if="form.model_source === 'local' && !localHealth?.healthy" class="text-xs text-warn">
+            <p v-if="form.model_source === 'local' && localModelMismatch" class="text-xs text-warn">
+              {{ t('studio.localModelNotLoaded') }}
+            </p>
+            <p v-else-if="form.model_source === 'local' && !localHealth?.healthy" class="text-xs text-warn">
               {{ localHealth?.hint || t('studio.localUnavailable') }}
             </p>
             <p v-if="!form.book" class="text-center text-xs text-ink-soft">

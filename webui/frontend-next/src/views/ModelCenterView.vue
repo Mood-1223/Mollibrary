@@ -89,7 +89,7 @@ const activeLocalModelLabel = computed(() => {
   const key = localHealth.value?.model_key || localCatalog.value?.current || ''
   const item = localCatalog.value?.models.find((m) => m.key === key)
   if (item) return item.label
-  return key || localHealth.value?.model_name || ''
+  return localHealth.value?.model_label || key || localHealth.value?.model_name || ''
 })
 const localModeOptions = computed(() => [
   { value: 'auto', label: t('models.localAutoMode') },
