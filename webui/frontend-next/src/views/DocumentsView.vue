@@ -436,8 +436,7 @@ onUnmounted(() => {
         <CardDescription>{{ t('documents.capabilitiesHint') }}</CardDescription>
       </CardHeader>
       <CardContent class="flex flex-wrap gap-2 text-xs">
-        <!-- 对象 v-for 解构是 (value, key)：label='PyMuPDF'（展示名），key='pymupdf'（info 字段名） -->
-        <span v-for="(label, key) in { pymupdf: 'PyMuPDF', rapidocr: 'RapidOCR', tesseract: 'Tesseract', calibre: 'Calibre', ebooklib: 'ebooklib' }" :key="key"
+        <span v-for="(key, label) in { pymupdf: 'PyMuPDF', rapidocr: 'RapidOCR', tesseract: 'Tesseract', calibre: 'Calibre', ebooklib: 'ebooklib' }" :key="key"
           class="rounded-full border px-2.5 py-1" :class="info?.[key] ? 'border-pine/40 bg-accent-soft text-pine' : 'border-line text-ink-soft'">
           {{ label }} · {{ info?.[key] ? t('documents.available') : t('common.unavailable') }}
         </span>
