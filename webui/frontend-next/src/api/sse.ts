@@ -16,6 +16,7 @@ export interface DocumentStreamHandlers {
   onStatus: (status: import('./documents').DocumentTaskStatus) => void
   onLog?: (event: Record<string, unknown>) => void
   onOpen?: () => void
+  onReconnectDelay?: (ms: number) => void
 }
 
 type EventSourceCtor = new (url: string) => EventSourceLike
@@ -130,6 +131,7 @@ export function createDocumentStream(
       if (closed) return
       const delay = backoff[Math.min(attempt, backoff.length - 1)]!
       attempt += 1
+      handlers.onReconnectDelay?.(delay)
       timer = setTimeout(connect, delay)
     }
   }

@@ -102,6 +102,15 @@ export interface VisionPage {
   raw_markdown?: string
   edited_md?: string | null
   error_msg?: string
+  model_key?: string
+  duration_ms?: number
+  finish_reason?: string
+}
+
+export interface VisionReadiness {
+  ready: boolean
+  reason?: 'pdf_missing' | 'model_unavailable'
+  model_key?: string
 }
 
 export interface VisionPages {
@@ -148,6 +157,8 @@ const docQuery = (id: string) => ({ id })
 
 export const documentApi = {
   info: () => get<Record<string, unknown>>('/api/doc/info'),
+  visionReadiness: () => get<VisionReadiness>('/api/doc/vision/readiness'),
+  pageCount: (id: string) => get<{ page_count: number }>('/api/doc/page_count', { id }),
   upload: (file: File, onProgress: (pct: number) => void) =>
     uploadFile<{ doc_id: string; duplicate: boolean; filename: string }>('/api/doc/upload', file, onProgress),
   list: (limit = 200) => get<{ documents: DocumentRow[] }>('/api/doc/documents', { limit }),

@@ -430,6 +430,43 @@ async def doc_info() -> dict:
     }
 
 
+def _vision_readiness() -> dict:
+    if not analyzer.pymupdf_available():
+        return {"ready": False, "reason": "pdf_missing"}
+    from . import vlm_translator
+    try:
+        _, model_key = vlm_translator.connection()
+    except RuntimeError:
+        return {"ready": False, "reason": "model_unavailable"}
+    return {"ready": True, "model_key": model_key}
+
+
+@router.get("/api/doc/vision/readiness")
+async def vision_readiness() -> dict:
+    return await _loop().run_in_executor(None, _vision_readiness)
+
+
+@router.get("/api/doc/page_count")
+async def pdf_page_count(id: str) -> dict:
+    doc_id = _safe_doc_id(id)
+    row = await _db_call(_get_row, doc_id)
+
+    def read_count() -> dict:
+        if not analyzer.pymupdf_available():
+            raise HTTPException(409, "请先安装 PyMuPDF。")
+        import pymupdf
+        source = _safe_doc_path(doc_id, str(row.get("source_pdf") or ""))
+        try:
+            with pymupdf.open(source) as pdf:
+                if pdf.needs_pass:
+                    raise ValueError("请先解锁 PDF。")
+                return {"page_count": len(pdf)}
+        except (ValueError, RuntimeError, OSError) as exc:
+            raise HTTPException(400, f"无法读取 PDF 页数：{exc}") from exc
+
+    return await _loop().run_in_executor(None, read_count)
+
+
 # ---------------------------------------------------------------------------
 # GET /api/doc/parse_info —— extract 阶段解析器路由报告（additive）
 # ---------------------------------------------------------------------------
@@ -733,6 +770,11 @@ async def start_document(p: DocStartPayload) -> dict:
     row = await _db_call(_get_row, doc_id)
     cfg = _cfg_from_start_payload(p, row)
     if cfg.vlm_enabled:
+        readiness = await vision_readiness()
+        if not readiness["ready"]:
+            detail = ("请先安装 PyMuPDF，再启动视觉直译。" if readiness["reason"] == "pdf_missing"
+                      else "请先在模型中心启用 Index-Translate 视觉翻译，并等待测试图通过。")
+            raise HTTPException(409, detail)
         from . import vlm_renderer
         import pymupdf
         cfg.pdf = str(_safe_doc_path(doc_id, cfg.pdf))

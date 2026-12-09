@@ -231,9 +231,10 @@ onMounted(async () => {
   } finally {
     checkingMode.value = false
   }
+  void documentApi.info().then((value) => { info.value = value }).catch(() => undefined)
   if (vision.value) return
   window.addEventListener('keydown', onKey)
-  void Promise.all([loadList(), documentApi.info().then((value) => { info.value = value }).catch(() => undefined)])
+  void loadList()
 })
 onUnmounted(() => window.removeEventListener('keydown', onKey))
 </script>
@@ -248,7 +249,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKey))
       <div v-if="!vision && !checkingMode" class="flex items-center gap-2"><Button variant="outline" size="icon" :disabled="bundle?.prev_page == null" :aria-label="t('review.previousPage')" @click="bundle?.prev_page != null && loadPage(bundle.prev_page)"><ChevronLeft class="h-4 w-4" /></Button><Button variant="outline" size="icon" :disabled="bundle?.next_page == null" :aria-label="t('review.nextPage')" @click="bundle?.next_page != null && loadPage(bundle.next_page)"><ChevronRight class="h-4 w-4" /></Button><Button :disabled="!dirtyBlocks.length || saving" @click="savePage"><Save class="mr-2 h-4 w-4" />{{ saving ? t('review.saving') : t('review.savePage') }}</Button></div>
     </header>
 
-    <VisionDocumentReview v-if="vision" :doc-id="docId" :initial="vision" />
+    <VisionDocumentReview v-if="vision" :key="docId" :doc-id="docId" :initial="vision" :can-calibre="canCalibre" />
     <p v-else-if="checkingMode" class="text-sm text-ink-soft">{{ t('common.loading') }}</p>
     <template v-else>
     <div v-if="error" role="alert" class="rounded-md border border-danger/30 bg-danger/5 px-4 py-3 text-sm text-danger">{{ error }}</div>

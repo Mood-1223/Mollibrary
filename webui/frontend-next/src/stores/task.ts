@@ -42,6 +42,7 @@ export const useTaskStore = defineStore('task', () => {
     if (handle === null) {
       void refreshOnce()
       void hydrateLogs()
+      if (typeof EventSource === 'undefined') return
       handle = createTaskStream({
         onStatus: (s) => {
           status.value = s
@@ -52,12 +53,12 @@ export const useTaskStore = defineStore('task', () => {
           void refreshOnce()
           void hydrateLogs()
         },
+        onReconnectDelay: () => { connected.value = false },
         onLog: (line) => {
           logs.value.push(line)
           if (logs.value.length > LOG_CAP) logs.value.splice(0, logs.value.length - LOG_CAP)
         },
       })
-      connected.value = true
     }
   }
 

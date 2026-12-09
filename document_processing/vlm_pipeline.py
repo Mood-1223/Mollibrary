@@ -37,7 +37,8 @@ def _scope(cfg, source: Path) -> str:
 
 
 def pages(conn, cfg, number: int | None = None, *, include_text: bool = True) -> list[dict]:
-    fields = "*" if include_text else "page_number, split_part, status, edited_md IS NOT NULL AS edited"
+    fields = ("*" if include_text else
+              "page_number, split_part, status, model_key, duration_ms, edited_md IS NOT NULL AS edited")
     sql = f"SELECT {fields} FROM vlm_pages WHERE document_id = ? AND scope = ?"
     params = [cfg.doc_id, cfg.vlm_scope]
     if number is not None:
@@ -87,10 +88,12 @@ def _translate_region(client, url, cfg, page, clip, image, text):
                    for half in vlm_renderer.halves(clip))
     total_in = result.tokens_in + left.tokens_in + right.tokens_in
     total_out = result.tokens_out + left.tokens_out + right.tokens_out
-    if any(part.reason in ("length", "invalid") for part in (left, right)):
+    if any(part.reason in vlm_translator.REVIEW_REASONS and part.reason != "drawing_code"
+           for part in (left, right)):
         return vlm_translator.Completion(result.text, "length", total_in, total_out)
     joined = vlm_translator.join_overlapping(left.text, right.text, cfg.vlm_output == "bilingual")
-    return vlm_translator.Completion(joined, "split", total_in, total_out)
+    reason = "drawing_code" if "drawing_code" in (left.reason, right.reason) else "split"
+    return vlm_translator.Completion(joined, reason, total_in, total_out)
 
 
 def _process_page(conn, client, url, cfg, page, *, reuse):
@@ -114,9 +117,8 @@ def _process_page(conn, client, url, cfg, page, *, reuse):
                 image = b"" if text else vlm_renderer.render(page, clip)
                 image_hash = hashlib.sha256(image or text.encode()).hexdigest()
                 result = _translate_region(client, url, cfg, page, clip, image, text)
-                if result.reason in ("length", "invalid"):
-                    error = "输出截断、复读、为空或格式不完整"
-                else:
+                error = vlm_translator.REVIEW_REASONS.get(result.reason, "")
+                if not error:
                     status = "done"
         except httpx.HTTPStatusError as exc:
             error = f"本地模型返回 HTTP {exc.response.status_code}"
@@ -224,15 +226,18 @@ def run(runner) -> int:
         rows.sort(key=lambda row: (row["page_number"], row["split_part"]))
         needs_review = {r["page_number"] for r in rows
                         if r["status"] == "needs_review" and r["edited_md"] is None}
-        has_text = any((r["edited_md"] or (r["raw_markdown"] if r["status"] == "done" else "")).strip()
-                       for r in rows)
+        has_text = any(
+            (row["edited_md"] or row["raw_markdown"]).strip()
+            for row in rows
+            if row["edited_md"] is not None or row["status"] == "done" or row.get("finish_reason") == "drawing_code"
+        )
         if not has_text or (cfg.mode == "review" and not cfg.from_review):
             storage.set_document_state(conn, cfg.doc_id, "awaiting_review", stage="vlm")
             models.emit_await_review("请检查视觉直译页后重新打包 EPUB", len(needs_review))
             runner._close_job(0, "awaiting_review")
             return 0
         if needs_review:
-            models.emit_log(f"{len(needs_review)} 页仍待校对，EPUB 中已标明缺页位置", "warn")
+            models.emit_log(f"{len(needs_review)} 页仍待校对，请检查 EPUB 中的待校对标记", "warn")
         runner.current_stage = "epub"
         models.emit_stage("epub", "start")
         outputs, missing = _build_outputs(conn, cfg, pdf, rows, indices, source)
