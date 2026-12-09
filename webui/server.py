@@ -2928,7 +2928,7 @@ class StartPayload(BaseModel):
 
 @app.post("/api/task/start")
 async def task_start(p: StartPayload) -> dict:
-    if p.translation_profile not in {"standard", "hymt_fast", "hymt_literary"}:
+    if p.translation_profile not in {"standard", "inst_trans", "hymt_fast", "hymt_literary"}:
         raise HTTPException(400, "未知的翻译策略")
     if not 0 <= p.max_segment_chars <= 5000:
         raise HTTPException(400, "智能分段长度应在 0 到 5000 之间")

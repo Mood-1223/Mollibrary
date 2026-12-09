@@ -349,7 +349,7 @@ export interface TaskStartPayload {
   language: string
   source_language: string
   temperature: number
-  translation_profile: 'standard' | 'hymt_fast' | 'hymt_literary'
+  translation_profile: 'standard' | 'inst_trans' | 'hymt_fast' | 'hymt_literary'
   max_segment_chars: number
   single_sentence: boolean
   single_translate: boolean
@@ -383,7 +383,7 @@ export interface ConfigUpdatePayload {
   }
   temperature?: number
   prompt?: string
-  translation_profile?: 'standard' | 'hymt_fast' | 'hymt_literary'
+  translation_profile?: 'standard' | 'inst_trans' | 'hymt_fast' | 'hymt_literary'
   max_segment_chars?: number
   single_sentence?: boolean
   glossary?: boolean
@@ -427,7 +427,7 @@ export interface ModelVerificationPayload {
   api_base: string
   model_name: string
   api_style: '' | 'openai' | 'anthropic'
-  translation_profile: 'standard' | 'hymt_fast' | 'hymt_literary'
+  translation_profile: 'standard' | 'inst_trans' | 'hymt_fast' | 'hymt_literary'
   language: string
   source_language: string
 }

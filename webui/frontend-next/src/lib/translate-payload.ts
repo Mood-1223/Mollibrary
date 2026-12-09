@@ -2,7 +2,7 @@ import type { TaskStartPayload } from '../api'
 
 export type TranslateOrder = 'original_first' | 'translation_first' | 'single'
 export type ModelSource = 'cloud' | 'local'
-export type TranslationProfile = 'standard' | 'hymt_fast' | 'hymt_literary'
+export type TranslationProfile = 'standard' | 'inst_trans' | 'hymt_fast' | 'hymt_literary'
 
 export interface TranslateFormState {
   book: string

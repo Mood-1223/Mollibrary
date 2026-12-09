@@ -67,4 +67,10 @@ describe('model settings payload', () => {
     expect(effectiveApiStyle('openai', 'https://gateway.test/anthropic')).toBe('openai')
     expect(buildVerificationPayload(form(), 'masked').api_style).toBe('openai')
   })
+
+  it('keeps inst_trans profile enabled for both cloud and local verification', () => {
+    expect(buildVerificationPayload(form({ modelSource: 'cloud', profile: 'inst_trans' }), 'k').translation_profile).toBe('inst_trans')
+    expect(buildVerificationPayload(form({ modelSource: 'local', profile: 'inst_trans' }), '').translation_profile).toBe('inst_trans')
+    expect(buildVerificationPayload(form({ modelSource: 'cloud', profile: 'hymt_fast' }), 'k').translation_profile).toBe('standard')
+  })
 })

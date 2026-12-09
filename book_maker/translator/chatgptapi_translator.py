@@ -116,7 +116,7 @@ class ChatGPTAPI(Base):
         self.quality_flagged = 0
         self.quality_repairs = 0
         self.translation_profile = translation_profile or "standard"
-        if self.translation_profile not in {"standard", "hymt_fast", "hymt_literary"}:
+        if self.translation_profile not in {"standard", "inst_trans", "hymt_fast", "hymt_literary"}:
             raise ValueError(f"unsupported translation profile: {self.translation_profile}")
         self.source_language = (source_language or "").strip() or None
         if self.source_language and self.source_language.lower() == "auto":
@@ -159,42 +159,87 @@ class ChatGPTAPI(Base):
     def rotate_model(self):
         self.model = next(self.model_list)
 
-    def create_messages(self, text, intermediate_messages=None):
-        # Hy-MT2 会把尾部追加的指令回显成译文（真实跑书出现 57 处字面
-        # 「[目标语言要求]」残留），并实测无视置尾的简体字形约束输出繁体；
-        # 官方 Hy-MT 模板路径与本地回环端点因此都把字形约束作为指令放在
-        # 载荷之前。云端端点的 standard/自定义模板保持原有末尾追加。
-        before_source = False
-        if self.translation_profile.startswith("hymt_") and not self.custom_prompt:
-            template = (
-                self.HYMT_PROMPT_WITH_SOURCE if self.source_language else self.HYMT_PROMPT
+    def _build_inst_trans_content(self, text, glossary_block="", extra_note=""):
+        """Index-Translate 风格的分层约束模板（硬性要求/注意前置，源文置尾）。
+        硬性要求前置既契合 Index-Translate 指令遵循格式，也避免小模型回显尾随指令，
+        同时最大化 llama.cpp KV 前缀缓存命中率。"""
+        if self.source_language:
+            header = (
+                f"请将以下{self.source_language}文本翻译为{self.language}，"
+                "直接输出翻译结果，不要进行任何解释。"
             )
-            before_source = True
         else:
-            template = self.prompt_template
-            if not self.custom_prompt and self.source_language:
-                template = self.DEFAULT_PROMPT_WITH_SOURCE
-            # 非简体目标没有指令可注入，此标志不改变任何提示内容
-            before_source = self.api_base_is_loopback
-        content = template.format(
-            text=text,
-            language=self.language,
-            crlf="\n",
-            # 自定义模板含 {source_language} 时在此替换；不含则此参数被忽略（继续兼容）
-            source_language=self.source_language or self.AUTO_SOURCE_DISPLAY,
+            header = (
+                f"请将以下文本翻译为{self.language}，"
+                "直接输出翻译结果，不要进行任何解释。"
+            )
+        hard_rules = [
+            "仅输出译文，不要复述源文、不要添加任何说明或标签；",
+            "严格保留源文中的数字、专有名词、脚注编号、代码与行内标点结构；",
+        ]
+        directive = self.build_target_language_directive()
+        if directive:
+            hard_rules.append(directive.strip())
+        if glossary_block:
+            hard_rules.append(f"严格遵循以下术语对照：\n{glossary_block}")
+        soft_notes = ["保持行文自然流畅，贴合原文语域与文风。"]
+        if extra_note:
+            soft_notes.append(extra_note.strip())
+        hard_section = "\n".join(f"- {r}" for r in hard_rules)
+        soft_section = "\n".join(f"- {n}" for n in soft_notes)
+        return (
+            f"{header}\n"
+            f"【硬性要求】\n{hard_section}\n"
+            f"【注意】\n{soft_section}\n"
+            f"【源文】\n{text}"
         )
-        content = self.apply_target_language_directive(content, before_source=before_source)
 
+    def create_messages(self, text, intermediate_messages=None):
         sys_content = self.system_content or self.prompt_sys_msg.format(crlf="\n")
         glossary_block = self.build_glossary_block(text)
-        if glossary_block and self.translation_profile.startswith("hymt_"):
-            # Hy-MT2 is trained without a system prompt.  Its official
-            # terminology instruction places the term pairs before the task.
-            content = f"Reference the following translations:\n{glossary_block}\n\n{content}"
-        elif glossary_block:
-            sys_content = (
-                f"{sys_content}\n\n{glossary_block}" if sys_content else glossary_block
+        # inst_trans 分层约束模式：若用户未填含 {text} 的完整模板，使用分层结构；
+        # 若用户填了不含 {text} 的纯文字（如文风说明），自动并入【注意】。
+        if self.translation_profile == "inst_trans" and not (
+            self.custom_prompt and "{text}" in self.prompt_template
+        ):
+            extra_note = self.prompt_template if self.custom_prompt else ""
+            content = self._build_inst_trans_content(
+                text, glossary_block=glossary_block, extra_note=extra_note
             )
+        else:
+            # Hy-MT2 会把尾部追加的指令回显成译文（真实跑书出现 57 处字面
+            # 「[目标语言要求]」残留），并实测无视置尾的简体字形约束输出繁体；
+            # 官方 Hy-MT 模板路径与本地回环端点因此都把字形约束作为指令放在
+            # 载荷之前。云端端点的 standard/自定义模板保持原有末尾追加。
+            before_source = False
+            if self.translation_profile.startswith("hymt_") and not self.custom_prompt:
+                template = (
+                    self.HYMT_PROMPT_WITH_SOURCE if self.source_language else self.HYMT_PROMPT
+                )
+                before_source = True
+            else:
+                template = self.prompt_template
+                if not self.custom_prompt and self.source_language:
+                    template = self.DEFAULT_PROMPT_WITH_SOURCE
+                # 非简体目标没有指令可注入，此标志不改变任何提示内容
+                before_source = self.api_base_is_loopback
+            content = template.format(
+                text=text,
+                language=self.language,
+                crlf="\n",
+                # 自定义模板含 {source_language} 时在此替换；不含则此参数被忽略（继续兼容）
+                source_language=self.source_language or self.AUTO_SOURCE_DISPLAY,
+            )
+            content = self.apply_target_language_directive(content, before_source=before_source)
+
+            if glossary_block and self.translation_profile.startswith("hymt_"):
+                # Hy-MT2 is trained without a system prompt.  Its official
+                # terminology instruction places the term pairs before the task.
+                content = f"Reference the following translations:\n{glossary_block}\n\n{content}"
+            elif glossary_block:
+                sys_content = (
+                    f"{sys_content}\n\n{glossary_block}" if sys_content else glossary_block
+                )
         messages = []
         if sys_content:
             messages.append({"role": "system", "content": sys_content})
@@ -226,6 +271,9 @@ class ChatGPTAPI(Base):
         }
         if self.translation_profile.startswith("hymt_"):
             request.update({"temperature": 0.7, "top_p": 0.6, "max_tokens": 4096})
+        elif self.translation_profile == "inst_trans" and self.api_base_is_loopback:
+            # Index-Translate 官方推荐本地贪心解码（temperature=0）
+            request.update({"temperature": 0.0, "max_tokens": 4096})
         completion = self.openai_client.chat.completions.create(
             **request,
         )

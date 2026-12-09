@@ -296,7 +296,7 @@ def main():
     )
     parser.add_argument(
         "--translation-profile",
-        choices=["standard", "hymt_fast", "hymt_literary"],
+        choices=["standard", "inst_trans", "hymt_fast", "hymt_literary"],
         default="standard",
         help="translation pipeline profile",
     )

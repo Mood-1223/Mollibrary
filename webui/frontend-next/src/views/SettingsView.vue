@@ -83,7 +83,9 @@ function safeExportPayload(value: AppConfig): ConfigUpdatePayload {
     },
     temperature: value.temperature,
     prompt: value.prompt,
-    translation_profile: value.translation_profile === 'hymt_fast' || value.translation_profile === 'hymt_literary'
+    translation_profile: value.translation_profile === 'inst_trans'
+      || value.translation_profile === 'hymt_fast'
+      || value.translation_profile === 'hymt_literary'
       ? value.translation_profile : 'standard',
     max_segment_chars: value.max_segment_chars,
     single_sentence: value.single_sentence,
@@ -164,7 +166,7 @@ function validateImport(value: unknown): ConfigUpdatePayload {
     payload.max_segment_chars = length
   }
   if (source.translation_profile !== undefined) {
-    if (!['standard', 'hymt_fast', 'hymt_literary'].includes(String(source.translation_profile))) throw new Error(t('settings.invalidConfig'))
+    if (!['standard', 'inst_trans', 'hymt_fast', 'hymt_literary'].includes(String(source.translation_profile))) throw new Error(t('settings.invalidConfig'))
     payload.translation_profile = source.translation_profile as ConfigUpdatePayload['translation_profile']
   }
   for (const key of ['single_sentence', 'glossary', 'use_context', 'single_translate', 'translation_first'] as const) {
