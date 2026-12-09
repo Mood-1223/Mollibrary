@@ -74,10 +74,29 @@ MODEL_CATALOG = {
         "bytes": 4624950272,
         "ngl": 24,
     },
+    "index-translate-2b": {
+        "label": "Index-Translate 2B（Bilibili，轻量多语，约 1.3 GB）",
+        "repo": "IndexTeam/Index-Translate-2B-GGUF",
+        "file": "Index-Translate-2B.Q4_K_M.gguf",
+        "sha256": "044b313d29342bd3b2c77cbb64023ca0d209bd9b3247763f9d162767ef2d746a",
+        "bytes": 1312164352,
+        "ngl": 24,
+        "extra_args": ["--jinja", "--chat-template-kwargs", '{"enable_thinking":false}'],
+    },
+    "index-translate-9b": {
+        "label": "Index-Translate 9B（Bilibili，高质量，约 5.8 GB，建议 8G+ 显存）",
+        "repo": "IndexTeam/Index-Translate-9B-GGUF",
+        "file": "Index-Translate-9B.Q4_K_M.gguf",
+        "sha256": "9cc6758b0007f4cbf42ea3400768cbff91ae74ef8d640e467158348426d33713",
+        "bytes": 5780090304,
+        "ngl": 28,
+        "extra_args": ["--jinja", "--chat-template-kwargs", '{"enable_thinking":false}'],
+    },
 }
 DEFAULT_MODEL_KEY = "hymt2-1.8b"
 MODEL_KEY = DEFAULT_MODEL_KEY
 MODEL_NGL = 16
+MODEL_EXTRA_ARGS = ()
 
 # 依次尝试；任一镜像下载成功且校验通过即用。BBM_HF_MIRROR 环境变量可前置自定义镜像。
 MODEL_URLS = [
@@ -88,13 +107,14 @@ MODEL_URLS = [
 
 def select_model(key):
     """选择目录中的模型，重绑模块级 MODEL_* 常量（其他模块按属性读取）。"""
-    global MODEL_KEY, MODEL_REPO, MODEL_FILE, MODEL_SHA256, MODEL_BYTES, MODEL_URLS, MODEL_NGL
+    global MODEL_KEY, MODEL_REPO, MODEL_FILE, MODEL_SHA256, MODEL_BYTES, MODEL_URLS, MODEL_NGL, MODEL_EXTRA_ARGS
     key = (key or DEFAULT_MODEL_KEY).strip().lower()
     if key not in MODEL_CATALOG:
         raise ValueError("未知本地模型 %r，可选：%s" % (key, ", ".join(MODEL_CATALOG)))
     m = MODEL_CATALOG[key]
     MODEL_KEY, MODEL_REPO, MODEL_FILE = key, m["repo"], m["file"]
     MODEL_SHA256, MODEL_BYTES, MODEL_NGL = m["sha256"], m["bytes"], m["ngl"]
+    MODEL_EXTRA_ARGS = tuple(m.get("extra_args") or ())
     MODEL_URLS = [
         "https://huggingface.co/%s/resolve/main/%s" % (MODEL_REPO, MODEL_FILE),
         "https://hf-mirror.com/%s/resolve/main/%s" % (MODEL_REPO, MODEL_FILE),

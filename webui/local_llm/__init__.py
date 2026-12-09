@@ -20,7 +20,7 @@ from . import fetch
 from . import manifest
 from . import runtime
 from . import store
-from .fetch import FetchError
+from .fetch import FetchError, progress_listener
 from .runtime import ServerError
 
 
@@ -51,7 +51,7 @@ def _ask(prompt, valid):
 def wizard(root):
     """交互式选择设备模式；返回归一化 mode 或 'skip'。"""
     print("-" * 62, flush=True)
-    info("本地翻译模型：llama.cpp %s + 可选模型（Hy-MT2 1.8B / TranslateGemma 4B / Hunyuan-MT 7B，首次下载后走缓存）"
+    info("本地翻译模型：llama.cpp %s + 可选模型（Hy-MT2 / TranslateGemma / Hunyuan-MT / Index-Translate，首次下载后走缓存）"
          % manifest.LLAMA_TAG)
     info("本地服务仅监听 127.0.0.1，与外部 API 设置互不影响。")
     while True:
@@ -236,6 +236,7 @@ def _start_and_verify(root, mode, kind, server_path, model_path,
 
     for attempt in range(1, max_attempts + 1):
         api_base = "http://%s:%d/v1" % (manifest.DEFAULT_HOST, cur_port)
+        fetch.emit_progress("starting", "llama-server (%s)" % manifest.MODEL_KEY)
         proc = runtime.start(root, server_path, model_path, manifest.DEFAULT_HOST, cur_port,
                              ctx=ctx, parallel=manifest.DEFAULT_PARALLEL, kind=kind,
                              ngl=ngl, device=device)
@@ -262,6 +263,7 @@ def _start_and_verify(root, mode, kind, server_path, model_path,
             raise
 
     try:
+        fetch.emit_progress("verifying", "llama-server (%s)" % manifest.MODEL_KEY)
         if kind != "cpu":
             real_gpu, offloaded = runtime.verify_offload(root, mode, kind, gpu_name)
             text = runtime.test_translate(api_base)

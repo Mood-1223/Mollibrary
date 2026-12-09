@@ -97,6 +97,22 @@ const activeLocalModelKey = computed(() =>
 const localSetupRunning = computed(() =>
   localSetup.value.state === 'running' || localSetup.value.state === 'stopping'
   || switchingLocalModel.value)
+const localProgressText = computed(() => {
+  const p = localSetup.value.progress
+  if (!p) return t('models.localSetupProgressHint')
+  if (p.stage === 'download') {
+    const base = t('models.localProgressDownload', { label: p.label })
+    const parts: string[] = [base]
+    if (p.total > 0) parts.push(`${formatSize(p.done)} / ${formatSize(p.total)}${p.pct != null ? ` (${Math.round(p.pct)}%)` : ''}`)
+    else if (p.done > 0) parts.push(formatSize(p.done))
+    if (p.speed_bps > 0) parts.push(`${formatSize(p.speed_bps)}/s`)
+    return parts.join(' · ')
+  }
+  if (p.stage === 'verifying_cache') return t('models.localProgressVerifyingCache', { label: p.label })
+  if (p.stage === 'starting') return t('models.localProgressStarting', { label: p.label })
+  if (p.stage === 'verifying') return t('models.localProgressVerifying', { label: p.label })
+  return t('models.localSetupProgressHint')
+})
 const localModelMismatch = computed(() =>
   form.model_source === 'local'
   && !!selectedLocalModelKey.value
@@ -233,7 +249,7 @@ function stopLocalSetupPolling(): void {
 function scheduleLocalSetupPolling(): void {
   stopLocalSetupPolling()
   if (!['running', 'stopping'].includes(localSetup.value.state)) return
-  localSetupPollTimer = setTimeout(() => void refreshLocalSetupStatus(), 2000)
+  localSetupPollTimer = setTimeout(() => void refreshLocalSetupStatus(), 1000)
 }
 
 async function refreshLocalSetupStatus(): Promise<void> {
@@ -477,7 +493,14 @@ function statusTime(value: number | null | undefined): string {
                     {{ localSetupRunning ? t('studio.switchingLocalModel') : t('studio.switchLocalModel') }}
                   </Button>
                 </div>
-                <p v-if="localSetup.state === 'running'" class="text-xs text-ink-soft">{{ t('models.localSetupProgressHint') }}</p>
+                <div v-if="localSetup.state === 'running'" class="space-y-1.5">
+                  <p class="text-xs text-ink-soft">{{ localProgressText }}</p>
+                  <Progress
+                    v-if="localSetup.progress?.stage === 'download' && (localSetup.progress?.total ?? 0) > 0"
+                    :model-value="localSetup.progress?.pct ?? 0"
+                    aria-label="Local model download progress"
+                  />
+                </div>
                 <p v-else-if="localSetup.state === 'failed' && localSetup.error" class="wrap-anywhere text-xs text-danger" role="alert">{{ localSetup.error }}</p>
                 <p v-else-if="localModelMismatch" class="text-xs text-warn">{{ t('studio.localModelNotLoaded') }}</p>
                 <p v-else-if="localHealthLoading" class="mt-1">{{ t('studio.checkingLocal') }}</p>

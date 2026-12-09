@@ -565,7 +565,7 @@ def running_healthy(root):
 
 
 def build_args(server_path, model_path, host, port, ctx, parallel, threads,
-               kind, ngl):
+               kind, ngl, extra_args=None):
     args = [
         str(server_path), "-m", str(model_path),
         "--alias", manifest.MODEL_ALIAS,
@@ -582,19 +582,23 @@ def build_args(server_path, model_path, host, port, ctx, parallel, threads,
         # verify_offload 会如实失败，绝不无证据放行。
         verbosity = (os.environ.get("BBM_LLM_LOG_VERBOSITY") or "4").strip() or "4"
         args += ["--n-gpu-layers", str(ngl), "--verbosity", verbosity]
+    if extra_args:
+        args += list(extra_args)
     return args
 
 
 def start(root, server_path, model_path, host, port, ctx, parallel,
-          kind, ngl, device=None):
+          kind, ngl, device=None, extra_args=None):
     lp = log_path(root)
     lp.parent.mkdir(parents=True, exist_ok=True)
     threads = max(2, min(4, os.cpu_count() or 2))
     env = os.environ.copy()
     if device:
         env.pop("GGML_VK_VISIBLE_DEVICES", None)
+    if extra_args is None:
+        extra_args = getattr(manifest, "MODEL_EXTRA_ARGS", ())
     args = build_args(server_path, model_path, host, port, ctx, parallel,
-                      threads, kind, ngl)
+                      threads, kind, ngl, extra_args=extra_args)
     if device:
         args += ["--device", device]
     popen_kw = dict(
