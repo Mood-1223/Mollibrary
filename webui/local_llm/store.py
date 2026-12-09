@@ -80,7 +80,7 @@ def now_str():
 
 def build_contract(mode, device_label, host, port, ngl, ctx, parallel,
                    kind, llama_tag, server_path, model_path,
-                   gpu_name=None, offloaded=None):
+                   gpu_name=None, offloaded=None, model_key=None):
     """短试译通过后调用；产出 WebUI 消费的完整契约。"""
     return {
         "schema": SCHEMA,
@@ -89,6 +89,7 @@ def build_contract(mode, device_label, host, port, ngl, ctx, parallel,
         "device_label": device_label,       # 人类可读设备描述
         "api_base": "http://%s:%d/v1" % (host, port),   # OpenAI 兼容地址
         "model": manifest_alias(),          # OpenAI 客户端用的模型名
+        "model_key": model_key or _model_key(),   # 目录中的模型键（hymt2-1.8b / translategemma-4b / hunyuan-mt-7b）
         "api_key": "local",                 # 本地服务不校验，占位即可
         "runtime": {
             "kind": kind,                   # vulkan / cpu / metal
@@ -111,6 +112,11 @@ def build_contract(mode, device_label, host, port, ngl, ctx, parallel,
             "at": now_str(),
         },
     }
+
+
+def _model_key():
+    from . import manifest
+    return manifest.MODEL_KEY
 
 
 def manifest_alias():

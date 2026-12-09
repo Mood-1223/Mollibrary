@@ -20,6 +20,7 @@
   python bootstrap.py --configure-local      交互式重新配置本地模型
   python bootstrap.py --local auto|cpu|gpu:N|skip   非交互指定本地模型模式
   python bootstrap.py --extras pdf|ocr|skip|ask   可选 PDF/OCR 依赖（默认首次启动询问）
+  python bootstrap.py --local-model hymt2-1.8b|translategemma-4b|hunyuan-mt-7b   选择本地模型
   python bootstrap.py --stop-local           停止本启动器拉起的 llama-server
 
 本地模型阶段：交互终端首次运行时询问是否配置；非交互环境不阻塞、直接跳过。
@@ -485,7 +486,8 @@ def run_local_stage(args):
     os.environ.pop("BBM_ACTIVE_LOCAL_MODEL", None)
     try:
         ready = llm.stage(ROOT, configure=args.configure_local,
-                  local_mode=args.local, interactive=interactive)
+                  local_mode=args.local, interactive=interactive,
+                  model_key=args.local_model)
         if ready and llm.runtime.running_healthy(ROOT):
             cfg = llm.store.load(ROOT)
             if cfg and cfg.get("enabled"):
@@ -606,6 +608,8 @@ def parse_args(argv):
                    help="重新配置本地翻译模型（交互式选择设备）")
     p.add_argument("--local", default=None, metavar="MODE",
                    help="非交互指定本地模型：auto / cpu / gpu:<序号> / skip")
+    p.add_argument("--local-model", default=None, metavar="KEY",
+                   help="本地模型：hymt2-1.8b（默认）/ translategemma-4b / hunyuan-mt-7b")
     p.add_argument("--stop-local", action="store_true",
                    help="停止本启动器此前拉起的本地 llama-server")
     p.add_argument("--extras", default=None, choices=["pdf", "ocr", "skip", "ask", "auto"],
