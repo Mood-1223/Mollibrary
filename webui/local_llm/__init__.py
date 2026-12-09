@@ -67,8 +67,14 @@ def wizard(root):
             return "cpu"
         if raw == "1":
             return "auto"
-        server = fetch.ensure_llama_runtime(root, kind="vulkan")
-        gpus = devices.enumerate_runtime_gpus(server)
+        info("手动选GPU需要先下载 llama.cpp（约 39 MB）以枚举显卡……")
+        try:
+            server = fetch.ensure_llama_runtime(root, kind="vulkan")
+            gpus = devices.enumerate_runtime_gpus(server)
+        except Exception as e:  # noqa: BLE001 - 下载/枚举失败回到菜单，不让向导崩溃
+            warn("无法枚举显卡：%s" % e)
+            info("请检查网络后重试，或选 [1] 自动 / [3] 仅CPU / [s] 暂不。")
+            continue
         if not gpus:
             warn("未检测到可用的 Vulkan 显卡。")
             continue
