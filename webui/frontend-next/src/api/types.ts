@@ -217,6 +217,22 @@ export interface LocalModelHealth {
   hint: string
   api_base?: string
   model_name?: string
+  model_key?: string
+}
+
+export interface LocalModelCatalogItem {
+  key: string
+  label: string
+  file: string
+  bytes: number
+  cached: boolean
+}
+
+export interface LocalModelCatalog {
+  default: string
+  current: string
+  current_mode: string
+  models: LocalModelCatalogItem[]
 }
 
 export interface LocalModelDevices {
@@ -228,6 +244,7 @@ export interface LocalModelDevices {
 export interface LocalModelSetupStatus {
   state: 'idle' | 'running' | 'stopping' | 'succeeded' | 'failed'
   mode: string
+  model_key?: string
   error: string
   started_at: number | null
   finished_at: number | null
@@ -277,6 +294,7 @@ export interface LocalModelState {
   active: boolean
   api_base: string
   model_name: string
+  model_key?: string
   device_label: string
   verified_at: string
   healthy: boolean | null

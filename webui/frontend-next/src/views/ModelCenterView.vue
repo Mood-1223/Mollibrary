@@ -13,6 +13,7 @@ import {
   type AppConfig,
   type CloudProfile,
   type CloudProfilesResponse,
+  type LocalModelCatalog,
   type LocalModelDevices,
   type LocalModelHealth,
   type LocalModelSetupStatus,
@@ -36,11 +37,14 @@ const selectedCloudProfileId = ref('')
 const cloudProfileName = ref('')
 const newCloudProfileName = ref('')
 const localHealth = ref<LocalModelHealth | null>(null)
+const localCatalog = ref<LocalModelCatalog | null>(null)
 const localDevices = ref<LocalModelDevices | null>(null)
 const localSetup = ref<LocalModelSetupStatus>({
   state: 'idle', mode: '', error: '', started_at: null, finished_at: null,
 })
 const localMode = ref('auto')
+const localModelKey = ref('hymt2-1.8b')
+const localCatalogInitialized = ref(false)
 const models = ref<string[]>([])
 const verification = ref<ModelVerificationResult | null>(null)
 const loading = ref(true)
@@ -81,6 +85,12 @@ const localReady = computed(() => localHealth.value?.available && localHealth.va
 const localSetupRunning = computed(() =>
   localSetup.value.state === 'running' || localSetup.value.state === 'stopping'
   || settingUpLocal.value || stoppingLocal.value)
+const activeLocalModelLabel = computed(() => {
+  const key = localHealth.value?.model_key || localCatalog.value?.current || ''
+  const item = localCatalog.value?.models.find((m) => m.key === key)
+  if (item) return item.label
+  return key || localHealth.value?.model_name || ''
+})
 const localModeOptions = computed(() => [
   { value: 'auto', label: t('models.localAutoMode') },
   ...(localDevices.value?.gpu_supported
@@ -124,9 +134,10 @@ function readCloudProfiles(value: CloudProfilesResponse): void {
 async function load(): Promise<void> {
   loading.value = true
   pageError.value = ''
-  const [configResult, healthResult] = await Promise.allSettled([
+  const [configResult, healthResult, catalogResult] = await Promise.allSettled([
     api.config(),
     api.localModelHealth(),
+    api.localModelCatalog(),
   ])
   if (configResult.status === 'fulfilled') readConfig(configResult.value)
   else pageError.value = errorMessage(configResult.reason)
@@ -141,6 +152,7 @@ async function load(): Promise<void> {
   else if (!pageError.value) localHealth.value = {
     available: false, healthy: false, probe: 'error', models: [], hint: errorMessage(healthResult.reason),
   }
+  if (catalogResult.status === 'fulfilled') applyLocalCatalog(catalogResult.value)
   try {
     await refreshLocalSetupStatus()
   } catch (err) {
@@ -161,7 +173,10 @@ function setSegmentChoice(choice: typeof segmentChoice.value): void {
 watch(() => form.modelSource, (source) => {
   verification.value = null
   if (source === 'cloud' && form.profile !== 'standard') form.profile = 'standard'
-  if (source === 'local' && !localDevices.value) void refreshLocalDevices()
+  if (source === 'local') {
+    if (!localDevices.value) void refreshLocalDevices()
+    if (!localCatalog.value) void refreshLocalCatalog()
+  }
 })
 
 function requestKey(): string {
@@ -324,11 +339,34 @@ async function verifyModel(): Promise<void> {
   }
 }
 
+function applyLocalCatalog(value: LocalModelCatalog): void {
+  localCatalog.value = value
+  if (!localCatalogInitialized.value) {
+    localModelKey.value = value.current || value.default || 'hymt2-1.8b'
+    if (value.current_mode === 'cpu' || value.current_mode === 'auto') {
+      localMode.value = value.current_mode
+    }
+    localCatalogInitialized.value = true
+  }
+}
+
+async function refreshLocalCatalog(): Promise<void> {
+  try {
+    applyLocalCatalog(await api.localModelCatalog())
+  } catch {
+    // 非致命：保持已有选项
+  }
+}
+
 async function refreshLocal(): Promise<void> {
   checkingLocal.value = true
   pageError.value = ''
   try {
-    localHealth.value = await api.localModelHealth()
+    const [health] = await Promise.all([
+      api.localModelHealth(),
+      refreshLocalCatalog(),
+    ])
+    localHealth.value = health
   } catch (err) {
     localHealth.value = {
       available: false, healthy: false, probe: 'error', models: [], hint: errorMessage(err),
@@ -381,7 +419,7 @@ async function startLocalSetup(): Promise<void> {
   notice.value = ''
   try {
     if (!localDevices.value) await refreshLocalDevices()
-    localSetup.value = await api.setupLocalModel(localMode.value)
+    localSetup.value = await api.setupLocalModel(localMode.value, localModelKey.value)
     notice.value = t('models.localSetupStarted')
     scheduleLocalSetupPolling()
   } catch (err) {
@@ -461,24 +499,35 @@ onMounted(load)
                   <RefreshCw v-else class="size-4" />{{ t('models.refresh') }}
                 </Button>
               </div>
-              <p v-if="localHealth?.model_name" class="mt-2">{{ t('models.model') }}: {{ localHealth.model_name }}</p>
+              <p v-if="activeLocalModelLabel" class="mt-2">{{ t('models.model') }}: {{ activeLocalModelLabel }}</p>
               <p v-if="localHealth?.api_base" class="break-all text-xs text-ink-soft">{{ localHealth.api_base }}</p>
               <p v-if="localHealth?.hint" class="mt-2 text-xs text-ink-soft">{{ localHealth.hint }}</p>
-              <div class="mt-4 grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto_auto] sm:items-end">
+              <div class="mt-4 space-y-3">
                 <label class="block min-w-0 space-y-1.5 text-sm font-medium text-ink">
-                  <span>{{ t('models.localDeviceMode') }}</span>
-                  <select v-model="localMode" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm" :disabled="localSetupRunning || checkingLocalDevices">
-                    <option v-for="option in localModeOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
+                  <span>{{ t('models.localModelChoice') }}</span>
+                  <select v-model="localModelKey" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm" :disabled="localSetupRunning">
+                    <option v-for="item in (localCatalog?.models || [])" :key="item.key" :value="item.key">
+                      {{ item.label }}{{ item.cached ? ` · ${t('models.localModelCached')}` : '' }}
+                    </option>
+                    <option v-if="!localCatalog?.models?.length" value="hymt2-1.8b">Hy-MT2 1.8B</option>
                   </select>
                 </label>
-                <Button type="button" size="sm" :disabled="localSetupRunning || checkingLocalDevices" @click="void startLocalSetup()">
-                  <LoaderCircle v-if="localSetupRunning" class="size-4 animate-spin" />
-                  <Cpu v-else class="size-4" />{{ localSetupRunning ? t('models.localSetupRunningLabel') : t('models.localSetupStart') }}
-                </Button>
-                <Button v-if="localHealth?.available" type="button" size="sm" variant="outline" :disabled="localSetupRunning || stoppingLocal" @click="void stopLocalService()">
-                  <LoaderCircle v-if="stoppingLocal" class="size-4 animate-spin" />
-                  <WifiOff v-else class="size-4" />{{ t('models.localStop') }}
-                </Button>
+                <div class="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto_auto] sm:items-end">
+                  <label class="block min-w-0 space-y-1.5 text-sm font-medium text-ink">
+                    <span>{{ t('models.localDeviceMode') }}</span>
+                    <select v-model="localMode" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm" :disabled="localSetupRunning || checkingLocalDevices">
+                      <option v-for="option in localModeOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
+                    </select>
+                  </label>
+                  <Button type="button" size="sm" :disabled="localSetupRunning || checkingLocalDevices" @click="void startLocalSetup()">
+                    <LoaderCircle v-if="localSetupRunning" class="size-4 animate-spin" />
+                    <Cpu v-else class="size-4" />{{ localSetupRunning ? t('models.localSetupRunningLabel') : t('models.localSetupStart') }}
+                  </Button>
+                  <Button v-if="localHealth?.available" type="button" size="sm" variant="outline" :disabled="localSetupRunning || stoppingLocal" @click="void stopLocalService()">
+                    <LoaderCircle v-if="stoppingLocal" class="size-4 animate-spin" />
+                    <WifiOff v-else class="size-4" />{{ t('models.localStop') }}
+                  </Button>
+                </div>
               </div>
               <div class="mt-2 flex flex-wrap items-center gap-2">
                 <span v-if="localSetup.state !== 'idle'" class="text-xs text-ink-soft">

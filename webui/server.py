@@ -59,7 +59,7 @@ CONFIG_PATH = Path(os.environ.get("BBM_WEBUI_CONFIG_PATH", PROJECT_ROOT / "confi
 LOCAL_MODEL_PATH = HERE / "local_model.json"
 _LOCAL_MODEL_SETUP_LOCK = Lock()
 _LOCAL_MODEL_SETUP_STATE = {
-    "state": "idle", "mode": "", "error": "",
+    "state": "idle", "mode": "", "model_key": "", "error": "",
     "started_at": None, "finished_at": None,
 }
 SCHEDULE_PATH = Path(os.environ.get("BBM_WEBUI_SCHEDULE_PATH", HERE / "schedule.json"))
@@ -806,6 +806,7 @@ def local_model_state(probe: bool = False, probe_timeout: float = 1.0) -> dict:
         "active": bool(env_base),
         "api_base": base,
         "model_name": str(contract.get("model") or "hymt2-local"),
+        "model_key": str(contract.get("model_key") or ("hymt2-1.8b" if base else "")),
         "device_label": str(contract.get("device_label") or ""),
         "verified_at": str((contract.get("verified") or {}).get("at") or ""),
         "healthy": healthy,
@@ -2718,6 +2719,7 @@ async def local_model_health(model_source: str = "local") -> dict:
 class LocalModelSetupPayload(BaseModel):
     model_config = {"extra": "forbid"}
     mode: str = "auto"
+    model_key: Optional[str] = None
 
 
 def _local_model_setup_snapshot() -> dict:
@@ -2725,16 +2727,19 @@ def _local_model_setup_snapshot() -> dict:
         return dict(_LOCAL_MODEL_SETUP_STATE)
 
 
-def _run_local_model_setup(mode: str) -> None:
+def _run_local_model_setup(mode: str, model_key: Optional[str] = None) -> None:
     """后台复用既有 local_llm stage；该函数只由用户触发的 API 作业调用。"""
     with _LOCAL_MODEL_SETUP_LOCK:
         _LOCAL_MODEL_SETUP_STATE.update(
-            state="running", mode=mode, error="",
+            state="running", mode=mode, model_key=model_key or "", error="",
             started_at=_LOCAL_MODEL_SETUP_STATE["started_at"] or time.time(), finished_at=None)
     try:
         from webui.local_llm import runtime as local_runtime
         from webui.local_llm import stage as stage_local_model
-        ready = stage_local_model(PROJECT_ROOT, configure=True, local_mode=mode, interactive=False)
+        kwargs: dict[str, Any] = {"configure": True, "local_mode": mode, "interactive": False}
+        if model_key:
+            kwargs["model_key"] = model_key
+        ready = stage_local_model(PROJECT_ROOT, **kwargs)
         active_base = local_runtime.running_healthy(PROJECT_ROOT) if ready else None
         if not active_base:
             # Do not let the WebUI keep routing to the pre-reconfiguration port.
@@ -2752,6 +2757,39 @@ def _run_local_model_setup(mode: str) -> None:
         return
     with _LOCAL_MODEL_SETUP_LOCK:
         _LOCAL_MODEL_SETUP_STATE.update(state="succeeded", error="", finished_at=time.time())
+
+
+@app.get("/api/local-model/catalog")
+def local_model_catalog() -> dict:
+    """返回可选本地模型目录与缓存状态，供模型中心选择切换。"""
+    from webui.local_llm import manifest, store
+    contract = load_json(LOCAL_MODEL_PATH, {})
+    if not isinstance(contract, dict):
+        contract = {}
+    current = str(contract.get("model_key") or manifest.DEFAULT_MODEL_KEY)
+    if current not in manifest.MODEL_CATALOG:
+        current = manifest.DEFAULT_MODEL_KEY
+    models_dir = store.cache_dir(PROJECT_ROOT) / "models"
+    items = []
+    for key, entry in manifest.MODEL_CATALOG.items():
+        path = models_dir / entry["file"]
+        try:
+            cached = path.is_file() and path.stat().st_size == entry["bytes"]
+        except OSError:
+            cached = False
+        items.append({
+            "key": key,
+            "label": entry["label"],
+            "file": entry["file"],
+            "bytes": entry["bytes"],
+            "cached": cached,
+        })
+    return {
+        "default": manifest.DEFAULT_MODEL_KEY,
+        "current": current,
+        "current_mode": str(contract.get("mode") or "auto"),
+        "models": items,
+    }
 
 
 @app.get("/api/local-model/devices")
@@ -2772,22 +2810,28 @@ def local_model_setup_status() -> dict:
 @app.post("/api/local-model/setup")
 async def setup_local_model(payload: LocalModelSetupPayload,
                             background_tasks: BackgroundTasks) -> dict:
-    from webui.local_llm import devices
+    from webui.local_llm import devices, manifest
     try:
         mode = devices.normalize_mode(payload.mode)
     except ValueError as exc:
         raise HTTPException(400, "本地模型模式只支持 auto、cpu 或 gpu:<序号>") from exc
     if mode == "skip":
         raise HTTPException(400, "请选择 auto、cpu 或 gpu:<序号> 模式")
+    model_key = (payload.model_key or "").strip().lower() or None
+    if model_key is not None and model_key not in manifest.MODEL_CATALOG:
+        raise HTTPException(400, f"未知本地模型：{model_key}")
     with _LOCAL_MODEL_SETUP_LOCK:
         if TASK.state in ("running", "stopping") and TASK.active_model_source == "local":
             raise HTTPException(409, "本地模型正在用于翻译任务，暂不能重新配置")
         if _LOCAL_MODEL_SETUP_STATE["state"] in ("running", "stopping"):
             raise HTTPException(409, "本地模型配置或停止操作正在运行")
         _LOCAL_MODEL_SETUP_STATE.update(
-            state="running", mode=mode, error="",
+            state="running", mode=mode, model_key=model_key or "", error="",
             started_at=time.time(), finished_at=None)
-    background_tasks.add_task(_run_local_model_setup, mode)
+    if model_key:
+        background_tasks.add_task(_run_local_model_setup, mode, model_key)
+    else:
+        background_tasks.add_task(_run_local_model_setup, mode)
     return _local_model_setup_snapshot()
 
 
