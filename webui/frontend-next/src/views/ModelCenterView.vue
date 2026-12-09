@@ -1,14 +1,23 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
-  Check, CircleAlert, Cloud, Cpu, KeyRound, LoaderCircle, RefreshCw,
-  Save, ShieldCheck, Wifi, WifiOff,
+  Check, CircleAlert, Cloud, Cpu, KeyRound, LoaderCircle, Plus, RefreshCw,
+  Save, ShieldCheck, Trash2, Wifi, WifiOff,
 } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
-import { api, type AppConfig, type LocalModelHealth, type ModelVerificationResult } from '../api'
+import {
+  api,
+  type AppConfig,
+  type CloudProfile,
+  type CloudProfilesResponse,
+  type LocalModelDevices,
+  type LocalModelHealth,
+  type LocalModelSetupStatus,
+  type ModelVerificationResult,
+} from '../api'
 import {
   buildConfigUpdate,
   buildVerificationPayload,
@@ -21,18 +30,32 @@ import { errorMessage } from '../stores/library'
 
 const { t } = useI18n()
 const config = ref<AppConfig | null>(null)
+const cloudProfiles = ref<CloudProfile[]>([])
+const activeCloudProfileId = ref('')
+const selectedCloudProfileId = ref('')
+const cloudProfileName = ref('')
+const newCloudProfileName = ref('')
 const localHealth = ref<LocalModelHealth | null>(null)
+const localDevices = ref<LocalModelDevices | null>(null)
+const localSetup = ref<LocalModelSetupStatus>({
+  state: 'idle', mode: '', error: '', started_at: null, finished_at: null,
+})
+const localMode = ref('auto')
 const models = ref<string[]>([])
 const verification = ref<ModelVerificationResult | null>(null)
 const loading = ref(true)
 const busy = ref(false)
 const checkingLocal = ref(false)
+const checkingLocalDevices = ref(false)
+const settingUpLocal = ref(false)
+const stoppingLocal = ref(false)
 const fetchingModels = ref(false)
 const verifying = ref(false)
 const pageError = ref('')
 const modelError = ref('')
 const notice = ref('')
 const segmentChoice = ref<'160' | '320' | '640' | 'custom' | 'off' | 'sentence'>('320')
+let localSetupPollTimer: ReturnType<typeof setTimeout> | null = null
 
 const form = reactive<ModelSettingsForm>({
   modelSource: 'cloud',
@@ -50,9 +73,24 @@ const form = reactive<ModelSettingsForm>({
   prompt: '',
 })
 
-const savedKeySet = computed(() => config.value?.cloud.api_key_set ?? false)
-const savedKeyMarker = computed(() => config.value?.cloud.api_key ?? '')
+const selectedCloudProfile = computed(() =>
+  cloudProfiles.value.find((profile) => profile.id === selectedCloudProfileId.value) ?? null)
+const savedKeySet = computed(() => selectedCloudProfile.value?.api_key_set ?? config.value?.cloud.api_key_set ?? false)
+const savedKeyMarker = computed(() => selectedCloudProfile.value?.api_key ?? config.value?.cloud.api_key ?? '')
 const localReady = computed(() => localHealth.value?.available && localHealth.value?.healthy)
+const localSetupRunning = computed(() =>
+  localSetup.value.state === 'running' || localSetup.value.state === 'stopping'
+  || settingUpLocal.value || stoppingLocal.value)
+const localModeOptions = computed(() => [
+  { value: 'auto', label: t('models.localAutoMode') },
+  ...(localDevices.value?.gpu_supported
+    ? (localDevices.value.devices || []).map((device) => ({
+      value: `gpu:${device.index}`,
+      label: t('models.localGpuMode', { index: device.index, name: device.name }),
+    }))
+    : []),
+  { value: 'cpu', label: t('models.localCpuMode') },
+])
 
 function readConfig(value: AppConfig): void {
   config.value = value
@@ -75,6 +113,14 @@ function readConfig(value: AppConfig): void {
   form.prompt = value.prompt || ''
 }
 
+function readCloudProfiles(value: CloudProfilesResponse): void {
+  cloudProfiles.value = value.profiles
+  activeCloudProfileId.value = value.active_id
+  selectedCloudProfileId.value = value.active_id
+  const active = value.profiles.find((profile) => profile.id === value.active_id)
+  cloudProfileName.value = active?.name ?? ''
+}
+
 async function load(): Promise<void> {
   loading.value = true
   pageError.value = ''
@@ -84,9 +130,21 @@ async function load(): Promise<void> {
   ])
   if (configResult.status === 'fulfilled') readConfig(configResult.value)
   else pageError.value = errorMessage(configResult.reason)
+  if (configResult.status === 'fulfilled') {
+    try {
+      readCloudProfiles(await api.cloudProfiles())
+    } catch (err) {
+      if (!pageError.value) pageError.value = errorMessage(err)
+    }
+  }
   if (healthResult.status === 'fulfilled') localHealth.value = healthResult.value
   else if (!pageError.value) localHealth.value = {
     available: false, healthy: false, probe: 'error', models: [], hint: errorMessage(healthResult.reason),
+  }
+  try {
+    await refreshLocalSetupStatus()
+  } catch (err) {
+    if (!pageError.value) pageError.value = errorMessage(err)
   }
   loading.value = false
 }
@@ -103,6 +161,7 @@ function setSegmentChoice(choice: typeof segmentChoice.value): void {
 watch(() => form.modelSource, (source) => {
   verification.value = null
   if (source === 'cloud' && form.profile !== 'standard') form.profile = 'standard'
+  if (source === 'local' && !localDevices.value) void refreshLocalDevices()
 })
 
 function requestKey(): string {
@@ -114,11 +173,108 @@ async function save(): Promise<void> {
   pageError.value = ''
   notice.value = ''
   try {
+    let profileId = activeCloudProfileId.value
+    if (profileId && !cloudProfileName.value.trim()) {
+      pageError.value = t('models.profileNameRequired')
+      return
+    }
+    if (!profileId) {
+      const name = cloudProfileName.value.trim() || t('models.defaultCloudProfile')
+      const created = await api.createCloudProfile({
+        name,
+        api_base: form.apiBase.trim(),
+        model_name: form.modelName.trim(),
+        api_key: form.apiKeyInput.trim(),
+        api_style: form.apiStyle,
+      })
+      const next = created.profiles.find((profile) =>
+        !cloudProfiles.value.some((current) => current.id === profile.id))
+      if (!next) throw new Error(t('models.profileCreateFailed'))
+      const activated = await api.activateCloudProfile(next.id)
+      readCloudProfiles(activated)
+      profileId = next.id
+    }
     const updated = await api.saveConfig(buildConfigUpdate(form))
+    const profileResult = await api.updateCloudProfile(profileId, { name: cloudProfileName.value.trim() })
+    readCloudProfiles(profileResult)
     form.apiKeyInput = ''
     form.clearSavedKey = false
     readConfig(updated)
     notice.value = t('models.saved')
+  } catch (err) {
+    pageError.value = errorMessage(err)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function addCloudProfile(): Promise<void> {
+  const name = newCloudProfileName.value.trim()
+  if (!name) {
+    pageError.value = t('models.profileNameRequired')
+    return
+  }
+  busy.value = true
+  pageError.value = ''
+  notice.value = ''
+  try {
+    const result = await api.createCloudProfile({ name })
+    readCloudProfiles(result)
+    newCloudProfileName.value = ''
+    notice.value = t('models.profileAdded')
+  } catch (err) {
+    pageError.value = errorMessage(err)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function activateCloudProfile(): Promise<void> {
+  const requestedId = selectedCloudProfileId.value
+  if (!requestedId || requestedId === activeCloudProfileId.value) return
+  busy.value = true
+  pageError.value = ''
+  modelError.value = ''
+  notice.value = ''
+  try {
+    const result = await api.activateCloudProfile(requestedId)
+    readCloudProfiles(result)
+    const updated = await api.config()
+    readConfig(updated)
+    form.apiKeyInput = ''
+    form.clearSavedKey = false
+    models.value = []
+    verification.value = null
+    notice.value = t('models.profileActivated')
+  } catch (err) {
+    selectedCloudProfileId.value = activeCloudProfileId.value
+    pageError.value = errorMessage(err)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function deleteCloudProfile(): Promise<void> {
+  const profile = selectedCloudProfile.value
+  if (!profile || !window.confirm(t('models.deleteProfileConfirm', { name: profile.name }))) return
+  busy.value = true
+  pageError.value = ''
+  notice.value = ''
+  try {
+    const result = await api.deleteCloudProfile(profile.id)
+    readCloudProfiles(result)
+    readConfig(await api.config())
+    form.apiKeyInput = ''
+    form.clearSavedKey = false
+    models.value = []
+    verification.value = null
+    if (!result.active_id) {
+      form.apiBase = ''
+      form.modelName = ''
+      form.apiStyle = 'auto'
+      cloudProfileName.value = t('models.defaultCloudProfile')
+    }
+    notice.value = t('models.profileDeleted')
   } catch (err) {
     pageError.value = errorMessage(err)
   } finally {
@@ -182,6 +338,84 @@ async function refreshLocal(): Promise<void> {
   }
 }
 
+function stopLocalSetupPolling(): void {
+  if (localSetupPollTimer !== null) clearTimeout(localSetupPollTimer)
+  localSetupPollTimer = null
+}
+
+function scheduleLocalSetupPolling(): void {
+  stopLocalSetupPolling()
+  if (!['running', 'stopping'].includes(localSetup.value.state)) return
+  localSetupPollTimer = setTimeout(() => void refreshLocalSetupStatus(), 2000)
+}
+
+async function refreshLocalSetupStatus(): Promise<void> {
+  const wasBusy = ['running', 'stopping'].includes(localSetup.value.state)
+  try {
+    localSetup.value = await api.localModelSetupStatus()
+    if (['running', 'stopping'].includes(localSetup.value.state)) scheduleLocalSetupPolling()
+    else {
+      stopLocalSetupPolling()
+      if (wasBusy) void refreshLocal()
+    }
+  } catch (err) {
+    stopLocalSetupPolling()
+    throw err
+  }
+}
+
+async function refreshLocalDevices(): Promise<void> {
+  checkingLocalDevices.value = true
+  try {
+    localDevices.value = await api.localModelDevices()
+  } catch (err) {
+    pageError.value = errorMessage(err)
+  } finally {
+    checkingLocalDevices.value = false
+  }
+}
+
+async function startLocalSetup(): Promise<void> {
+  settingUpLocal.value = true
+  pageError.value = ''
+  notice.value = ''
+  try {
+    if (!localDevices.value) await refreshLocalDevices()
+    localSetup.value = await api.setupLocalModel(localMode.value)
+    notice.value = t('models.localSetupStarted')
+    scheduleLocalSetupPolling()
+  } catch (err) {
+    pageError.value = errorMessage(err)
+  } finally {
+    settingUpLocal.value = false
+  }
+}
+
+async function stopLocalService(): Promise<void> {
+  stoppingLocal.value = true
+  pageError.value = ''
+  notice.value = ''
+  try {
+    const result = await api.stopLocalModel()
+    const messageKeys: Record<string, string> = {
+      stopped: 'models.localStopStopped',
+      stale: 'models.localStopStale',
+      foreign: 'models.localStopForeign',
+      external: 'models.localStopExternal',
+      unverified: 'models.localStopUnverified',
+      none: 'models.localStopNone',
+    }
+    notice.value = t(messageKeys[result.status] || 'models.localStopNone')
+    await refreshLocal()
+  } catch (err) {
+    pageError.value = errorMessage(err)
+  } finally {
+    stoppingLocal.value = false
+  }
+}
+
+onUnmounted(stopLocalSetupPolling)
+
 onMounted(load)
 </script>
 
@@ -230,6 +464,33 @@ onMounted(load)
               <p v-if="localHealth?.model_name" class="mt-2">{{ t('models.model') }}: {{ localHealth.model_name }}</p>
               <p v-if="localHealth?.api_base" class="break-all text-xs text-ink-soft">{{ localHealth.api_base }}</p>
               <p v-if="localHealth?.hint" class="mt-2 text-xs text-ink-soft">{{ localHealth.hint }}</p>
+              <div class="mt-4 grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto_auto] sm:items-end">
+                <label class="block min-w-0 space-y-1.5 text-sm font-medium text-ink">
+                  <span>{{ t('models.localDeviceMode') }}</span>
+                  <select v-model="localMode" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm" :disabled="localSetupRunning || checkingLocalDevices">
+                    <option v-for="option in localModeOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
+                  </select>
+                </label>
+                <Button type="button" size="sm" :disabled="localSetupRunning || checkingLocalDevices" @click="void startLocalSetup()">
+                  <LoaderCircle v-if="localSetupRunning" class="size-4 animate-spin" />
+                  <Cpu v-else class="size-4" />{{ localSetupRunning ? t('models.localSetupRunningLabel') : t('models.localSetupStart') }}
+                </Button>
+                <Button v-if="localHealth?.available" type="button" size="sm" variant="outline" :disabled="localSetupRunning || stoppingLocal" @click="void stopLocalService()">
+                  <LoaderCircle v-if="stoppingLocal" class="size-4 animate-spin" />
+                  <WifiOff v-else class="size-4" />{{ t('models.localStop') }}
+                </Button>
+              </div>
+              <div class="mt-2 flex flex-wrap items-center gap-2">
+                <span v-if="localSetup.state !== 'idle'" class="text-xs text-ink-soft">
+                  {{ t('models.localSetupStatus', { state: t(`models.localSetupState${localSetup.state}`) }) }}
+                </span>
+                <Button type="button" size="sm" variant="ghost" class="h-7 px-2 text-xs" :disabled="checkingLocalDevices || localSetupRunning" @click="void refreshLocalDevices()">
+                  <LoaderCircle v-if="checkingLocalDevices" class="size-3.5 animate-spin" />
+                  <RefreshCw v-else class="size-3.5" />{{ t('models.localRefreshDevices') }}
+                </Button>
+              </div>
+              <p v-if="localSetup.state === 'running'" class="mt-2 text-xs text-ink-soft" role="status">{{ t('models.localSetupProgressHint') }}</p>
+              <p v-if="localSetup.state === 'failed' && localSetup.error" class="mt-2 wrap-anywhere text-xs text-danger" role="alert">{{ localSetup.error }}</p>
               <p class="mt-3 text-xs text-ink-soft">{{ t('models.localSetupHint') }}</p>
               <p class="mt-1 text-[11px] font-medium text-ink-soft">Linux</p>
               <code class="mt-1 block select-all break-all rounded bg-panel px-2 py-1 font-mono text-xs">bash webui/start_webui.sh --setup-local</code>
@@ -245,6 +506,33 @@ onMounted(load)
             <CardDescription>{{ t('models.cloudHint') }}</CardDescription>
           </CardHeader>
           <CardContent class="space-y-4">
+            <div class="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
+              <label class="block min-w-0 space-y-1.5 text-sm font-medium text-ink">
+                <span>{{ t('models.savedCloudProfiles') }}</span>
+                <select v-model="selectedCloudProfileId" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm" :disabled="loading || busy || cloudProfiles.length === 0" @change="void activateCloudProfile()">
+                  <option v-if="cloudProfiles.length === 0" value="">{{ t('models.noCloudProfiles') }}</option>
+                  <option v-for="profile in cloudProfiles" :key="profile.id" :value="profile.id">
+                    {{ profile.name }}{{ profile.api_key_set ? ` · ${t('models.keySavedShort')}` : '' }}
+                  </option>
+                </select>
+              </label>
+              <Button v-if="selectedCloudProfile" type="button" size="sm" variant="outline" class="text-danger" :disabled="loading || busy" @click="void deleteCloudProfile()">
+                <Trash2 class="size-4" />{{ t('models.deleteProfile') }}
+              </Button>
+            </div>
+            <label v-if="selectedCloudProfile" class="block space-y-1.5 text-sm font-medium text-ink">
+              <span>{{ t('models.profileName') }}</span>
+              <input v-model="cloudProfileName" type="text" maxlength="80" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm" :placeholder="t('models.defaultCloudProfile')" :disabled="loading || busy" />
+            </label>
+            <div class="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
+              <label class="block min-w-0 space-y-1.5 text-sm font-medium text-ink">
+                <span>{{ t('models.newProfileName') }}</span>
+                <input v-model="newCloudProfileName" type="text" maxlength="80" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm" :placeholder="t('models.newProfilePlaceholder')" :disabled="loading || busy" @keydown.enter.prevent="void addCloudProfile()" />
+              </label>
+              <Button type="button" size="sm" variant="outline" :disabled="loading || busy || !newCloudProfileName.trim()" @click="void addCloudProfile()">
+                <Plus class="size-4" />{{ t('models.addProfile') }}
+              </Button>
+            </div>
             <label class="block space-y-1.5 text-sm font-medium text-ink">
               <span>{{ t('models.apiBase') }}</span>
               <input v-model="form.apiBase" type="url" autocomplete="url" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm" placeholder="https://api.openai.com/v1" :disabled="loading || busy" />
@@ -349,13 +637,13 @@ onMounted(load)
                 {{ t('models.modelListStage') }} · {{ verification.stages.models.ms }} ms
                 <span v-if="verification.stages.models.count != null">({{ verification.stages.models.count }})</span>
               </p>
-              <p v-if="verification.stages.models.error" class="break-words text-xs text-ink-soft">{{ verification.stages.models.error }}</p>
+              <p v-if="verification.stages.models.error" class="wrap-anywhere text-xs text-ink-soft">{{ verification.stages.models.error }}</p>
               <p class="flex items-center gap-2">
                 <Check v-if="verification.stages.translate.ok" class="size-4 text-pine" />
                 <CircleAlert v-else class="size-4 text-warn" />
                 {{ t('models.translationStage') }} · {{ verification.stages.translate.ms }} ms
               </p>
-              <p v-if="verification.stages.translate.error" class="break-words text-xs text-ink-soft">{{ verification.stages.translate.error }}</p>
+              <p v-if="verification.stages.translate.error" class="wrap-anywhere text-xs text-ink-soft">{{ verification.stages.translate.error }}</p>
               <p v-if="verification.result_text" class="rounded-md bg-panel-soft p-3 text-xs leading-relaxed">{{ verification.result_text }}</p>
               <p v-if="verification.warnings.length" class="text-xs text-warn">{{ verification.warnings.join(' · ') }}</p>
             </div>

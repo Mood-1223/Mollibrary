@@ -8,6 +8,17 @@ export interface ServerInfo {
   local_open: boolean
   local_open_reason?: string
   calibre: Record<string, unknown>
+  /** additive：EPUBCheck 探测（旧后端无此字段） */
+  epubcheck?: {
+    available: boolean
+    java: boolean
+    found: boolean
+    version: string | null
+    reason: string | null
+    source: string | null
+  }
+  /** additive：数据目录实时解析结果；path 为空表示未配置 */
+  locations?: Record<string, { path: string; exists: boolean }>
 }
 
 export interface SystemMetrics {
@@ -84,6 +95,8 @@ export interface OutputRow {
   temp: boolean
   preview: boolean
   layout: boolean
+  /** Locale tag for _bilingual_<locale> variants, e.g. 'zh-hans'; null otherwise. */
+  locale: string | null
   book: string
   format: string
   canonical: boolean
@@ -142,10 +155,18 @@ export interface ScheduleQueueItem extends ScheduleQueueTask {
   state: 'completed' | 'current' | 'pending'
 }
 
+export interface ScheduleWindow {
+  start: string
+  end: string
+}
+
 export interface ScheduleUpdatePayload {
   enabled?: boolean
   start?: string
   end?: string
+  /** ISO weekdays, 1 (Monday) through 7 (Sunday). */
+  weekdays?: number[]
+  windows?: ScheduleWindow[]
   auto_resume?: boolean
   queue?: ScheduleQueueTask[]
   /** Legacy single-task binding; queue is preferred. */
@@ -167,7 +188,10 @@ export interface ScheduleStatus {
   enabled: boolean
   start: string
   end: string
+  weekdays: number[]
+  windows: ScheduleWindow[]
   auto_resume: boolean
+  manual_stop: boolean
   has_task: boolean
   completed: boolean
   task_book: string | null
@@ -195,12 +219,57 @@ export interface LocalModelHealth {
   model_name?: string
 }
 
+export interface LocalModelDevices {
+  os: string
+  gpu_supported: boolean
+  devices: Array<{ index: number; name: string; via: string }>
+}
+
+export interface LocalModelSetupStatus {
+  state: 'idle' | 'running' | 'stopping' | 'succeeded' | 'failed'
+  mode: string
+  error: string
+  started_at: number | null
+  finished_at: number | null
+}
+
+export interface LocalModelStopResult {
+  status: 'stopped' | 'stale' | 'foreign' | 'external' | 'unverified' | 'none'
+  local: LocalModelState
+}
+
 export interface CloudConfig {
   api_base: string
   model_name: string
   api_key: string
   api_key_set: boolean
   api_style: string
+}
+
+/** A saved cloud provider profile. API keys are always masked in server responses. */
+export interface CloudProfile {
+  id: string
+  name: string
+  api_base: string
+  model_name: string
+  api_key: string
+  api_key_set: boolean
+  api_style: string
+}
+
+export interface CloudProfilesResponse {
+  schema: string
+  active_id: string
+  profiles: CloudProfile[]
+}
+
+export interface CloudProfilePayload {
+  name?: string
+  api_base?: string
+  model_name?: string
+  /** Write-only input; leave omitted or send the returned mask to keep the current key. */
+  api_key?: string
+  api_style?: string
 }
 
 export interface LocalModelState {
@@ -349,6 +418,16 @@ export interface DocTaskStatus {
   speed?: number | null
 }
 
+/** additive：排版导出附带的外部 EPUBCheck 结果（旧后端无此字段） */
+export interface EpubcheckReport {
+  available: boolean
+  checked: boolean
+  ok: boolean | null
+  version: string | null
+  source: string | null
+  reason: string | null
+}
+
 export interface ExportResult {
   ok: boolean
   name?: string
@@ -362,6 +441,9 @@ export interface ExportResult {
   source_sha256?: string
   bilingual_pairs?: number
   reordered_pairs?: number
+  embedded_fonts?: Array<{ family: string; file_name: string; size: number; media_type: string }>
+  embedded_fonts_size?: number
+  epubcheck?: EpubcheckReport
 }
 
 export interface OutputLocation {

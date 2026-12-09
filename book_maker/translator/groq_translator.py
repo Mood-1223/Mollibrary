@@ -27,31 +27,36 @@ class GroqClient(ChatGPTAPI):
         client_kwargs, proxy_warnings = safe_httpx_kwargs(api_base=target)
         for warning in proxy_warnings:
             print(f"[proxy] {warning}")
-        groq_kwargs = {
-            "api_key": next(self.keys),
-            "http_client": httpx.Client(**client_kwargs),
-        }
-        if getattr(self, "api_base", None):
-            groq_kwargs["base_url"] = self.api_base
-        self.groq_client = Groq(**groq_kwargs)
+        http_client = httpx.Client(**client_kwargs)
+        try:
+            groq_kwargs = {
+                "api_key": next(self.keys),
+                "http_client": http_client,
+            }
+            if getattr(self, "api_base", None):
+                groq_kwargs["base_url"] = self.api_base
+            self.groq_client = Groq(**groq_kwargs)
 
-        content = f"{self.prompt_template.format(text=text, language=self.language, crlf=linesep)}"
-        sys_content = self.system_content or self.prompt_sys_msg.format(crlf="\n")
+            content = f"{self.prompt_template.format(text=text, language=self.language, crlf=linesep)}"
+            content = self.apply_target_language_directive(content)
+            sys_content = self.system_content or self.prompt_sys_msg.format(crlf="\n")
 
-        messages = [
-            {"role": "system", "content": sys_content},
-            {"role": "user", "content": content},
-        ]
+            messages = [
+                {"role": "system", "content": sys_content},
+                {"role": "user", "content": content},
+            ]
 
-        if self.deployment_id:
+            if self.deployment_id:
+                return self.groq_client.chat.completions.create(
+                    engine=self.deployment_id,
+                    messages=messages,
+                    temperature=self.temperature,
+                    azure=True,
+                )
             return self.groq_client.chat.completions.create(
-                engine=self.deployment_id,
+                model=self.model,
                 messages=messages,
                 temperature=self.temperature,
-                azure=True,
             )
-        return self.groq_client.chat.completions.create(
-            model=self.model,
-            messages=messages,
-            temperature=self.temperature,
-        )
+        finally:
+            http_client.close()

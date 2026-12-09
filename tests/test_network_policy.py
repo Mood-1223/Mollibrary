@@ -707,6 +707,52 @@ def test_user_no_proxy_preserved_and_respected_in_real_requests(monkeypatch, moc
     assert len(mock_proxy.requests) == 1
 
 
+def test_no_proxy_mount_pattern_bracketed_ipv6_with_port():
+    """方括号 IPv6+端口 no_proxy 条目生成合法 mount pattern，httpx.Client 可构造。
+
+    回归：``[::1]:8724`` 曾被整体二次包裹成 ``all://[[::1]:8724]``，
+    ``httpx.Client(mounts=...)`` 在创建阶段即抛 ``InvalidURL``。
+    """
+    # 回归目标：带端口的方括号 IPv6 保持 [host]:port 形态
+    assert np._no_proxy_mount_pattern("[::1]:8724") == "all://[::1]:8724"
+    assert np._no_proxy_mount_pattern("[fd7a:115c:a1e0::1]:8080") == "all://[fd7a:115c:a1e0::1]:8080"
+
+    # 既有三类形式行为保持
+    assert np._no_proxy_mount_pattern("::1") == "all://[::1]"
+    assert np._no_proxy_mount_pattern("[::1]") == "all://[::1]"
+    assert np._no_proxy_mount_pattern("localhost:8724") == "all://localhost:8724"
+    assert np._no_proxy_mount_pattern("localhost") == "all://localhost"
+    assert np._no_proxy_mount_pattern("127.0.0.1") == "all://127.0.0.1"
+
+    # 不合法方括号后缀返回 None，避免构造坏 mount
+    assert np._no_proxy_mount_pattern("[::1") is None  # 未闭合
+    assert np._no_proxy_mount_pattern("[::1]junk") is None  # ] 后跟非 :端口
+    assert np._no_proxy_mount_pattern("[::1]:") is None  # 空端口
+    assert np._no_proxy_mount_pattern("[]") is None  # 空括号
+    assert np._no_proxy_mount_pattern("[[::1]:8724]") is None  # 嵌套括号
+
+    # 任务原始复现形式：该 pattern 可直接构造 httpx.Client
+    with httpx.Client(trust_env=False, mounts={"all://[::1]:8724": None}):
+        pass
+
+    # 完整链路：no_proxy 含方括号 IPv6+端口时，_env_proxy_map 与
+    # get_http_client_config 生成合法 mounts 且无告警
+    env = {
+        "ALL_PROXY": "http://127.0.0.1:7890",
+        "NO_PROXY": "[::1]:8724,::1,[::1],localhost:8724",
+    }
+    proxy_map = np._env_proxy_map(env)
+    assert proxy_map["all://[::1]:8724"] is None
+    assert proxy_map["all://[::1]"] is None
+    assert proxy_map["all://localhost:8724"] is None
+
+    kw, warnings = get_http_client_config("httpx", env=env)
+    assert warnings == []
+    assert kw["mounts"]["all://[::1]:8724"] is None
+    with httpx.Client(**kw):
+        pass
+
+
 # ---------------------------------------------------------------------------
 # 6. 完全没有代理环境变量时一切正常
 # ---------------------------------------------------------------------------
@@ -789,6 +835,83 @@ def test_groq_translator_uses_safe_httpx_client(monkeypatch):
     client_local.model = "llama3-8b-8192"
     client_local.create_chat_completion("hello")
     assert not captured["http_client"]._mounts
+
+
+def _install_fake_groq(monkeypatch, captured, *, init_error=None, request_error=None, completion=None):
+    from book_maker.translator import groq_translator
+
+    class DummyCompletions:
+        @staticmethod
+        def create(**kw):
+            if request_error is not None:
+                raise request_error
+            return completion
+
+    class DummyChat:
+        completions = DummyCompletions()
+
+    class DummyGroq:
+        chat = DummyChat()
+
+        def __init__(self, **kw):
+            captured.update(kw)
+            if init_error is not None:
+                raise init_error
+
+    monkeypatch.setattr(groq_translator, "Groq", DummyGroq)
+
+
+def test_groq_translator_closes_httpx_client_on_success(monkeypatch):
+    """回归：create_chat_completion 成功返回后必须关闭底层 httpx.Client，且 completion 可正常使用。"""
+    from book_maker.translator import groq_translator
+
+    captured: dict[str, Any] = {}
+    _install_fake_groq(monkeypatch, captured, completion={"ok": True})
+
+    # 云端场景（socks 代理 + 裸 IPv6 NO_PROXY）与既有代理断言保持一致
+    monkeypatch.setenv("ALL_PROXY", "socks://127.0.0.1:7890")
+    monkeypatch.setenv("NO_PROXY", "localhost,::1")
+
+    client = groq_translator.GroqClient("sk-test", "simplified chinese")
+    client.model = "llama3-8b-8192"
+    completion = client.create_chat_completion("hello")
+
+    http_client = captured["http_client"]
+    assert isinstance(http_client, httpx.Client)
+    assert http_client.is_closed is True
+    assert completion == {"ok": True}
+
+    # safe_httpx_kwargs 的代理挂载行为不受生命周期修复影响
+    assert http_client.trust_env is False
+    assert http_client._mounts
+
+
+def test_groq_translator_closes_httpx_client_when_request_fails(monkeypatch):
+    """回归：请求抛异常时也必须关闭底层 httpx.Client，异常原样向上传播。"""
+    from book_maker.translator import groq_translator
+
+    captured: dict[str, Any] = {}
+    _install_fake_groq(monkeypatch, captured, request_error=RuntimeError("groq request failed"))
+
+    client = groq_translator.GroqClient("sk-test", "simplified chinese")
+    client.model = "llama3-8b-8192"
+    with pytest.raises(RuntimeError, match="groq request failed"):
+        client.create_chat_completion("hello")
+    assert captured["http_client"].is_closed is True
+
+
+def test_groq_translator_closes_httpx_client_when_groq_init_fails(monkeypatch):
+    """回归：Groq 构造失败时同样必须关闭已创建的 httpx.Client。"""
+    from book_maker.translator import groq_translator
+
+    captured: dict[str, Any] = {}
+    _install_fake_groq(monkeypatch, captured, init_error=RuntimeError("groq init failed"))
+
+    client = groq_translator.GroqClient("sk-test", "simplified chinese")
+    client.model = "llama3-8b-8192"
+    with pytest.raises(RuntimeError, match="groq init failed"):
+        client.create_chat_completion("hello")
+    assert captured["http_client"].is_closed is True
 
 
 def test_litellm_network_context_protects_loopback_and_restores_env(monkeypatch):

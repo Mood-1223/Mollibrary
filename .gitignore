@@ -106,6 +106,7 @@ celerybeat.pid
 
 # Environments
 .env
+.env.*
 .venv
 .venv*/
 env/
@@ -145,6 +146,7 @@ log/
 !prompt_template_sample.txt
 !webui/requirements-webui.txt
 !webui/frontend-next/public/THIRD_PARTY_LICENSES.txt
+!webui/frontend-next/public/fonts/LICENSE-Noto-CJK.txt
 
 # WebUI runtime artifacts
 webui/logs/
@@ -158,6 +160,7 @@ webui/frontend/node_modules/
 
 # 本地配置（含 API Key，切勿上传！）
 config.json
+/cloud_profiles.json
 
 # ---- document_processing (PDF→OCR→校正→EPUB/AZW3) 运行时数据 ----
 # 源 PDF / OCR 缓存 / SQLite 等全部落在这里，绝不入库（DESIGN §3.2）

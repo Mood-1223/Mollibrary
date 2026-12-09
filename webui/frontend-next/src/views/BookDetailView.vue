@@ -29,6 +29,7 @@ import TocTree from '../components/TocTree.vue'
 import BookCover from '../components/BookCover.vue'
 import { api, ApiError, downloadUrl } from '../api'
 import type { OutputRow, VersionRow } from '../api'
+import { isConvertibleOutput } from '../lib/bilingual-outputs'
 import { useLibraryStore, errorMessage } from '../stores/library'
 import { formatSize, formatTimestamp, formatIsoTime } from '../utils/format'
 
@@ -81,12 +82,10 @@ function flash(kind: 'ok' | 'fail', text: string): void {
   }, 4000)
 }
 
-const exportable = computed(
-  () => (bookOutputs.value ?? []).filter((o) => (o.canonical || o.layout) && !o.temp && !o.preview),
-)
+const exportable = computed(() => (bookOutputs.value ?? []).filter(isConvertibleOutput))
 
 function canConvertOutput(output: OutputRow): boolean {
-  return !output.temp && !output.preview && (output.canonical || output.layout)
+  return isConvertibleOutput(output)
 }
 
 async function exportOutput(o: OutputRow, fmt: string): Promise<void> {
@@ -270,6 +269,7 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
               <Badge v-if="o.temp" variant="secondary">{{ t('detail.badgeTemp') }}</Badge>
               <Badge v-if="o.preview" variant="outline">{{ t('detail.badgePreview') }}</Badge>
               <Badge v-if="o.layout" variant="secondary">{{ t('detail.badgeLayout') }}</Badge>
+              <Badge v-if="o.locale" variant="outline">{{ t('detail.badgeLocale', { locale: o.locale }) }}</Badge>
               <a
                 :href="downloadUrl('/api/download', { name: o.name })"
                 class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-pine hover:bg-accent-soft"

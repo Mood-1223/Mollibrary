@@ -1,0 +1,208 @@
+// @vitest-environment happy-dom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import { createMemoryHistory, createRouter } from 'vue-router'
+import TranslationStudioView from '../src/views/TranslationStudioView.vue'
+import { i18n } from '../src/i18n'
+import { useTaskStore } from '../src/stores/task'
+import type { OutputRow } from '../src/api'
+
+const { mockApi, outputRows } = vi.hoisted(() => {
+  const outputRows: unknown[] = []
+  return {
+    outputRows,
+    mockApi: {
+      listBooks: vi.fn(async () => [
+        {
+          name: 'book-a.epub', type: 'epub', size: 2000, mtime: 1, has_bilingual: true,
+          has_temp: false, has_preview: false, bin_done: null, bin_corrupted: false,
+          bin_error: null, terms_count: 0,
+        },
+        {
+          name: 'book-b.epub', type: 'epub', size: 3000, mtime: 2, has_bilingual: true,
+          has_temp: false, has_preview: false, bin_done: null, bin_corrupted: false,
+          bin_error: null, terms_count: 0,
+        },
+      ]),
+      languages: vi.fn(async () => [{ code: 'zh-hans', name: 'Chinese (Simplified)' }]),
+      config: vi.fn(async () => ({
+        model_source: 'cloud', api_key: '', api_key_set: false, api_style: 'auto',
+        language: 'zh-hans', source_language: 'auto', temperature: 1,
+        translation_profile: 'standard', max_segment_chars: 320, single_sentence: false,
+        single_translate: false, translation_first: false, glossary: false,
+        use_context: true, translate_tags: 'p', translation_style: '', prompt: '', proxy: '',
+      })),
+      bookMeta: vi.fn(async () => ({
+        title: 'Book A', author: '', language: 'en', toc: [],
+        chapters: [{ file_name: 'chapter.xhtml', title: 'Chapter One', paragraphs: 3 }],
+        paragraphs: 3,
+      })),
+      localModelHealth: vi.fn(async () => ({
+        available: false, healthy: false, probe: 'error', models: [],
+      })),
+      outputs: vi.fn(async () => [...outputRows]),
+      startTask: vi.fn(async () => { throw new Error('unused in test') }),
+      stopTask: vi.fn(async () => { throw new Error('unused in test') }),
+      taskStatus: vi.fn(async () => { throw new Error('unused in test') }),
+      taskLogs: vi.fn(async () => ({ lines: [] })),
+    },
+  }
+})
+
+vi.mock('../src/api', () => ({
+  api: mockApi,
+  ApiError: class ApiError extends Error {},
+  UnavailableError: class UnavailableError extends Error {},
+  coverUrl: (name: string) => `/api/books/cover?name=${encodeURIComponent(name)}`,
+  downloadUrl: (path: string, params: Record<string, string>) =>
+    `${path}?${new URLSearchParams(params).toString()}`,
+  createTaskStream: () => ({ close: () => {} }),
+  createDocumentStream: () => ({ close: () => {} }),
+}))
+
+function makeRow(overrides: Partial<OutputRow> & { name: string }): OutputRow {
+  return {
+    size: 1024, mtime: 0, temp: false, preview: false, layout: false, locale: null,
+    book: 'book-a.epub', format: 'epub', canonical: true, run_id: null,
+    ...overrides,
+  }
+}
+
+async function makeWrapper(): Promise<VueWrapper> {
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: '/translate', component: TranslationStudioView },
+      { path: '/:pathMatch(.*)*', component: { template: '<div />' } },
+    ],
+  })
+  await router.push('/translate')
+  await router.isReady()
+  const wrapper = mount(TranslationStudioView, {
+    global: { plugins: [i18n, createPinia(), router] },
+  })
+  await flushPromises()
+  return wrapper
+}
+
+beforeEach(() => {
+  setActivePinia(createPinia())
+  i18n.global.locale.value = 'en'
+  outputRows.splice(0, outputRows.length)
+})
+
+afterEach(() => {
+  vi.clearAllMocks()
+})
+
+describe('TranslationStudioView output presentation', () => {
+  it('lists the selected book outputs with kind badges, download and layout links', async () => {
+    outputRows.push(
+      makeRow({ name: 'book-a_bilingual.epub' }),
+      makeRow({ name: 'book-a_bilingual_preview.epub', canonical: false, preview: true }),
+      makeRow({ name: 'book-a_bilingual_layout_x.epub', canonical: false, layout: true }),
+    )
+    const wrapper = await makeWrapper()
+
+    const links = wrapper.findAll('a')
+    const download = links.find((a) => a.attributes('href') === '/api/download?name=book-a_bilingual_preview.epub')
+    expect(download).toBeTruthy()
+    expect(download!.text()).toContain('Download')
+    const layoutHrefs = links.filter((a) => a.text().includes('Open in Layout Studio'))
+      .map((a) => a.attributes('href'))
+    expect(layoutHrefs).toEqual([
+      '/layout?source=book-a_bilingual.epub',
+      '/layout?source=book-a_bilingual_preview.epub',
+      '/layout?source=book-a_bilingual_layout_x.epub',
+    ])
+    const text = wrapper.text()
+    expect(text).toContain('Canonical')
+    expect(text).toContain('Trial preview')
+    expect(text).toContain('Layout version')
+  })
+
+  it('hides outputs of other books and temp files, and offers non-EPUB output without a layout link', async () => {
+    outputRows.push(
+      makeRow({ name: 'book-b_bilingual.epub', book: 'book-b.epub' }),
+      makeRow({ name: 'book-a_bilingual_temp.epub', temp: true, canonical: false }),
+      makeRow({ name: 'book-a_bilingual.txt', format: 'txt' }),
+    )
+    const wrapper = await makeWrapper()
+
+    const names = wrapper.findAll('.truncate').map((node) => node.text())
+    expect(names).toEqual(['book-a_bilingual.txt'])
+    expect(wrapper.findAll('a').find((a) => a.text().includes('Open in Layout Studio'))).toBeUndefined()
+  })
+
+  it('shows locale variant outputs with a locale badge and keeps them downloadable and layoutable', async () => {
+    outputRows.push(
+      makeRow({ name: 'book-a_bilingual_zh-hans.epub', canonical: false, locale: 'zh-hans' }),
+      makeRow({
+        name: 'book-a_bilingual_zh-hans_layout_a1b2c3d4e5f6.epub',
+        canonical: false, layout: true, locale: 'zh-hans',
+      }),
+    )
+    const wrapper = await makeWrapper()
+
+    expect(wrapper.text()).toContain('Locale zh-hans')
+    const links = wrapper.findAll('a')
+    expect(links.some((a) => a.attributes('href') === '/api/download?name=book-a_bilingual_zh-hans.epub')).toBe(true)
+    const layoutHrefs = links.filter((a) => a.text().includes('Open in Layout Studio'))
+      .map((a) => a.attributes('href'))
+    expect(layoutHrefs).toEqual([
+      '/layout?source=book-a_bilingual_zh-hans.epub',
+      '/layout?source=book-a_bilingual_zh-hans_layout_a1b2c3d4e5f6.epub',
+    ])
+  })
+
+  it('shows the empty state when no outputs exist yet', async () => {
+    const wrapper = await makeWrapper()
+
+    expect(wrapper.text()).toContain('No bilingual outputs for this book yet')
+    expect(mockApi.outputs).toHaveBeenCalledTimes(1)
+  })
+
+  it('refreshes outputs when the task transitions to completed', async () => {
+    outputRows.push(makeRow({ name: 'book-a_bilingual.epub' }))
+    const wrapper = await makeWrapper()
+    expect(mockApi.outputs).toHaveBeenCalledTimes(1)
+
+    outputRows.push(makeRow({ name: 'book-a_bilingual_preview.epub', canonical: false, preview: true }))
+    const task = useTaskStore()
+    task.status = {
+      state: 'completed', pid: null, book: 'book-a.epub', resume_used: false,
+      started_at: 1, finished_at: 2, done: 3, total: 3, pct: 100, rate: null,
+      speed: null, eta: null, exit_code: 0, started_by_scheduler: false,
+      run_id: 'r1', error_summary: null, cause: null, log_path: null,
+    }
+    await flushPromises()
+
+    expect(mockApi.outputs).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('Trial preview')
+  })
+
+  it('does not refresh outputs when the status updates without completion', async () => {
+    await makeWrapper()
+    expect(mockApi.outputs).toHaveBeenCalledTimes(1)
+
+    const task = useTaskStore()
+    task.status = {
+      state: 'running', pid: 1, book: 'book-a.epub', resume_used: false,
+      started_at: 1, finished_at: null, done: 1, total: 3, pct: 33, rate: null,
+      speed: null, eta: null, exit_code: null, started_by_scheduler: false,
+      run_id: 'r1', error_summary: null, cause: null, log_path: null,
+    }
+    await flushPromises()
+
+    expect(mockApi.outputs).toHaveBeenCalledTimes(1)
+  })
+
+  it('survives a failing outputs endpoint without losing the rest of the page', async () => {
+    mockApi.outputs.mockRejectedValueOnce(new Error('outputs down'))
+    const wrapper = await makeWrapper()
+
+    expect(wrapper.text()).toContain('outputs down')
+    expect(wrapper.text()).toContain('Translation Studio')
+  })
+})

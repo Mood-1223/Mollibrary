@@ -13,6 +13,7 @@ from rich import print
 from .base_translator import Base
 from ..config import config
 from ..errors import ServiceUnavailableError
+from ..network_policy import is_loopback_api_base
 from ..translation_quality import inspect_translation
 
 CHATGPT_CONFIG = config["translator"]["chatgptapi"]
@@ -103,6 +104,10 @@ class ChatGPTAPI(Base):
             http_client=httpx.Client(**_client_kwargs),
         )
         self.api_base = api_base
+        # 本地回环端点（本机 llama-server 等）上的小模型会无视尾部追加的指令
+        # （实测 hymt2-local 对简体字形约束置尾的提示输出繁体），需要前置；
+        # 云端端点保持末尾追加的历史行为。
+        self.api_base_is_loopback = is_loopback_api_base(api_base)
         # Track consecutive failures to detect persistent problems
         self.consecutive_failures = 0
         self.max_consecutive_failures = 50
@@ -155,14 +160,22 @@ class ChatGPTAPI(Base):
         self.model = next(self.model_list)
 
     def create_messages(self, text, intermediate_messages=None):
+        # Hy-MT2 会把尾部追加的指令回显成译文（真实跑书出现 57 处字面
+        # 「[目标语言要求]」残留），并实测无视置尾的简体字形约束输出繁体；
+        # 官方 Hy-MT 模板路径与本地回环端点因此都把字形约束作为指令放在
+        # 载荷之前。云端端点的 standard/自定义模板保持原有末尾追加。
+        before_source = False
         if self.translation_profile.startswith("hymt_") and not self.custom_prompt:
             template = (
                 self.HYMT_PROMPT_WITH_SOURCE if self.source_language else self.HYMT_PROMPT
             )
+            before_source = True
         else:
             template = self.prompt_template
             if not self.custom_prompt and self.source_language:
                 template = self.DEFAULT_PROMPT_WITH_SOURCE
+            # 非简体目标没有指令可注入，此标志不改变任何提示内容
+            before_source = self.api_base_is_loopback
         content = template.format(
             text=text,
             language=self.language,
@@ -170,6 +183,7 @@ class ChatGPTAPI(Base):
             # 自定义模板含 {source_language} 时在此替换；不含则此参数被忽略（继续兼容）
             source_language=self.source_language or self.AUTO_SOURCE_DISPLAY,
         )
+        content = self.apply_target_language_directive(content, before_source=before_source)
 
         sys_content = self.system_content or self.prompt_sys_msg.format(crlf="\n")
         glossary_block = self.build_glossary_block(text)
@@ -230,6 +244,8 @@ class ChatGPTAPI(Base):
             f"[Task]\n{instruction} The target language is {self.language}. "
             "Output ONLY the revised translation."
         )
+        # 修复通道仅用于 hymt_* 档位：指令同样置于源文载荷之前，防止 Hy-MT2 回显
+        prompt = self.apply_target_language_directive(prompt, before_source=True)
         glossary_block = self.build_glossary_block(source)
         if glossary_block:
             prompt = f"Reference the following translations:\n{glossary_block}\n\n{prompt}"

@@ -37,6 +37,12 @@ from book_maker.checkpoint import (
 )
 from book_maker.epub_validator import validate_epub
 from book_maker.errors import SERVICE_UNAVAILABLE_MARK, ServiceUnavailableError
+from book_maker.partial_export import (
+    PARTIAL_MARKER_FILE_NAME,
+    PARTIAL_MARKER_ITEM_ID,
+    PARTIAL_MARKER_MEDIA_TYPE,
+    marker_payload,
+)
 from book_maker.utils import num_tokens_from_text, prompt_config_to_kwargs
 from book_maker.text_segmenter import (
     format_segment_stats,
@@ -74,8 +80,147 @@ def _safe_print(*args, **kwargs):
 
 
 class _RawContentEpubWriter(epub.EpubWriter):
-    """Local EpubWriter subclass writing ``item.content`` verbatim (issue #173)
-    without globally monkey-patching ``ebooklib.epub.EpubWriter``."""
+    """Write stored XHTML while normalizing EPUB 2 input for EPUB 3 output."""
+
+    _OPF_NS = epub.NAMESPACES["OPF"]
+    _DC_NS = epub.NAMESPACES["DC"]
+    _XSI_NS = "http://www.w3.org/2001/XMLSchema-instance"
+    _EPUB2_OPF_ATTRS = {"scheme", "file-as", "role", "event"}
+    # ebooklib 0.18 的读取端把 EPUB 2 的 <meta name="calibre:xxx"
+    # content="..."/> 按冒号拆成伪命名空间 "calibre"（部分书写器会声明
+    # xmlns:calibre="https://calibre-ebook.com"），写出时变成
+    # <ns0:xxx xmlns:ns0="calibre"> 这种 EPUB 3 metadata 不允许的元素
+    # （EPUBCheck RSC-005）。写出时统一还原成 EPUB 3 仍接受的旧式
+    # name/content meta 形式。
+    _LEGACY_META_NAMESPACES = {"calibre", "https://calibre-ebook.com"}
+    _HTTP_EQUIV_VALUES = {
+        "content-type", "content-security-policy", "default-style", "refresh",
+        "x-ua-compatible",
+    }
+
+    def _write_opf_metadata(self, root):
+        super()._write_opf_metadata(root)
+        metadata = next(
+            (child for child in root if etree.QName(child).localname == "metadata"),
+            None,
+        )
+        if metadata is None:
+            return
+
+        # EbookLib 0.18 always writes an EPUB 3 package, even when its input
+        # package was EPUB 2. Convert EPUB 2-only metadata attributes instead
+        # of serializing them into an invalid EPUB 3 package.
+        generated_ids = set(root.xpath("//@id"))
+
+        def fresh_id(prefix):
+            index = 1
+            while f"mollibrary-{prefix}-{index}" in generated_ids:
+                index += 1
+            value = f"mollibrary-{prefix}-{index}"
+            generated_ids.add(value)
+            return value
+
+        for element in list(metadata):
+            if not isinstance(element.tag, str) or not element.tag.startswith(
+                f"{{{self._DC_NS}}}"
+            ):
+                continue
+            legacy = {
+                etree.QName(name).localname: value
+                for name, value in element.attrib.items()
+                if etree.QName(name).namespace == self._OPF_NS
+            }
+            file_as = legacy.get("file-as")
+            role = legacy.get("role")
+            for name in list(element.attrib):
+                namespace = etree.QName(name).namespace
+                if namespace == self._XSI_NS or (
+                    namespace == self._OPF_NS
+                    and etree.QName(name).localname in self._EPUB2_OPF_ATTRS
+                ):
+                    del element.attrib[name]
+
+            if file_as or role:
+                target_id = element.get("id")
+                if not target_id:
+                    target_id = fresh_id("metadata")
+                    element.set("id", target_id)
+            if file_as:
+                refined = etree.SubElement(
+                    metadata,
+                    f"{{{self._OPF_NS}}}meta",
+                    {"refines": f"#{target_id}", "property": "file-as"},
+                )
+                refined.text = file_as
+            if role:
+                refined = etree.SubElement(
+                    metadata,
+                    f"{{{self._OPF_NS}}}meta",
+                    {
+                        "refines": f"#{target_id}",
+                        "property": "role",
+                        "scheme": "marc:relators",
+                    },
+                )
+                refined.text = role
+
+        # EPUB 3 permits one dc:date, which denotes the publication date.
+        # Keep the EPUB 2 publication value there and retain extra dates as
+        # Dublin Core Terms properties.
+        date_elements = metadata.findall(f"{{{self._DC_NS}}}date")
+        if len(date_elements) > 1:
+            publication = next(
+                (node for node in date_elements
+                 if node.get(f"{{{self._OPF_NS}}}event") == "publication"),
+                date_elements[0],
+            )
+            for date in date_elements:
+                if date is publication:
+                    date.attrib.pop(f"{{{self._OPF_NS}}}event", None)
+                    continue
+                extra = etree.Element(
+                    f"{{{self._OPF_NS}}}meta", {"property": "dcterms:date"}
+                )
+                extra.text = date.text
+                metadata.replace(date, extra)
+        else:
+            for date in date_elements:
+                date.attrib.pop(f"{{{self._OPF_NS}}}event", None)
+
+        for element in list(metadata):
+            if not isinstance(element.tag, str):
+                continue
+            qname = etree.QName(element)
+            if qname.namespace not in self._LEGACY_META_NAMESPACES:
+                continue
+            meta = etree.Element("meta")
+            for attr, value in element.attrib.items():
+                meta.set(attr, value)
+            if not meta.get("name"):
+                meta.set("name", f"calibre:{qname.localname}")
+            if element.text:
+                meta.text = element.text
+            metadata.replace(element, meta)
+
+    def _ensure_nav_document(self):
+        if any(isinstance(item, epub.EpubNav) for item in self.book.get_items()):
+            return None
+
+        names = {item.file_name for item in self.book.get_items()}
+        ids = {item.id for item in self.book.get_items()}
+        filename = "nav.xhtml"
+        index = 1
+        while filename in names:
+            filename = f"mollibrary-nav-{index}.xhtml"
+            index += 1
+        uid = "mollibrary-nav"
+        index = 1
+        while uid in ids:
+            uid = f"mollibrary-nav-{index}"
+            index += 1
+        nav = epub.EpubNav(uid=uid, file_name=filename)
+        self.book.add_item(nav)
+        return nav
 
     def _get_nav(self, item):
         nav_bytes = super()._get_nav(item)
@@ -97,6 +242,30 @@ class _RawContentEpubWriter(epub.EpubWriter):
             pass
         return nav_bytes
 
+    def _get_ncx(self):
+        ncx_bytes = super()._get_ncx()
+        identifier = next(
+            (
+                value
+                for value, attrs in self.book.get_metadata("DC", "identifier")
+                if attrs and attrs.get("id") == self.book.IDENTIFIER_ID
+            ),
+            None,
+        )
+        if not identifier:
+            return ncx_bytes
+        try:
+            root = etree.fromstring(ncx_bytes)
+            for meta in root.iter():
+                if meta.get("name") == "dtb:uid":
+                    meta.set("content", identifier)
+                    break
+            return etree.tostring(
+                root, pretty_print=True, encoding="utf-8", xml_declaration=True
+            )
+        except Exception:
+            return ncx_bytes
+
     def _write_items(self):
         for item in self.book.get_items():
             if isinstance(item, epub.EpubNcx):
@@ -109,8 +278,11 @@ class _RawContentEpubWriter(epub.EpubWriter):
                     self._get_nav(item),
                 )
             elif item.manifest:
+                content = item.content
+                if isinstance(item, epub.EpubHtml):
+                    content = _normalize_epub3_xhtml(content, self._HTTP_EQUIV_VALUES)
                 self.out.writestr(
-                    "%s/%s" % (self.book.FOLDER_NAME, item.file_name), item.content
+                    "%s/%s" % (self.book.FOLDER_NAME, item.file_name), content
                 )
             else:
                 self.out.writestr("%s" % item.file_name, item.content)
@@ -154,8 +326,208 @@ def _read_epub_safe(name, options=None):
 def _write_epub_raw(name, book, options=None):
     """write_epub with the local writer subclass instead of global patches."""
     writer = _RawContentEpubWriter(name, book, options or {})
-    writer.process()
-    writer.write()
+    temporary_nav = writer._ensure_nav_document()
+    try:
+        writer.process()
+        writer.write()
+    finally:
+        if temporary_nav is not None:
+            book.items.remove(temporary_nav)
+            temporary_nav.book = None
+
+
+_XHTML_NS = "http://www.w3.org/1999/xhtml"
+
+# HTML4/EPUB 2 时代表格元素上的展示属性在 EPUB 3（HTML5/XHTML5）里一律
+# 非法（EPUBCheck RSC-005: "attribute ... not allowed here"），必须迁移成
+# 等价的内联 CSS。valign 在 td/th/tr/tbody/thead/tfoot 上可由 HTML5 UA
+# 样式表（td { vertical-align: inherit }）传导给单元格；col/colgroup 没有
+# CSS 对应物，只能放弃该属性。width 在整个表格家族上都有 CSS 对应物。
+_OBSOLETE_VALIGN = {"col", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr"}
+_OBSOLETE_WIDTH = {"col", "colgroup", "table", "td", "th"}
+_VALIGN_CSS_VALUES = {"top", "middle", "bottom", "baseline"}
+_CSS_LENGTH_RE = re.compile(
+    r"^(?:\d+(?:\.\d+)?%|\d+(?:\.\d+)?(?:em|rem|px|pt|ex|ch|vw|vh|cm|mm|in|pc|q))$",
+    re.IGNORECASE,
+)
+
+
+def _css_length(value):
+    """把 HTML4 width 属性值映射成 CSS 长度；无法安全映射时返回 None。"""
+    value = value.strip().rstrip(";").strip()
+    if re.fullmatch(r"\d+", value):
+        return f"{value}px"
+    if _CSS_LENGTH_RE.fullmatch(value):
+        return value
+    return None
+
+
+def _merge_inline_css(element, prop, value):
+    """把 ``prop: value`` 合并进元素内联 style；已有的同名声明优先（内联
+    CSS 本来就压过展示属性，此时只删属性即保持渲染不变）。"""
+    style = element.get("style") or ""
+    declarations = [d.strip() for d in style.split(";") if d.strip()]
+    prop = prop.lower()
+    for declaration in declarations:
+        name, sep, _ = declaration.partition(":")
+        if sep and name.strip().lower() == prop:
+            return
+    declarations.append(f"{prop}: {value}")
+    element.set("style", "; ".join(declarations))
+
+
+def _local_name(element):
+    if not isinstance(element.tag, str):
+        return ""
+    qname = etree.QName(element)
+    if qname.namespace not in (None, _XHTML_NS):
+        return ""
+    return qname.localname.lower()
+
+
+def _repair_epub2_table_markup(root):
+    """把 EPUB 2 遗留的展示属性迁移为 EPUB 3 合法的内联 CSS。"""
+    changed = False
+    for element in root.iter():
+        valign = element.get("valign")
+        if valign is not None:
+            local = _local_name(element)
+            del element.attrib["valign"]
+            changed = True
+            css = valign.strip().lower()
+            if local in _OBSOLETE_VALIGN and local not in ("col", "colgroup"):
+                if css in _VALIGN_CSS_VALUES:
+                    _merge_inline_css(element, "vertical-align", css)
+        width = element.get("width")
+        if width is not None and _local_name(element) in _OBSOLETE_WIDTH:
+            del element.attrib["width"]
+            changed = True
+            css = _css_length(width)
+            if css is not None:
+                _merge_inline_css(element, "width", css)
+    return changed
+
+
+def _wrap_stray_col_elements(root):
+    """HTML5 的 table 内容模型只允许 colgroup（col 不能直接是 table 的
+    子元素，EPUBCheck RSC-005: "element col not allowed"）。把 table 下
+    连续的 <col/> 兄弟节点各自包进 <colgroup/>，保持位置与顺序不变。"""
+    changed = False
+    for table in list(root.iter()):
+        if _local_name(table) != "table":
+            continue
+        ns = etree.QName(table).namespace
+        colgroup_tag = f"{{{ns}}}colgroup" if ns else "colgroup"
+        children = list(table)
+        index = 0
+        while index < len(children):
+            child = children[index]
+            if _local_name(child) != "col":
+                index += 1
+                continue
+            run_end = index
+            while run_end < len(children) and _local_name(children[run_end]) == "col":
+                run_end += 1
+            colgroup = table.makeelement(colgroup_tag, {})
+            table.insert(table.index(child), colgroup)
+            for col in children[index:run_end]:
+                colgroup.append(col)
+            changed = True
+            index = run_end
+    return changed
+
+
+def _normalize_epub3_xhtml(content, http_equiv_values):
+    """Normalize EPUB 2-era XHTML for an EPUB 3 package at write time.
+
+    覆盖全部写盘文档（选中章节、--only_filelist 链接依赖文档与
+    --exclude_filelist 未译文档）：剔除非法 http-equiv meta、统一
+    HTML5 doctype，并把 EPUB 2 遗留的表格展示属性（valign/width）与
+    table 直下的裸 <col> 迁移成 EPUB 3 合法形式（EPUBCheck RSC-005）。
+    无法严格 XML 解析的文档保持原字节不动。
+    """
+    if isinstance(content, str):
+        raw = content.encode("utf-8")
+    elif isinstance(content, bytearray):
+        raw = bytes(content)
+    else:
+        raw = content or b""
+    if not raw:
+        return raw
+
+    # EbookLib may prepend its default HTML doctype while retaining the
+    # original EPUB 2 XHTML doctype. Strip all declarations before parsing so
+    # the document can be repaired without resolving an external DTD.
+    doctypes = []
+    while True:
+        match = re.search(rb"<!DOCTYPE\b", raw, re.IGNORECASE)
+        if not match:
+            break
+        start = match.start()
+        quote = None
+        subset_depth = 0
+        end = None
+        for index in range(match.end(), len(raw)):
+            char = raw[index]
+            if quote:
+                if char == quote:
+                    quote = None
+            elif char in (ord('"'), ord("'")):
+                quote = char
+            elif char == ord("["):
+                subset_depth += 1
+            elif char == ord("]") and subset_depth:
+                subset_depth -= 1
+            elif char == ord(">") and not subset_depth:
+                end = index + 1
+                break
+        if end is None:
+            return raw
+        doctypes.append(raw[start:end])
+        raw = raw[:start] + raw[end:]
+
+    parser = etree.XMLParser(resolve_entities=False, no_network=True, recover=False)
+    try:
+        root = etree.fromstring(raw, parser=parser)
+    except (etree.XMLSyntaxError, ValueError):
+        # 无法严格解析时保持原字节（含命名实体等 XML 无法处理的文档），
+        # 只保证写出的 doctype 是单一 HTML5 声明。
+        return _insert_html5_doctype(raw) if doctypes else raw
+
+    changed = False
+    for meta in list(root.iter()):
+        if etree.QName(meta).localname.lower() != "meta":
+            continue
+        equiv = meta.get("http-equiv")
+        if equiv and equiv.strip().lower() not in http_equiv_values:
+            parent = meta.getparent()
+            if parent is not None:
+                parent.remove(meta)
+                changed = True
+
+    changed |= _repair_epub2_table_markup(root)
+    changed |= _wrap_stray_col_elements(root)
+
+    if not changed:
+        if doctypes:
+            return _insert_html5_doctype(raw)
+        return raw
+    has_xml_declaration = raw.lstrip().startswith(b"<?xml")
+    return etree.tostring(
+        root.getroottree(),
+        encoding="utf-8",
+        xml_declaration=has_xml_declaration,
+        doctype="<!DOCTYPE html>" if doctypes else None,
+    )
+
+
+def _insert_html5_doctype(raw):
+    declaration = b"<!DOCTYPE html>"
+    if raw.lstrip().startswith(b"<?xml"):
+        end = raw.find(b"?>")
+        if end >= 0:
+            return raw[:end + 2] + b"\n" + declaration + raw[end + 2:]
+    return declaration + b"\n" + raw
 
 
 def _parse_xhtml(content):
@@ -514,6 +886,11 @@ class EPUBBookLoader(BaseBookLoader):
     def _make_new_book(self, book):
         new_book = epub.EpubBook()
         new_book.metadata = book.metadata
+        new_book.uid = book.uid
+        new_book.IDENTIFIER_ID = book.IDENTIFIER_ID
+        new_book.title = book.title
+        new_book.language = book.language
+        new_book.direction = book.direction
         new_book.spine = book.spine
         new_book.toc = book.toc
         return new_book
@@ -570,24 +947,28 @@ class EPUBBookLoader(BaseBookLoader):
         file_name = getattr(entry, "file_name", None)
         return file_name if file_name in doc_items else None
 
-    def _prune_toc_list(self, toc, retained, doc_items):
-        """Keep only entries whose target document is retained.
+    def _prune_toc_list(self, toc, visible, doc_items):
+        """Keep only entries whose target document is in ``visible``.
 
-        A section whose own target was cropped but which still has surviving
-        children is flattened: its children are hoisted one level up. This
-        keeps both nav and NCX generation valid (NCX forbids empty content
-        src), never leaves a TOC link pointing at a dropped document.
+        ``visible`` is the set of user-selected chapters: documents kept only
+        as internal-link dependencies (footnote pages, adjacent chapters, ...)
+        must not surface in nav/NCX, otherwise readers land on a TOC entry
+        outside the spine. A section whose own target was cropped but which
+        still has surviving children is flattened: its children are hoisted
+        one level up. This keeps both nav and NCX generation valid (NCX
+        forbids empty content src), never leaves a TOC link pointing at a
+        dropped document.
         """
         kept = []
         for entry in toc:
             if isinstance(entry, (list, tuple)):
                 head, children = entry[0], entry[1]
-                kept_children = self._prune_toc_list(children or [], retained, doc_items)
-                if self._toc_entry_doc_name(head, doc_items) in retained:
+                kept_children = self._prune_toc_list(children or [], visible, doc_items)
+                if self._toc_entry_doc_name(head, doc_items) in visible:
                     kept.append((head, kept_children))
                 elif kept_children:
                     kept.extend(kept_children)
-            elif self._toc_entry_doc_name(entry, doc_items) in retained:
+            elif self._toc_entry_doc_name(entry, doc_items) in visible:
                 kept.append(entry)
         return kept
 
@@ -595,12 +976,23 @@ class EPUBBookLoader(BaseBookLoader):
         """Align spine / TOC(nav+NCX) / manifest with --only_filelist output.
 
         ``process_item`` already decides which documents get translated and
-        added to ``new_book``; this method fixes the rest of the package:
-        documents linked from selected chapters (footnotes, adjacent
-        chapters, ...) are kept verbatim so no internal link dangles, the
-        EPUB 3 nav document is re-attached (regenerated from the pruned TOC
-        at write time), and spine / toc entries referencing cropped
-        documents are removed. The origin book itself is never mutated.
+        added to ``new_book``; this method fixes the rest of the package.
+        Two distinct sets are tracked:
+
+        * ``selected`` — the chapters the user explicitly chose. They form
+          the spine AND the only visible TOC/nav/NCX/guide entries, so the
+          first TOC item is always a navigable spine document (epub.js
+          opens the book from there);
+        * the internal-link closure of ``selected`` — dependency documents
+          (footnote pages, adjacent chapters, ...) kept verbatim in the
+          manifest/body so no internal link dangles. EPUB 3 requires every
+          hyperlinked content document to be a spine item (EPUBCheck
+          RSC-011), so they join the spine with linear="no": reachable via
+          links and structurally valid, but outside the linear reading
+          order. They are never exposed in the visible TOC.
+
+        The EPUB 3 nav document is re-attached (regenerated from the pruned
+        TOC at write time). The origin book itself is never mutated.
         """
         selected = {f for f in self.only_filelist.split(",") if f}
         doc_items = {}
@@ -610,6 +1002,7 @@ class EPUBBookLoader(BaseBookLoader):
         if not retained:
             # 文件名都不匹配：不做任何裁剪，让产后校验按整书对比如实报错
             return
+        selected_docs = set(retained)
 
         # 内部链接依赖做传递闭包（脚注页、相邻章节等），保证不留断链
         queue = [doc_items[f] for f in retained]
@@ -619,6 +1012,20 @@ class EPUBBookLoader(BaseBookLoader):
                     retained.add(name)
                     queue.append(doc_items[name])
         self._only_filelist_retained_docs = retained
+
+        # 局部试译包级标记：manifest 里的 JSON 资源项（不进 spine/TOC，
+        # 未引用的 foreign resource 无需 fallback）。Kindle 导出（azw3/mobi）
+        # 据此构建仅含选中章节的 Calibre 专用临时输入——否则 Calibre 会把
+        # 下面这些 linear="no" 依赖文档拍平进 Kindle 线性阅读流，未选章节
+        # 的原文正文就会出现在 AZW3/MOBI 成品里
+        new_book.add_item(
+            epub.EpubItem(
+                uid=PARTIAL_MARKER_ITEM_ID,
+                file_name=PARTIAL_MARKER_FILE_NAME,
+                media_type=PARTIAL_MARKER_MEDIA_TYPE,
+                content=marker_payload(selected_docs),
+            )
+        )
 
         # 未选中但被引用的依赖文档原样加入新书（不翻译），保证链接可用
         for name in sorted(retained - selected):
@@ -662,21 +1069,40 @@ class EPUBBookLoader(BaseBookLoader):
                 new_book.add_item(nav_copy)
                 break
 
-        # spine：只保留选中章节，保持原有顺序与 linear 属性
+        # spine：选中章节保持原有顺序与 linear 属性，构成线性阅读顺序；
+        # 仅作链接依赖保留的文档也必须是 spine 成员——EPUB 3 要求超链接
+        # 目标内容文档一律在 spine 中（EPUBCheck RSC-011），因此以
+        # linear="no" 挂入：链接可达、包结构合法，但不进入线性阅读顺序，
+        # 阅读器里用户看到的阅读流仍然只有选中的章节。
         kept_spine = []
+        placed_ids = set()
         for entry in new_book.spine:
             idref = entry[0] if isinstance(entry, tuple) else entry
             target = self.origin_book.get_item_with_id(idref)
-            if target is not None and getattr(target, "file_name", None) in selected:
+            name = getattr(target, "file_name", None) if target is not None else None
+            if name in selected:
                 kept_spine.append(entry)
+                placed_ids.add(idref)
+            elif name in retained:
+                kept_spine.append((idref, "no"))
+                placed_ids.add(idref)
+        # 原书 spine 之外的保留文档（未在阅读顺序中的脚注页等）同样补齐
+        for name in sorted(retained):
+            item = doc_items[name]
+            if item.id not in placed_ids:
+                kept_spine.append((item.id, "yes" if name in selected else "no"))
+                placed_ids.add(item.id)
         new_book.spine = kept_spine
 
-        # toc（nav 与 NCX 的共同来源）与 guide：删掉指向被裁文档的条目
-        new_book.toc = self._prune_toc_list(new_book.toc, retained, doc_items)
+        # toc（nav 与 NCX 的共同来源）与 guide：只保留指向用户明确选中章节的
+        # 条目。仅作链接依赖保留的文档（脚注页、相邻章节等）虽继续留在
+        # manifest/正文中，但不得进入可见目录——阅读器（epub.js）会从目录
+        # 第一项 display，指向 spine 之外页面的目录会让整本书打不开。
+        new_book.toc = self._prune_toc_list(new_book.toc, selected, doc_items)
         new_book.guide = [
             g
             for g in new_book.guide
-            if self._resolve_toc_doc_name(g.get("href"), doc_items) in retained
+            if self._resolve_toc_doc_name(g.get("href"), doc_items) in selected
         ]
 
     @staticmethod
@@ -849,7 +1275,9 @@ class EPUBBookLoader(BaseBookLoader):
 
         for p in p_block:
             if self.resume and index < p_to_save_len:
-                p.string = self._entry_to_plain_translation(self.p_to_save[index])
+                p.string = self.helper.normalize_translation(
+                    self._entry_to_plain_translation(self.p_to_save[index])
+                )
             else:
                 p_text = p.text.rstrip()
                 text.append(p_text)
@@ -863,6 +1291,10 @@ class EPUBBookLoader(BaseBookLoader):
             translated_raw = self.translate_model.translate("\n".join(text))
             if not translated_raw or not translated_raw.strip():
                 raise ValueError(f"合并段落未收到完整译文，已保留此前的翻译进度")
+            # 合并路径的译文会先写进 p.string 再进 insert_trans（两者相等时
+            # insert_trans 早退），规范化必须发生在赋值之前；
+            # normalize_translation 由 helper 按 zh-hans 目标门控。
+            translated_raw = self.helper.normalize_translation(translated_raw)
             translated_text = translated_raw.split("\n")
             text_len = len(translated_text)
 
@@ -1264,8 +1696,6 @@ class EPUBBookLoader(BaseBookLoader):
             self.translate_model.set_glossary(terms)
         self.batch_init_then_wait()
         new_book = self._make_new_book(self.origin_book)
-        if self.only_filelist:
-            self._prune_new_book_to_only_filelist(new_book)
         all_items = list(self.origin_book.get_items())
         trans_taglist = self.translate_tags.split(",")
         all_p_length = sum(
@@ -1315,6 +1745,18 @@ class EPUBBookLoader(BaseBookLoader):
             for item in self.origin_book.get_items():
                 if item.get_type() != ITEM_DOCUMENT:
                     new_book.add_item(item)
+            # 输入若是带局部试译标记的双语 EPUB（整书重译场景），不得继承旧
+            # 标记：它只描述当时用户点选的章节集合，新产物的标记由裁剪流程
+            # 按当前 --only_filelist 重新写入；完整书输出则必须没有标记
+            for existing in list(new_book.get_items()):
+                if getattr(existing, "id", None) == PARTIAL_MARKER_ITEM_ID:
+                    new_book.items.remove(existing)
+
+            # Add source resources before pruning/copying nav: the nav styling
+            # helper may add bilingual.css, and must see a same-named stylesheet
+            # already present in a previously bilingual source EPUB.
+            if self.only_filelist:
+                self._prune_new_book_to_only_filelist(new_book)
 
             for item in self.origin_book.get_items_of_type(ITEM_DOCUMENT):
                 index = self.process_item(
@@ -1331,9 +1773,7 @@ class EPUBBookLoader(BaseBookLoader):
                 output = Path(f"{name}_bilingual.epub")
                 temporary = output.with_suffix(".epub.tmp")
                 try:
-                    writer = _RawContentEpubWriter(temporary, new_book, {})
-                    writer.process()
-                    writer.write()
+                    _write_epub_raw(temporary, new_book, {})
                     # Post-generation structural validation before the temp
                     # file is promoted to the final book (record at minimum;
                     # errors are reported loudly but never silently ignored).

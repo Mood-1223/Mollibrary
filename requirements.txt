@@ -52,9 +52,10 @@ markupsafe==2.1.5
 mdurl==0.1.2
 multidict==6.0.5
 openai==1.30.3
+opencc==1.1.9
 packaging==24.0
 proto-plus==1.23.0
-protobuf==4.25.3
+protobuf==4.25.9
 pyasn1==0.6.0
 pyasn1-modules==0.4.0
 pycparser==2.22; platform_python_implementation != "CPython"

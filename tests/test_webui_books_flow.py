@@ -55,6 +55,7 @@ def books_api(isolated_server_env):
     app.add_api_route("/api/books", server.list_books, methods=["GET"])
     app.add_api_route("/api/books/toc", server.book_toc, methods=["GET"])
     app.add_api_route("/api/books/cover", server.book_cover, methods=["GET"])
+    app.add_api_route("/api/download", server.download, methods=["GET"])
     with TestClient(app) as client:
         yield isolated_server_env, client
 
@@ -253,3 +254,34 @@ def test_missing_book_toc_and_cover_return_404(books_api):
     cover = client.get("/api/books/cover", params={"name": "absent.epub"})
     assert toc.status_code == 404
     assert cover.status_code == 404
+
+
+def test_download_blocks_path_traversal_outside_books(books_api, tmp_path):
+    books, client = books_api
+    sentinel = b"SENTINEL-OUTSIDE-LIBRARY-EPUB"
+    outside = tmp_path / "outside.epub"
+    outside.write_bytes(sentinel)
+    assert not outside.is_relative_to(books)
+
+    response = client.get("/api/download", params={"name": "../../outside.epub"})
+
+    assert response.status_code == 404
+    assert sentinel not in response.content
+
+
+def test_download_rejects_symlink_escape_outside_books(books_api, tmp_path):
+    books, client = books_api
+    sentinel = b"SENTINEL-OUTSIDE-LIBRARY-EPUB"
+    outside = tmp_path / "outside.epub"
+    outside.write_bytes(sentinel)
+
+    escape = books / "escape.epub"
+    try:
+        escape.symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pytest.skip("platform does not support symlinks")
+
+    response = client.get("/api/download", params={"name": "escape.epub"})
+
+    assert response.status_code == 400
+    assert sentinel not in response.content

@@ -4,7 +4,7 @@
 # ★ 安装顺序警告（实测踩中，勿删本段）★
 #   PyMuPDF 2.x 会拖入 pymupdf-layout -> onnxruntime，而 onnxruntime 要求 protobuf>=4.25.8；
 #   但既有翻译栈的 proto-plus 要求 protobuf<5.0.0、google-api-core 要求 <6.0.0，
-#   requirements.txt 原本钉的是 protobuf==4.25.3。
+#   主 requirements.txt 固定 protobuf==4.25.9，落在兼容交集内。
 #   若放任 pip 自由解析，protobuf 会被升到 7.x，导致
 #     import google.generativeai / import proto
 #   抛 AttributeError: module 'google._upb._message' has no attribute 'MessageMapContainer'

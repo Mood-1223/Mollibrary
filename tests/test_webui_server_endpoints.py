@@ -11,10 +11,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import sys
 import types
+from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
+from fastapi.responses import FileResponse
 
 from webui import server
 
@@ -255,6 +259,81 @@ def test_verify_masked_key_falls_back_to_config(route_stubs, monkeypatch, tmp_pa
     assert result["ok"] is True
     assert StubTranslator.calls[-1]["key"] == KEY  # 掩码回落到 config.json 里的真实 Key
     assert result["stages"]["models"]["count"] == 2
+
+
+# ---------------------------------------------------------------------------
+# /api/model/verify Anthropic 兼容分支：内容块 text=None / 缺失时不得抛
+# TypeError（join 只收 str 文本；全部无文本 → RuntimeError("模型没有返回可用译文")）。
+# create_anthropic_client / fetch_anthropic_model_ids 整体替换，零网络零真实配置。
+# ---------------------------------------------------------------------------
+
+def _install_anthropic_stubs(monkeypatch, blocks, create_calls):
+    def fake_create_anthropic_client(api_key, api_base):
+        class _Messages:
+            @staticmethod
+            def create(**kw):
+                create_calls.append(kw)
+                return types.SimpleNamespace(content=blocks)
+
+        class _Client:
+            messages = _Messages()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        return _Client(), []
+
+    monkeypatch.setattr(server, "create_anthropic_client", fake_create_anthropic_client)
+    monkeypatch.setattr(server, "fetch_anthropic_model_ids",
+                        lambda api_key, api_base: (["glm-5.3-flash"], []))
+
+
+def _run_anthropic_verify():
+    return asyncio.run(server.verify_model(server.VerifyModelPayload(
+        api_key=KEY, api_base="https://open.bigmodel.cn/api/anthropic",
+        model_name="glm-5.3-flash", api_style="anthropic",
+        sample_text="Hello.", language="zh-hans")))
+
+
+def test_verify_anthropic_mixed_blocks_joins_only_str_text(monkeypatch):
+    create_calls = []
+    _install_anthropic_stubs(monkeypatch, [
+        types.SimpleNamespace(type="text", text=None),      # text=None 的块
+        types.SimpleNamespace(type="text", text="你好。"),   # 有效文本块
+        types.SimpleNamespace(type="tool_use"),             # 完全缺失 text 的块
+    ], create_calls)
+
+    result = _run_anthropic_verify()
+
+    assert result["ok"] is True
+    assert result["model_list_ok"] is True
+    assert result["translate_ok"] is True
+    assert result["stages"]["models"]["models"] == ["glm-5.3-flash"]
+    assert result["stages"]["translate"]["text"] == "你好。"
+    assert result["result_text"] == "你好。"
+    assert len(create_calls) == 1
+    assert create_calls[0]["model"] == "glm-5.3-flash"
+    assert "Hello." in create_calls[0]["messages"][0]["content"]
+
+
+def test_verify_anthropic_all_blocks_without_text_reports_no_translation(monkeypatch):
+    create_calls = []
+    _install_anthropic_stubs(monkeypatch, [
+        types.SimpleNamespace(type="text", text=None),
+        types.SimpleNamespace(type="tool_use"),
+    ], create_calls)
+
+    result = _run_anthropic_verify()
+
+    assert result["ok"] is False
+    assert result["model_list_ok"] is True
+    assert result["translate_ok"] is False
+    assert result["stages"]["translate"]["text"] is None
+    assert "模型没有返回可用译文" in result["stages"]["translate"]["error"]
+    assert KEY not in result["stages"]["translate"]["error"]
 
 
 # ---------------------------------------------------------------------------
@@ -503,6 +582,55 @@ def test_reveal_directory_opens_only_allowlisted_fixed_path(tmp_path, desktop, m
     assert recorded["kw"].get("shell") in (None, False)
 
 
+# _folder_opener 解析回归（仅离线探测文件存在性，不启动任何 GUI/进程）----------
+
+_FOLDER_OPENER_LINUX = pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="Linux 专属打开器解析规则（darwin 走 open，Windows 走 explorer.exe）")
+
+
+@_FOLDER_OPENER_LINUX
+def test_posix_defpath_covers_system_bin_dirs():
+    """opener 限定 os.defpath 的前提：默认路径必须覆盖 /bin 与 /usr/bin。"""
+    assert "/bin" in os.defpath
+    assert "/usr/bin" in os.defpath
+
+
+@_FOLDER_OPENER_LINUX
+def test_folder_opener_ignores_path_wrapper_and_picks_system_xdg_open(
+        tmp_path, monkeypatch):
+    """PATH 里存在同名用户包装器（如冒充 xdg-open 的 URL 捕获脚本）时，
+    Linux opener 仍只解析 os.defpath（/bin:/usr/bin）里的系统程序。"""
+    system_bin = tmp_path / "system-bin"
+    system_bin.mkdir()
+    fake_system = system_bin / "xdg-open"
+    fake_system.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_system.chmod(0o755)
+    user_bin = tmp_path / "user-bin"
+    user_bin.mkdir()
+    wrapper = user_bin / "xdg-open"
+    wrapper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{user_bin}{os.pathsep}{system_bin}")
+    monkeypatch.setattr(os, "defpath", str(system_bin))
+    assert server._folder_opener() == str(fake_system)
+
+
+@_FOLDER_OPENER_LINUX
+def test_folder_opener_returns_none_without_system_opener(tmp_path, monkeypatch):
+    """os.defpath 里没有 xdg-open 时返回 None；PATH 里的同名包装器不能补位。"""
+    user_bin = tmp_path / "user-bin"
+    user_bin.mkdir()
+    wrapper = user_bin / "xdg-open"
+    wrapper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    wrapper.chmod(0o755)
+    empty_bin = tmp_path / "empty-system"
+    empty_bin.mkdir()
+    monkeypatch.setenv("PATH", str(user_bin))
+    monkeypatch.setattr(os, "defpath", str(empty_bin))
+    assert server._folder_opener() is None
+
+
 def test_reveal_directory_rejects_unknown_path_and_remote_client(tmp_path, desktop, monkeypatch):
     target = tmp_path / "books"
     target.mkdir()
@@ -570,6 +698,110 @@ def test_output_location_unknown_kind(books):
     with pytest.raises(HTTPException) as e:
         asyncio.run(server.outputs_location(kind="bogus", name="book_bilingual.epub"))
     assert e.value.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# 导出旁支成品定位：/api/outputs/export 产出的全部 EXPORT_FORMATS 成品（含
+# Kindle azw3/mobi 与 pdf）都必须能定位（真实缺口回归：8723 上
+# *_bilingual_zh-hans.azw3 曾 400）；源输入白名单 SUPPORTED_EXT 保持不变
+# ---------------------------------------------------------------------------
+
+def test_kindle_bilingual_outputs_are_locatable(books):
+    """正本命名、语言变体、排版版本的 Kindle 旁支成品都能定位。"""
+    for name in ("book_bilingual.azw3", "book_bilingual.mobi",
+                 "book_bilingual_zh-hans.azw3",
+                 "book_bilingual_layout_a1b2c3d4e5f6.azw3"):
+        (books / name).write_bytes(b"x")
+        r = asyncio.run(server.outputs_location(kind="translation", name=name))
+        assert r["ok"] is True
+        assert r["name"] == name and r["dir"] == str(books)
+
+
+def test_non_bilingual_azw3_still_rejected(books):
+    # 文件真实存在，唯一拒绝原因是不符合双语成品命名
+    (books / "book.azw3").write_bytes(b"x")
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(server.outputs_location(kind="translation", name="book.azw3"))
+    assert e.value.status_code == 400
+
+
+def test_missing_bilingual_azw3_still_404(books):
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(server.outputs_location(kind="translation", name="book_bilingual.azw3"))
+    assert e.value.status_code == 404
+
+
+def test_supported_ext_keeps_source_input_policy():
+    """SUPPORTED_EXT 仍不含任何导出格式（上传 / task/start / 调度队列的源输入
+    口径未变）；TRANSLATION_OUTPUT_EXT 只做超集扩展，恒等于
+    SUPPORTED_EXT ∪ set(EXPORT_FORMATS)，仅用于成品定位守卫。"""
+    assert server.SUPPORTED_EXT == {"epub", "txt", "srt"}
+    assert server.EXPORT_FORMATS == ("pdf", "mobi", "azw3", "epub", "txt")
+    assert server.SUPPORTED_EXT <= server.TRANSLATION_OUTPUT_EXT
+    assert set(server.EXPORT_FORMATS) <= server.TRANSLATION_OUTPUT_EXT
+    assert server.TRANSLATION_OUTPUT_EXT == (
+        server.SUPPORTED_EXT | set(server.EXPORT_FORMATS))
+    # 定位集合相对源输入口径的增量，恰为导出专属格式（epub/txt 本就重叠）
+    assert server.TRANSLATION_OUTPUT_EXT - server.SUPPORTED_EXT == {
+        "pdf", "azw3", "mobi"}
+
+
+def test_pdf_bilingual_outputs_are_locatable(books):
+    """真实存在的 *_bilingual.pdf 与排版版 pdf 都能定位（pdf 属于
+    EXPORT_FORMATS，定位覆盖必须含全部导出格式）。"""
+    for name in ("book_bilingual.pdf", "book_bilingual_layout_a1b2c3d4e5f6.pdf"):
+        (books / name).write_bytes(b"x")
+        r = asyncio.run(server.outputs_location(kind="translation", name=name))
+        assert r["ok"] is True
+        assert r["name"] == name and r["dir"] == str(books)
+
+
+def test_non_bilingual_pdf_still_rejected(books):
+    # 文件真实存在，唯一拒绝原因是不符合双语成品命名
+    (books / "book.pdf").write_bytes(b"x")
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(server.outputs_location(kind="translation", name="book.pdf"))
+    assert e.value.status_code == 400
+
+
+def test_missing_bilingual_pdf_still_404(books):
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(server.outputs_location(kind="translation", name="ghost_bilingual.pdf"))
+    assert e.value.status_code == 404
+
+
+def test_reveal_inherits_kindle_output_location(books, desktop, monkeypatch):
+    """reveal 路由与 location 共用 _resolve_output：Kindle 旁支成品经同一守卫
+    解析后交给 stub Popen，绝不启动真实打开器。"""
+    (books / "book_bilingual.azw3").write_bytes(b"x")
+    recorded = {}
+
+    def fake_popen(args, **kw):
+        recorded["args"] = args
+        recorded["kw"] = kw
+        return types.SimpleNamespace(pid=1)
+
+    monkeypatch.setattr(server.subprocess, "Popen", fake_popen)
+    r = asyncio.run(server.outputs_reveal(
+        server.RevealPayload(kind="translation", name="book_bilingual.azw3"),
+        FakeRequest()))
+    assert r["ok"] is True and r["dir"] == str(books)
+    assert recorded["args"][0] == "/stub/xdg-open"
+    assert recorded["args"][1] == str(books)
+    assert recorded["kw"].get("shell") in (None, False)
+
+
+def test_download_serves_azw3_from_books_dir(books):
+    """/api/download 对 AZW3 成品同样走 safe_book_path 书库限定 + FileResponse，
+    与 reveal 无任何耦合（不弹文件管理器）。"""
+    (books / "book_bilingual.azw3").write_bytes(b"x")
+    resp = asyncio.run(server.download(name="book_bilingual.azw3"))
+    assert isinstance(resp, FileResponse)
+    assert Path(resp.path).resolve() == (books / "book_bilingual.azw3").resolve()
+    assert resp.filename == "book_bilingual.azw3"
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(server.download(name="ghost_bilingual.azw3"))
+    assert e.value.status_code == 404
 
 
 # ---------------------------------------------------------------------------

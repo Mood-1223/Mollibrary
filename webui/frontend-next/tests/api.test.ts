@@ -132,6 +132,53 @@ describe('model settings API', () => {
     expect(JSON.parse(fetchMock.mock.calls[1]![1]!.body as string)).toMatchObject({ api_key: '****masked' })
     expect(JSON.parse(fetchMock.mock.calls[2]![1]!.body as string)).toMatchObject({ model_source: 'local', api_key: '' })
   })
+
+  it('uses dedicated local-model setup, device, status, and stop endpoints', async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await api.localModelDevices()
+    await api.localModelSetupStatus()
+    await api.setupLocalModel('gpu:1')
+    await api.stopLocalModel()
+
+    expect(fetchMock.mock.calls.map(([url, init]) => [url, (init as RequestInit | undefined)?.method ?? 'GET'])).toEqual([
+      ['/api/local-model/devices', 'GET'],
+      ['/api/local-model/setup/status', 'GET'],
+      ['/api/local-model/setup', 'POST'],
+      ['/api/local-model/stop', 'POST'],
+    ])
+    expect(JSON.parse(fetchMock.mock.calls[2]![1]!.body as string)).toEqual({ mode: 'gpu:1' })
+  })
+
+  it('manages saved cloud profiles through dedicated endpoints', async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({
+      schema: 'mollibrary-cloud-profiles-v1', active_id: 'provider-a', profiles: [],
+    }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    const payload = { name: 'Provider A', api_base: 'https://example.test/v1' }
+
+    await api.cloudProfiles()
+    await api.createCloudProfile(payload)
+    await api.updateCloudProfile('provider/a', { name: 'Provider A renamed' })
+    await api.activateCloudProfile('provider/a')
+    await api.deleteCloudProfile('provider/a')
+
+    expect(fetchMock.mock.calls.map(([url, init]) => [url, (init as RequestInit | undefined)?.method ?? 'GET'])).toEqual([
+      ['/api/cloud-profiles', 'GET'],
+      ['/api/cloud-profiles', 'POST'],
+      ['/api/cloud-profiles/provider%2Fa', 'PUT'],
+      ['/api/cloud-profiles/provider%2Fa/activate', 'POST'],
+      ['/api/cloud-profiles/provider%2Fa', 'DELETE'],
+    ])
+    expect(JSON.parse(fetchMock.mock.calls[1]![1]!.body as string)).toEqual(payload)
+  })
 })
 
 describe('layout export API', () => {

@@ -15,6 +15,7 @@ docker-compose*
 .env
 .env.*
 config.json
+/cloud_profiles.json
 webui/local_model.json
 .chatgpt_cache.json
 

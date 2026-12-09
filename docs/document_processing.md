@@ -39,7 +39,8 @@ pip install -r requirements-pdf.txt
 这份 requirements 是**独立文件**，没装它的时候翻译功能完全照常。⚠️ 但安装顺序有坑，
 `requirements-pdf.txt` 顶部注释里写了原因：`PyMuPDF 2.x → onnxruntime` 要求
 `protobuf>=4.25.8`，而既有翻译栈的 `google-generativeai` 要求 `protobuf<5`。
-文件里已显式钉住 `protobuf>=4.25.8,<5`，**不要放宽这个上界**，否则 `--model google`
+主 `requirements.txt` 固定为兼容的 `protobuf==4.25.9`，本文件也显式约束
+`protobuf>=4.25.8,<5`；**不要放宽这个上界**，否则 `--model google`
 翻译会直接坏掉。装完务必验证双栈共存：
 
 ```bash
@@ -192,9 +193,9 @@ doc_library/                       # 根目录可用 MOL_DOC_DIR 覆盖，整目
 
 ## 9. 隐私
 
-OCR 全程在本机完成（RapidOCR 本地模型 / 本机 tesseract），**不存在任何云端 OCR**，
-PDF 与识别结果都不会离开这台机器。唯一可能出网的是**可选**的 LLM 校对，而它默认关闭，
-且指向本地 Ollama 时也不出网。
+OCR 全程在本机完成（RapidOCR 本地模型 / 本机 tesseract），**不存在任何云端 OCR**；源 PDF 保留在这台机器。
+若用户显式启用远程 LLM 校对，所选识别文本会发送到配置的校对接口；校对默认关闭，
+指向本地 Ollama 时也不出网。
 
 ## 10. 命令行 API 一览（给想自己接前端的读者）
 
@@ -316,7 +317,7 @@ manifest = reflow_output.write_translation_bridge(conn, cfg, doc_id)
 | 现象 | 处理 |
 | --- | --- |
 | `/api/doc/info` 返回的是 HTML | 路由被 SPA catch-all 吞了——检查 `app.include_router(doc_router)` 是否在 `# 前端静态托管` 块**之前** |
-| 装了 PDF 依赖后 `google` 模型翻译报错 `MessageMapContainer` | protobuf 被顶到 7.x；`pip install "protobuf>=4.25.8,<5"` 后 `pip check` |
+| 装了 PDF 依赖后 `google` 模型翻译报错 `MessageMapContainer` | 旧环境 protobuf 被顶到 7.x；`pip install "protobuf>=4.25.8,<5"` 后 `pip check` |
 | AZW3 一直出不来 | WebUI「文档处理」页顶部会显示 Calibre 探测结果；装上后对同一文档点「恢复」 |
 | 扫描页识别很差 | 提高 `--ocr-dpi` 到 300，或对全书 `--ocr force` 强制 OCR（原文字层块会被标 `superseded`，不删数据、可回退） |
 | 段落碎/被误缝 | 加 `--no-stitch` 对照排查（默认开启跨块缝合） |

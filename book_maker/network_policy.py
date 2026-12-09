@@ -691,10 +691,23 @@ def _no_proxy_mount_pattern(entry: str) -> str | None:
     裸 IPv6（如 ``::1``）必须加方括号：``all://::1`` 会被 httpx 解析成
     空 host + 端口 ``:1``，``Client(mounts=...)`` 在创建阶段即抛
     ``InvalidURL: Invalid port ':1'``。
+    带端口的方括号 IPv6（如 ``[::1]:8724``）须保持 ``[host]:port`` 形态，
+    不能整体再包一层括号（``all://[[::1]:8724]`` 会被 httpx 判为非法 IPv6）。
     """
     host = entry.strip()
-    if host.startswith("[") and host.endswith("]"):
-        host = host[1:-1].strip()
+    if host.startswith("["):
+        close = host.find("]")
+        if close == -1:
+            return None  # 方括号未闭合
+        inner = host[1:close].strip()
+        rest = host[close + 1:]
+        if not inner or "[" in inner:
+            return None  # 空括号或嵌套括号（如 [[::1]:8724]）
+        if rest and (not rest.startswith(":") or not rest[1:].isdigit()):
+            return None  # ] 后仅允许 :端口
+        if ":" in inner:
+            return f"all://[{inner}]{rest}"  # IPv6 字面量，保留方括号
+        host = inner + rest  # 普通主机名的方括号写法，剥掉括号（端口保留）
     if not host:
         return None
     if ":" in host and (host.count(":") > 1 or not host.rsplit(":", 1)[1].isdigit()):

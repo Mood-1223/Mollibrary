@@ -13,6 +13,7 @@ from bs4 import (
     Tag,
 )
 
+from book_maker.simplified_chinese import is_simplified_chinese_target, to_simplified
 from book_maker.text_segmenter import join_segments
 
 logging.basicConfig(level=logging.WARNING)
@@ -407,6 +408,17 @@ class EPUBBookLoaderHelper:
         self.translation_style = translation_style
         self.context_flag = context_flag
         self.translation_first = translation_first
+        # zh-hans 目标：在统一写出点对译文做 OpenCC t2s 字形规范化
+        # （从翻译模型的 language 判别，构造点无需各自传参）。
+        self._simplify_translations = is_simplified_chinese_target(
+            getattr(translate_model, "language", None)
+        )
+
+    def normalize_translation(self, text):
+        """规范化即将写出的译文；非 zh-hans 目标或非字符串逐字原样返回。"""
+        if not self._simplify_translations or not isinstance(text, str):
+            return text
+        return to_simplified(text)
 
     @staticmethod
     def _make_wrapper(p, class_name, *, tag_name="div"):
@@ -420,6 +432,7 @@ class EPUBBookLoaderHelper:
     def insert_trans(self, p, text, translation_style="", single_translate=False):
         if text is None:
             text = ""
+        text = self.normalize_translation(text)
         if (
             p.string is not None
             and p.string.replace(" ", "").strip() == text.replace(" ", "").strip()
@@ -494,6 +507,9 @@ class EPUBBookLoaderHelper:
         """
         if len(source_segments) != len(translated_segments):
             raise ValueError("source and translation segment counts differ")
+        translated_segments = [
+            self.normalize_translation(segment) for segment in translated_segments
+        ]
 
         source_tags = None
         if not single_translate and p.find(True):

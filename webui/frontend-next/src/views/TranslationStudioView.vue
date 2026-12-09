@@ -2,16 +2,16 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { BookOpen, Languages, Play, Square, Wifi, WifiOff } from 'lucide-vue-next'
+import { BookOpen, Download, Languages, Play, Square, Wifi, WifiOff } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Progress } from '@/components/ui/progress'
-import { api, type AppConfig, type BookMeta, type BookRow, type LanguageRow, type LocalModelHealth, type TaskStartPayload } from '../api'
+import { api, downloadUrl, type AppConfig, type BookMeta, type BookRow, type LanguageRow, type LocalModelHealth, type OutputRow, type TaskStartPayload } from '../api'
 import { buildOnlyFilelist, buildTranslatePayload } from '../lib/translate-payload'
 import { errorMessage } from '../stores/library'
 import { useTaskStore } from '../stores/task'
-import { formatTimestamp } from '../utils/format'
+import { formatSize, formatTimestamp } from '../utils/format'
 
 type ResumeChoice = 'auto' | 'force' | 'fresh'
 type SegmentChoice = '160' | '320' | '640' | 'custom' | 'off' | 'sentence'
@@ -33,6 +33,8 @@ const loading = ref(true)
 const busy = ref(false)
 const pageError = ref<string | null>(null)
 const selectedChapters = ref<string[]>([])
+const outputs = ref<OutputRow[]>([])
+const outputsError = ref<string | null>(null)
 let metaRequest = 0
 
 const form = reactive({
@@ -57,6 +59,8 @@ const form = reactive({
 })
 
 const selectedBook = computed(() => books.value.find((book) => book.name === form.book) ?? null)
+const bookOutputs = computed(() => outputs.value.filter((output) =>
+  output.book === form.book && !output.temp))
 const isEpub = computed(() => selectedBook.value?.type.toLowerCase() === 'epub')
 const running = computed(() => ['running', 'stopping'].includes(task.status?.state ?? ''))
 const taskPct = computed(() => {
@@ -116,9 +120,19 @@ function applyConfig(value: AppConfig): void {
   form.translation_style = value.translation_style || ''
 }
 
+async function loadOutputs(): Promise<void> {
+  try {
+    outputs.value = await api.outputs()
+    outputsError.value = null
+  } catch (err) {
+    outputsError.value = errorMessage(err)
+  }
+}
+
 async function loadData(): Promise<void> {
   loading.value = true
   pageError.value = null
+  void loadOutputs()
   const [bookResult, languageResult, configResult] = await Promise.allSettled([
     api.listBooks(), api.languages(), api.config(),
   ])
@@ -165,6 +179,10 @@ async function checkLocalHealth(): Promise<void> {
   }
 }
 
+// 任务从非完成态进入 completed 时刷新成品列表，让新产物立即可下载/试读。
+watch(() => task.status?.state, (state, prev) => {
+  if (state === 'completed' && prev !== 'completed') void loadOutputs()
+})
 watch(() => form.book, (name) => {
   void loadMeta(name)
   if (!isEpub.value && form.segment_choice === 'sentence') {
@@ -185,7 +203,7 @@ onMounted(loadData)
 task.useStreamLifetime()
 
 function buildPayload(): TaskStartPayload {
-  const onlyFilelist = form.trial && isEpub.value
+  const onlyFilelist = isEpub.value
     ? buildOnlyFilelist(selectedChapters.value, meta.value?.chapters.length ?? 0)
     : ''
   return buildTranslatePayload({
@@ -410,6 +428,15 @@ function statusTime(value: number | null | undefined): string {
               </select>
             </label>
 
+            <label v-if="isEpub && meta?.chapters.length" class="block space-y-1.5 text-sm font-medium text-ink">
+              <span>{{ t('studio.chapters') }}</span>
+              <select v-model="selectedChapters" multiple size="5" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm" :aria-label="t('studio.chapters')">
+                <option v-for="chapter in meta.chapters" :key="chapter.file_name" :value="chapter.file_name">{{ chapter.title || chapter.file_name }}</option>
+              </select>
+              <span class="block text-xs font-normal text-ink-soft">{{ t('studio.chapterSelectionHint') }}</span>
+            </label>
+            <p v-if="isEpub && metaError" class="text-xs text-warn">{{ t('studio.metaError') }}: {{ metaError }}</p>
+
             <label class="flex items-start gap-2 rounded-md border border-line p-3 text-sm text-ink">
               <input v-model="form.trial" type="checkbox" class="mt-0.5 accent-pine" />
               <span><b>{{ t('studio.trial') }}</b><span class="mt-0.5 block text-xs font-normal text-ink-soft">{{ t('studio.trialHint') }}</span></span>
@@ -419,14 +446,6 @@ function statusTime(value: number | null | undefined): string {
                 <span>{{ t('studio.trialParagraphs') }}</span>
                 <input v-model.number="form.test_num" type="number" min="1" class="w-full rounded-md border border-line bg-panel px-3 py-2" />
               </label>
-              <label v-if="isEpub && meta?.chapters.length" class="block space-y-1.5 text-sm font-medium text-ink">
-                <span>{{ t('studio.trialChapters') }}</span>
-                <select v-model="selectedChapters" multiple size="5" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm" :aria-label="t('studio.trialChapters')">
-                  <option v-for="chapter in meta.chapters" :key="chapter.file_name" :value="chapter.file_name">{{ chapter.title || chapter.file_name }}</option>
-                </select>
-                <span class="block text-xs font-normal text-ink-soft">{{ t('studio.chapterSelectionHint') }}</span>
-              </label>
-              <p v-if="isEpub && metaError" class="text-xs text-warn">{{ t('studio.metaError') }}: {{ metaError }}</p>
               <p class="text-xs text-ink-soft">{{ t('studio.trialOutputHint') }}</p>
             </template>
 
@@ -483,12 +502,52 @@ function statusTime(value: number | null | undefined): string {
     </div>
 
     <Card>
+      <CardHeader class="flex-row items-center justify-between">
+        <CardTitle class="text-base">{{ t('studio.outputsTitle') }}</CardTitle>
+        <RouterLink
+          v-if="form.book"
+          :to="`/books/${encodeURIComponent(form.book)}`"
+          class="inline-flex items-center gap-1 text-sm font-medium text-pine hover:underline"
+        >{{ t('studio.bookDetail') }}</RouterLink>
+      </CardHeader>
+      <CardContent class="space-y-3">
+        <p v-if="outputsError" class="text-sm text-danger" role="alert">{{ outputsError }}</p>
+        <p v-else-if="!bookOutputs.length" class="text-sm text-ink-soft">{{ t('studio.outputsEmpty') }}</p>
+        <div v-for="output in bookOutputs" :key="output.name" class="flex flex-wrap items-center gap-2 rounded-md border border-line bg-panel-soft/50 px-3 py-2">
+          <div class="min-w-0 flex-1">
+            <p class="truncate text-sm font-medium text-ink" :title="output.name">{{ output.name }}</p>
+            <p class="text-xs text-ink-soft">{{ formatSize(output.size) }} · {{ formatTimestamp(output.mtime) }}</p>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <Badge v-if="output.canonical">{{ t('studio.badgeCanonical') }}</Badge>
+            <Badge v-if="output.preview" variant="outline">{{ t('studio.badgePreview') }}</Badge>
+            <Badge v-if="output.layout" variant="secondary">{{ t('studio.badgeLayout') }}</Badge>
+            <Badge v-if="output.locale" variant="outline">{{ t('studio.badgeLocale', { locale: output.locale }) }}</Badge>
+            <a
+              :href="downloadUrl('/api/download', { name: output.name })"
+              class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-pine hover:bg-accent-soft"
+            >
+              <Download class="size-3.5" />{{ t('studio.downloadOutput') }}
+            </a>
+            <RouterLink
+              v-if="output.format.toLowerCase() === 'epub'"
+              :to="{ path: '/layout', query: { source: output.name } }"
+              class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-pine hover:bg-accent-soft"
+            >
+              <BookOpen class="size-3.5" />{{ t('studio.openLayout') }}
+            </RouterLink>
+          </div>
+        </div>
+      </CardContent>
+    </Card>
+
+    <Card>
       <CardHeader>
         <CardTitle class="text-base">{{ t('studio.logs') }}</CardTitle>
       </CardHeader>
       <CardContent>
         <div v-if="task.logs.length" class="max-h-72 overflow-auto rounded-md bg-ink p-3 font-mono text-xs leading-relaxed text-paper" role="log" aria-live="polite">
-          <p v-for="(line, index) in task.logs.slice(-100)" :key="`${index}-${line}`" class="whitespace-pre-wrap break-words">{{ line }}</p>
+          <p v-for="(line, index) in task.logs.slice(-100)" :key="`${index}-${line}`" class="whitespace-pre-wrap wrap-anywhere">{{ line }}</p>
         </div>
         <p v-else class="text-sm text-ink-soft">{{ t('studio.logsEmpty') }}</p>
       </CardContent>

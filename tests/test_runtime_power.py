@@ -19,7 +19,9 @@
 6. 服务器异常退出 → 检查点已保存 → 恢复后可续译（第 21/27 段事实固化）；
    TXT/SRT 拒绝把空译文写进检查点；
 7. 服务错误与翻译错误区分（SERVICE_UNAVAILABLE:: 归因）；
-8. 大日志有界读取与 verbosity 降级。
+8. 大日志有界读取、verbosity 默认值与过滤流式日志：验收证据行落盘 /
+   prompt・sampler 等请求噪声零落盘 / stdout 管道不反压卡死 / 落盘硬顶 /
+   无证据时 verify_offload 绝不误报成功。
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import http.server
+import io
 import json
 import logging
 import os
@@ -1150,12 +1153,15 @@ def test_log_reads_are_bounded_on_large_files(tmp_path):
     assert len(tail_all.encode("utf-8")) <= runtime.LOG_TAIL_MAX_BYTES + len(tail_all.splitlines()) * 8
 
 
-def test_build_args_downgrades_verbosity(monkeypatch):
-    """GPU 模式不再固定 --verbosity 4（trace 级调试日志曾撑到 1.52GB）：
-    默认 3（INFO，仍含 using device / offloaded 行），可用环境变量覆盖。"""
+def test_build_args_default_verbosity_allows_offload_evidence(monkeypatch):
+    """GPU 模式默认 --verbosity 4：真机（RX 580 / RADV POLARIS10，官方 b12812
+    Vulkan 二进制）验证 using device / offloaded 证据行只在 verbosity=4 输出，
+    旧默认 3 会让 verify_offload 误报「日志未确认模型使用 Vulkan 设备」；
+    全量 trace 日志（曾撑到 1.52GB）改由 _drain_server_log 过滤流式落盘兜底。
+    BBM_LLM_LOG_VERBOSITY 仍可覆盖。"""
     args = runtime.build_args("srv", "model.gguf", "127.0.0.1", 8724,
                               4096, 1, 4, "vulkan", 16)
-    assert args[args.index("--verbosity") + 1] == "3"
+    assert args[args.index("--verbosity") + 1] == "4"
     monkeypatch.setenv("BBM_LLM_LOG_VERBOSITY", "2")
     args2 = runtime.build_args("srv", "model.gguf", "127.0.0.1", 8724,
                                4096, 1, 4, "vulkan", 16)
@@ -1165,13 +1171,209 @@ def test_build_args_downgrades_verbosity(monkeypatch):
     assert "--verbosity" not in args_cpu and "--n-gpu-layers" not in args_cpu
 
 
+# ---------------------------------------------------------------------------
+# 7b. 过滤流式日志：证据落盘 / 请求噪声零落盘 / 管道不反压 / 落盘硬顶
+# ---------------------------------------------------------------------------
+
+_SYNTHETIC_PROMPT_MARKER = "TRANS-SYNTHETIC-MARKER-7f3a9c"
+
+
+def _fake_llama_server_script(junk_lines=0):
+    """按官方 b12812 verbosity=4 的真实行格式（"<ts> <I/W/E> 组件: 消息"）
+    输出替身日志：验收证据行 + 每请求噪声（prompt/sampler/token 细节，
+    内嵌合成标记）+ 收尾错误行。"""
+    lines = [
+        "import sys",
+        "w = sys.stdout.write",
+        "w('0.00.052.935 I cmn  common_param: common_params_print_info: verbosity = 4\\n')",
+        "w('0.00.053.172 I cmn  common_param: system_info: n_threads = 4 / 6 | Vulkan = 1\\n')",
+        "w('0.00.053.125 I cmn  common_param:   - Vulkan0 : AMD Radeon RX 580 2048SP (RADV POLARIS10) (16384 MiB, 15577 MiB free)\\n')",
+        "w('0.00.446.464 I llama_prepare_model_devices: using device Vulkan0 (AMD Radeon RX 580 2048SP (RADV POLARIS10)) (0000:01:00.0) - 15577 MiB free\\n')",
+        "w('0.00.671.250 I load_tensors: offloaded 16/33 layers to GPU\\n')",
+        "w('0.00.671.255 I load_tensors:      Vulkan0 model buffer size =   608.77 MiB\\n')",
+        "w('0.01.999.133 I srv  server_on_li: listening on http://127.0.0.1:8724\\n')",
+        "w('0.02.023.231 I slot   operator(): id  0 | task 0 | prompt: \"(%s Vulkan error failed) must never reach the log\"\\n')" % _SYNTHETIC_PROMPT_MARKER,
+        "w('0.02.023.154 I slot launch_slot_: id  0 | task -1 | sampler chain: logits -> top-k -> top-p\\n')",
+        "w('0.03.380.940 I slot print_timing: id  0 | task 0 | prompt eval time = 381.96 ms / 22 tokens\\n')",
+        "w('0.03.381.020 I srv  update_slots: all slots are idle\\n')",
+    ]
+    if junk_lines:
+        lines += [
+            "for i in range(%d):" % junk_lines,
+            "    w('8065.08.626.740 I slot   operator(): id  0 | task %d | next token detail %d\\n' % (i, i))",
+        ]
+    lines += [
+        "w('0.04.000.000 E srv  server_on_li: error: failed to bind HTTP server socket (address already in use)\\n')",
+        "sys.stdout.flush()",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _spawn_with_runtime_drain(script, log_path):
+    """用 runtime.start 同款管道机制派生替身 llama-server（本测试自建、用完即杀），
+    并挂上真实的过滤排水线程。"""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(log_path, "wb") as log_file:
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-c", script],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT)
+        try:
+            drain = threading.Thread(target=runtime._drain_server_log,
+                                     args=(proc, log_file), daemon=True)
+            drain.start()
+            proc.wait(timeout=60)
+            assert proc.returncode == 0, "替身服务器进程未能完整排空 stdout"
+            drain.join(timeout=15)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+    return drain
+
+
+def test_log_drain_keeps_evidence_and_drops_request_noise(tmp_path):
+    """过滤流式日志回归：verbosity=4 才有的验收证据行必须落盘（using device /
+    offloaded / vulkan 枚举 / listening / error），而 prompt、sampler、
+    print_timing 等每请求细节与合成标记绝不落盘。"""
+    log_path = tmp_path / ".llm-cache" / "logs" / "llama-server.log"
+    drain = _spawn_with_runtime_drain(_fake_llama_server_script(junk_lines=2000), log_path)
+    assert not drain.is_alive()
+    text = log_path.read_text(encoding="utf-8")
+    assert "using device Vulkan0 (AMD Radeon RX 580 2048SP (RADV POLARIS10))" in text
+    assert "offloaded 16/33 layers" in text
+    assert "Vulkan0 model buffer size" in text
+    assert "server_on_li: listening on http://127.0.0.1:8724" in text
+    assert "E srv  server_on_li: error: failed to bind" in text
+    assert "system_info" in text
+    assert _SYNTHETIC_PROMPT_MARKER not in text, "prompt 细节泄漏进日志！"
+    assert "sampler chain" not in text
+    assert "print_timing" not in text
+    assert "next token detail" not in text
+    assert "all slots are idle" not in text
+
+
+def test_log_drain_never_blocks_child_on_full_pipe(tmp_path):
+    """反压回归：替身 llama-server 连写约 9MB（远超管道 64KB 缓冲）的每请求
+    噪声时，排水线程必须持续读空至 EOF —— 子进程正常退出（exit 0），
+    噪声零落盘且证据行不丢。"""
+    log_path = tmp_path / ".llm-cache" / "logs" / "llama-server.log"
+    drain = _spawn_with_runtime_drain(_fake_llama_server_script(junk_lines=200000), log_path)
+    assert not drain.is_alive()
+    text = log_path.read_text(encoding="utf-8")
+    assert "offloaded 16/33 layers" in text
+    assert _SYNTHETIC_PROMPT_MARKER not in text
+    assert "next token detail" not in text
+    assert log_path.stat().st_size < 100_000
+
+
+def test_log_drain_enforces_hard_write_cap(tmp_path, monkeypatch):
+    """落盘硬顶回归：所有行都命中保留规则持续涌入时，文件大小被
+    LOG_WRITE_MAX_BYTES 截断；超顶后排水线程仍读空管道直至 EOF，
+    子进程照常退出、绝不被反压卡死。"""
+    monkeypatch.setattr(runtime, "LOG_WRITE_MAX_BYTES", 64 * 1024)
+    script = "\n".join([
+        "import sys",
+        "w = sys.stdout.write",
+        "for i in range(20000):",
+        "    w('0.00.100.000 W ggml_vulkan: kept warn line %d padding padding padding\\n' % i)",
+        "w('0.01.000.000 I load_tensors: offloaded 16/33 layers to GPU\\n')",
+        "sys.stdout.flush()",
+    ]) + "\n"
+    log_path = tmp_path / ".llm-cache" / "logs" / "llama-server.log"
+    drain = _spawn_with_runtime_drain(script, log_path)
+    assert not drain.is_alive()
+    size = log_path.stat().st_size
+    assert size <= 64 * 1024, "过滤后落盘越过硬顶：%d bytes" % size
+    text = log_path.read_text(encoding="utf-8")
+    assert "kept warn line" in text  # 截断前确有内容落盘
+
+
+def _write_llama_log(tmp_path, text):
+    lp = runtime.log_path(tmp_path)
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    lp.write_text(text, encoding="utf-8")
+    return lp
+
+
+def test_verify_offload_accepts_filtered_evidence(tmp_path, monkeypatch):
+    """过滤日志含完整证据（设备行 + 卸载行）→ 通过并核对设备名。"""
+    monkeypatch.setattr(runtime, "VERIFY_EVIDENCE_RESCAN_S", 0.0)
+    _write_llama_log(
+        tmp_path,
+        "0.00.446.464 I llama_prepare_model_devices: using device Vulkan0 "
+        "(AMD Radeon RX 580 2048SP (RADV POLARIS10)) (0000:01:00.0) - 15577 MiB free\n"
+        "0.00.671.250 I load_tensors: offloaded 16/33 layers to GPU\n")
+    gpu, ratio = runtime.verify_offload(
+        tmp_path, "gpu", "vulkan",
+        expect_gpu_name="AMD Radeon RX 580 2048SP (RADV POLARIS10)")
+    assert gpu == "AMD Radeon RX 580 2048SP (RADV POLARIS10)"
+    assert ratio == "16/33"
+
+
+def test_verify_offload_custom_verbosity_without_evidence_fails(tmp_path, monkeypatch):
+    """自定义 BBM_LLM_LOG_VERBOSITY=3 时日志本就没有设备/卸载证据行：
+    重扫窗口耗尽后必须如实失败，绝不误报成功（GPU 验收纪律）。"""
+    monkeypatch.setattr(runtime, "VERIFY_EVIDENCE_RESCAN_S", 0.0)
+    _write_llama_log(
+        tmp_path,
+        "0.01.999.133 I srv  server_on_li: listening on http://127.0.0.1:8724\n"
+        "0.02.023.231 I slot   operator(): id  0 | task 0 | prompt: \"noise\"\n"
+        "0.03.381.020 I srv  update_slots: all slots are idle\n")
+    with pytest.raises(runtime.ServerError) as exc_info:
+        runtime.verify_offload(tmp_path, "gpu", "vulkan")
+    assert "Vulkan 设备" in str(exc_info.value)
+
+
+def test_verify_offload_rejects_zero_layer_fallback(tmp_path, monkeypatch):
+    """设备行在但 offloaded 0/N → 判负立即生效（不静默回退 CPU），不做无意义等待。"""
+    monkeypatch.setattr(runtime, "VERIFY_EVIDENCE_RESCAN_S", 30.0)
+    _write_llama_log(
+        tmp_path,
+        "0.00.446.464 I llama_prepare_model_devices: using device Vulkan0 "
+        "(AMD Radeon RX 580 2048SP (RADV POLARIS10)) (0000:01:00.0) - 15577 MiB free\n"
+        "0.00.671.250 I load_tensors: offloaded 0/33 layers to GPU\n")
+    with pytest.raises(runtime.ServerError) as exc_info:
+        runtime.verify_offload(
+            tmp_path, "gpu", "vulkan",
+            expect_gpu_name="AMD Radeon RX 580 2048SP (RADV POLARIS10)")
+    assert "offloaded 0" in str(exc_info.value)
+
+
+def test_verify_offload_waits_for_async_drained_evidence(tmp_path, monkeypatch):
+    """stdout 管道异步过滤落盘：证据行晚于首次扫描才刷入文件时，verify 在
+    有界重扫窗口内拿到证据，而不是立即误判失败。"""
+    monkeypatch.setattr(runtime, "VERIFY_EVIDENCE_RESCAN_S", 5.0)
+    monkeypatch.setattr(runtime, "VERIFY_EVIDENCE_POLL_S", 0.05)
+    lp = _write_llama_log(
+        tmp_path, "0.01.999.133 I srv  server_on_li: listening on http://127.0.0.1:8724\n")
+
+    def late_flush():
+        time.sleep(0.3)
+        with open(lp, "a", encoding="utf-8") as f:
+            f.write("0.00.446.464 I llama_prepare_model_devices: using device Vulkan0 "
+                    "(AMD Radeon RX 580 2048SP (RADV POLARIS10)) (0000:01:00.0) - 15577 MiB free\n")
+            f.write("0.00.671.250 I load_tensors: offloaded 16/33 layers to GPU\n")
+
+    writer = threading.Thread(target=late_flush, daemon=True)
+    writer.start()
+    gpu, ratio = runtime.verify_offload(
+        tmp_path, "gpu", "vulkan",
+        expect_gpu_name="AMD Radeon RX 580 2048SP (RADV POLARIS10)")
+    writer.join(timeout=5)
+    assert gpu == "AMD Radeon RX 580 2048SP (RADV POLARIS10)"
+    assert ratio == "16/33"
+
+
 def test_start_record_uses_v2_identity_fields(tmp_path, monkeypatch):
-    """start() 写入的 pid.json 含 owned/启动时间/命令行/端口/image_path（v2 身份）。"""
+    """start() 写入的 pid.json 含 owned/启动时间/命令行/端口/image_path（v2 身份）；
+    stdout 接过滤排水管道（POSIX 子进程带 SIGPIPE 忽略），排水线程读到 EOF 即收尾。"""
     captured = {}
 
     class FakeProc:
         pid = 5678
         returncode = None
+        stdout = io.BytesIO(b"")
 
         def poll(self):
             return None
@@ -1188,6 +1390,16 @@ def test_start_record_uses_v2_identity_fields(tmp_path, monkeypatch):
                          "127.0.0.1", 18726, ctx=4096, parallel=1,
                          kind="vulkan", ngl=16, device=None)
     assert proc.pid == 5678
+    # stdout 接线：管道 + 合并 stderr，交给过滤排水线程（绝不直接整文件落盘）
+    assert captured["kw"]["stdout"] == subprocess.PIPE
+    assert captured["kw"]["stderr"] == subprocess.STDOUT
+    if not runtime.IS_WINDOWS:
+        assert captured["kw"]["restore_signals"] is False
+        assert "preexec_fn" not in captured["kw"]
+    for t in threading.enumerate():
+        if t.name.startswith("llama-log-drain-"):
+            t.join(timeout=5)
+            assert not t.is_alive(), "排水线程未在读到 EOF 后退出"
     rec = store.load_pid(tmp_path)
     assert rec["owned"] is True
     assert rec["pid"] == 5678

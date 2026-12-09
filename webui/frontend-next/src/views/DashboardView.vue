@@ -101,7 +101,7 @@ function docStateVariant(state: string | null): 'default' | 'secondary' | 'destr
         <h2 class="text-lg font-semibold text-ink">{{ t('dashboard.title') }}</h2>
         <p class="text-sm text-ink-soft">{{ t('dashboard.subtitle') }}</p>
       </div>
-      <div class="flex gap-2">
+      <div class="flex flex-wrap gap-2">
         <Button as-child>
           <RouterLink to="/library" class="flex items-center gap-1.5">
             <Upload class="size-4" />{{ t('dashboard.quickUpload') }}
@@ -127,7 +127,7 @@ function docStateVariant(state: string | null): 'default' | 'secondary' | 'destr
       </Button>
     </div>
 
-    <div class="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+    <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
       <!-- 书库 -->
       <Card>
         <CardHeader>

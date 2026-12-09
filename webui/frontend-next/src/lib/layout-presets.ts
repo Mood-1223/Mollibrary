@@ -1,4 +1,4 @@
-export type LayoutFontFamily = 'original' | 'serif' | 'sans'
+export type LayoutFontFamily = 'original' | 'serif' | 'sans' | 'noto-sans-sc' | 'noto-serif-sc'
 export type LayoutAlignment = 'left' | 'justify'
 export type LayoutReadingOrder = 'source-first' | 'translation-first' | 'translation-only' | 'source-only'
 
@@ -18,6 +18,8 @@ export interface LayoutSettings {
   translation: TextLayoutSettings
   pageMargin: number
   readingOrder: LayoutReadingOrder
+  /** 导出时可选：把所选内置 Noto 字体整包写入新 EPUB（不影响来源文件）。 */
+  embedFonts?: boolean
 }
 
 export interface LayoutPreset {
@@ -45,10 +47,13 @@ export const ORIGINAL_DEFAULT_PRESET: Readonly<LayoutPreset> = Object.freeze({
     }),
     pageMargin: 32,
     readingOrder: 'source-first',
+    embedFonts: false,
   }),
 }) as Readonly<LayoutPreset>
 
-const FONT_FAMILIES = new Set<LayoutFontFamily>(['original', 'serif', 'sans'])
+const FONT_FAMILIES = new Set<LayoutFontFamily>([
+  'original', 'serif', 'sans', 'noto-sans-sc', 'noto-serif-sc',
+])
 const ALIGNMENTS = new Set<LayoutAlignment>(['left', 'justify'])
 const READING_ORDERS = new Set<LayoutReadingOrder>([
   'source-first', 'translation-first', 'translation-only', 'source-only',
@@ -88,6 +93,7 @@ export function cloneLayoutSettings(settings: LayoutSettings): LayoutSettings {
     translation: { ...settings.translation },
     pageMargin: settings.pageMargin,
     readingOrder: settings.readingOrder,
+    embedFonts: settings.embedFonts ?? false,
   }
 }
 
@@ -103,6 +109,7 @@ export function normalizeLayoutSettings(value: unknown): LayoutSettings | null {
     translation,
     pageMargin: numberIn(input.pageMargin, ORIGINAL_DEFAULT_PRESET.settings.pageMargin, 16, 80),
     readingOrder: READING_ORDERS.has(readingOrder) ? readingOrder : 'source-first',
+    embedFonts: Boolean(input.embedFonts),
   }
 }
 

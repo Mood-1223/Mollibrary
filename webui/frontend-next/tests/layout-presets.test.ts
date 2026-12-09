@@ -3,6 +3,7 @@ import {
   createLayoutPreset,
   LAYOUT_PRESETS_STORAGE_KEY,
   loadLayoutPresets,
+  normalizeLayoutSettings,
   ORIGINAL_DEFAULT_ID,
   ORIGINAL_DEFAULT_PRESET,
   saveLayoutPresets,
@@ -46,5 +47,45 @@ describe('layout presets', () => {
     const storage = new MemoryStorage()
     storage.setItem(LAYOUT_PRESETS_STORAGE_KEY, '{bad json')
     expect(loadLayoutPresets(storage)).toHaveLength(1)
+  })
+
+  it('normalizes bundled Noto font families and defaults embedFonts to false', () => {
+    const normalized = normalizeLayoutSettings({
+      source: { ...ORIGINAL_DEFAULT_PRESET.settings.source, fontFamily: 'noto-sans-sc' },
+      translation: { ...ORIGINAL_DEFAULT_PRESET.settings.translation, fontFamily: 'noto-serif-sc' },
+      pageMargin: 32,
+      readingOrder: 'source-first',
+    })
+    expect(normalized?.source.fontFamily).toBe('noto-sans-sc')
+    expect(normalized?.translation.fontFamily).toBe('noto-serif-sc')
+    expect(normalized?.embedFonts).toBe(false)
+
+    const embedded = normalizeLayoutSettings({
+      ...ORIGINAL_DEFAULT_PRESET.settings,
+      embedFonts: true,
+    })
+    expect(embedded?.embedFonts).toBe(true)
+
+    const legacy = normalizeLayoutSettings(ORIGINAL_DEFAULT_PRESET.settings)
+    expect(legacy?.embedFonts).toBe(false)
+  })
+
+  it('falls back to the preset family for unknown stored values and keeps valid ones on round trip', () => {
+    const fallback = normalizeLayoutSettings({
+      ...ORIGINAL_DEFAULT_PRESET.settings,
+      source: { ...ORIGINAL_DEFAULT_PRESET.settings.source, fontFamily: 'comic-sans' },
+    })
+    expect(fallback?.source.fontFamily).toBe('original')
+
+    const storage = new MemoryStorage()
+    const custom = createLayoutPreset('Noto preset', {
+      ...ORIGINAL_DEFAULT_PRESET.settings,
+      source: { ...ORIGINAL_DEFAULT_PRESET.settings.source, fontFamily: 'noto-serif-sc' },
+      embedFonts: true,
+    })
+    saveLayoutPresets([custom], storage)
+    const loaded = loadLayoutPresets(storage)
+    expect(loaded[1]?.settings.source.fontFamily).toBe('noto-serif-sc')
+    expect(loaded[1]?.settings.embedFonts).toBe(true)
   })
 })
