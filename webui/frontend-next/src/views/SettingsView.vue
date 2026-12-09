@@ -2,7 +2,8 @@
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
-import { Download, ExternalLink, FolderOpen, Languages, Moon, RefreshCw, Sun, Trash2, Upload } from 'lucide-vue-next'
+import { CircleOff, Download, ExternalLink, FolderOpen, Languages, Moon, RefreshCw, Snowflake, Sparkles, Sun, Trash2, Upload } from 'lucide-vue-next'
+import WorkspaceTabs from '../components/WorkspaceTabs.vue'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { api, documentApi, type AppConfig, type CacheInventory, type ConfigUpdatePayload, type ServerInfo } from '../api'
@@ -206,8 +207,16 @@ onMounted(() => { void refresh() })
 <template>
   <div class="mx-auto max-w-6xl space-y-5">
     <header class="flex flex-wrap items-end justify-between gap-3">
-      <div><p class="text-xs font-semibold uppercase tracking-wide text-pine">{{ t('settings.eyebrow') }}</p><h2 class="mt-1 text-2xl font-semibold text-ink">{{ t('settings.title') }}</h2><p class="mt-1 text-sm text-ink-soft">{{ t('settings.subtitle') }}</p></div>
-      <Button variant="outline" :disabled="loading" @click="refresh"><RefreshCw class="mr-2 h-4 w-4" />{{ t('common.refresh') }}</Button>
+      <div><p class="text-xs font-semibold uppercase tracking-wide text-pine">{{ t('settings.eyebrow') }}</p><h2 class="mt-1 font-display text-2xl font-semibold text-ink">{{ t('settings.title') }}</h2><p class="mt-1 text-sm text-ink-soft">{{ t('settings.subtitle') }}</p></div>
+      <div class="flex flex-wrap items-center gap-2">
+        <WorkspaceTabs
+          :tabs="[
+            { to: '/settings', routeName: 'settings', label: t('settings.tabSettings') },
+            { to: '/monitor', routeName: 'monitor', label: t('settings.tabMonitor') },
+          ]"
+        />
+        <Button variant="outline" :disabled="loading" @click="refresh"><RefreshCw class="mr-2 h-4 w-4" />{{ t('common.refresh') }}</Button>
+      </div>
     </header>
 
     <div v-if="error" role="alert" class="rounded-md border border-danger/30 bg-danger/5 px-4 py-3 text-sm text-danger">{{ error }}</div>
@@ -216,11 +225,19 @@ onMounted(() => { void refresh() })
     <div class="grid gap-5 lg:grid-cols-2">
       <Card>
         <CardHeader><CardTitle>{{ t('settings.appearance') }}</CardTitle><CardDescription>{{ t('settings.appearanceHint') }}</CardDescription></CardHeader>
-        <CardContent class="flex flex-wrap gap-2">
-          <Button variant="outline" @click="ui.toggleTheme()"> <Sun v-if="ui.theme === 'dark'" class="mr-2 h-4 w-4" /><Moon v-else class="mr-2 h-4 w-4" />{{ ui.theme === 'dark' ? t('settings.lightTheme') : t('settings.darkTheme') }}</Button>
-          <Button variant="outline" @click="ui.toggleLocale()"><Languages class="mr-2 h-4 w-4" />{{ ui.locale === 'zh-CN' ? 'English' : '简体中文' }}</Button>
-          <Button variant="outline" @click="router.push('/models')">{{ t('settings.openModelSettings') }}<ExternalLink class="ml-2 h-4 w-4" /></Button>
-          <Button variant="outline" @click="router.push('/layout')">{{ t('settings.openLayoutSettings') }}<ExternalLink class="ml-2 h-4 w-4" /></Button>
+        <CardContent class="space-y-3">
+          <div class="flex flex-wrap gap-2">
+            <Button variant="outline" @click="ui.toggleTheme()"> <Sun v-if="ui.theme === 'dark'" class="mr-2 h-4 w-4" /><Moon v-else class="mr-2 h-4 w-4" />{{ ui.theme === 'dark' ? t('settings.lightTheme') : t('settings.darkTheme') }}</Button>
+            <Button variant="outline" @click="ui.toggleLocale()"><Languages class="mr-2 h-4 w-4" />{{ ui.locale === 'zh-CN' ? 'English' : '简体中文' }}</Button>
+            <Button variant="outline" @click="router.push('/models')">{{ t('settings.openModelSettings') }}<ExternalLink class="ml-2 h-4 w-4" /></Button>
+            <Button variant="outline" @click="router.push('/layout')">{{ t('settings.openLayoutSettings') }}<ExternalLink class="ml-2 h-4 w-4" /></Button>
+          </div>
+          <div class="flex flex-wrap items-center gap-2 border-t border-line/60 pt-3">
+            <span class="text-xs font-medium text-ink-soft">{{ t('settings.effectLabel') }}:</span>
+            <Button size="sm" :variant="ui.effect === 'antigravity' ? 'default' : 'outline'" @click="ui.setEffect('antigravity')"><Sparkles class="mr-1.5 h-3.5 w-3.5" />{{ t('shell.effectAntigravity') }}</Button>
+            <Button size="sm" :variant="ui.effect === 'snow' ? 'default' : 'outline'" @click="ui.setEffect('snow')"><Snowflake class="mr-1.5 h-3.5 w-3.5" />{{ t('shell.effectSnow') }}</Button>
+            <Button size="sm" :variant="ui.effect === 'off' ? 'default' : 'outline'" @click="ui.setEffect('off')"><CircleOff class="mr-1.5 h-3.5 w-3.5" />{{ t('shell.effectOff') }}</Button>
+          </div>
         </CardContent>
       </Card>
 

@@ -2,12 +2,17 @@
 import { computed, onMounted, onUnmounted, ref, watch, watchEffect } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { Activity, BookOpen, CalendarClock, ChevronLeft, ChevronRight, Cpu, FileText, Languages, LayoutDashboard, Library, Menu, Moon, Settings, Sun, X } from 'lucide-vue-next'
+import {
+  Activity, BookOpen, CalendarClock, ChevronLeft, ChevronRight, CircleOff,
+  Cpu, FileText, Languages, LayoutDashboard, Library, Menu, Moon, Settings,
+  Snowflake, Sparkles, Sun, X,
+} from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
+import AmbientBackdrop from './AmbientBackdrop.vue'
 import { useUiStore } from '../stores/ui'
 import { useTaskStore } from '../stores/task'
 import { useDocumentTaskStore } from '../stores/document-task'
-import { api, type LocalModelSetupStatus } from '../api'
+import { useLocalModelStore } from '../stores/local-model'
 
 const ui = useUiStore()
 const route = useRoute()
@@ -19,21 +24,23 @@ const currentNav = computed(() => route.name === 'document-review' ? 'documents'
 const isNavActive = (name: string) => currentNav.value === name
 
 const navItems = [
-  { name: 'dashboard', to: '/', icon: LayoutDashboard, labelKey: 'shell.navDashboard' },
-  { name: 'library', to: '/library', icon: Library, labelKey: 'shell.navLibrary' },
-  { name: 'translation', to: '/translate', icon: Languages, labelKey: 'shell.navTranslation' },
-  { name: 'models', to: '/models', icon: Cpu, labelKey: 'shell.navModels' },
-  { name: 'schedule', to: '/schedule', icon: CalendarClock, labelKey: 'shell.navSchedule' },
-  { name: 'documents', to: '/documents', icon: FileText, labelKey: 'shell.navDocuments' },
-  { name: 'layout', to: '/layout', icon: BookOpen, labelKey: 'shell.navLayout' },
-  { name: 'monitor', to: '/monitor', icon: Activity, labelKey: 'shell.navMonitor' },
-  { name: 'settings', to: '/settings', icon: Settings, labelKey: 'shell.navSettings' },
+  { name: 'dashboard', to: '/', icon: LayoutDashboard, labelKey: 'shell.navDashboard', secondary: false },
+  { name: 'library', to: '/library', icon: Library, labelKey: 'shell.navLibrary', secondary: false },
+  { name: 'layout', to: '/layout', icon: BookOpen, labelKey: 'shell.navLayout', secondary: false },
+  { name: 'translation', to: '/translate', icon: Languages, labelKey: 'shell.navTranslation', secondary: false },
+  { name: 'schedule', to: '/schedule', icon: CalendarClock, labelKey: 'shell.navSchedule', secondary: true },
+  { name: 'documents', to: '/documents', icon: FileText, labelKey: 'shell.navDocuments', secondary: false },
+  { name: 'models', to: '/models', icon: Cpu, labelKey: 'shell.navModels', secondary: false },
+  { name: 'settings', to: '/settings', icon: Settings, labelKey: 'shell.navSettings', secondary: false },
+  { name: 'monitor', to: '/monitor', icon: Activity, labelKey: 'shell.navMonitor', secondary: true },
 ] as const
+
 const groups = [
   { label: 'shell.groupReading', items: ['dashboard', 'library', 'layout'] },
-  { label: 'shell.groupWorkflow', items: ['translation', 'documents', 'schedule'] },
-  { label: 'shell.groupSystem', items: ['models', 'monitor', 'settings'] },
+  { label: 'shell.groupWorkflow', items: ['translation', 'schedule', 'documents'] },
+  { label: 'shell.groupSystem', items: ['models', 'settings', 'monitor'] },
 ].map((group) => ({ ...group, links: group.items.flatMap((name) => navItems.filter((item) => item.name === name)) }))
+
 const pageTitle = computed(() => {
   const item = navItems.find((entry) => entry.name === currentNav.value)
   return t(route.name === 'document-review' ? 'documents.reviewPages' : item?.labelKey || 'shell.appTitle')
@@ -43,17 +50,12 @@ const task = useTaskStore()
 task.useStreamLifetime()
 const documentTask = useDocumentTaskStore()
 documentTask.useStreamLifetime()
-const modelSetup = ref<LocalModelSetupStatus | null>(null)
+const localModel = useLocalModelStore()
 let statusTimer: ReturnType<typeof setInterval> | undefined
-let refreshingModel = false
 
 async function refreshBackground(): Promise<void> {
   if (!task.connected) void task.refreshOnce()
-  if (refreshingModel) return
-  refreshingModel = true
-  try { modelSetup.value = await api.localModelSetupStatus() }
-  catch { modelSetup.value = null }
-  finally { refreshingModel = false }
+  await localModel.refreshSetupStatus()
 }
 
 const running = computed(() => [
@@ -62,10 +64,22 @@ const running = computed(() => [
   { active: ['running', 'stopping', 'building'].includes(documentTask.status?.state || ''),
     to: { path: '/documents', query: { id: documentTask.status?.doc_id || undefined } },
     label: 'shell.runDocument', pct: documentTask.status?.pct },
-  { active: ['running', 'stopping'].includes(modelSetup.value?.state || ''), to: '/models',
-    label: modelSetup.value?.progress?.stage === 'download' ? 'shell.runDownload' : 'shell.runModel',
-    pct: modelSetup.value?.progress?.pct },
+  { active: ['running', 'stopping'].includes(localModel.setupStatus.state || ''), to: '/models',
+    label: localModel.setupStatus.progress?.stage === 'download' ? 'shell.runDownload' : 'shell.runModel',
+    pct: localModel.setupStatus.progress?.pct },
 ].filter((item) => item.active))
+
+const topProgressPct = computed(() => {
+  const first = running.value[0]
+  if (!first) return 0
+  return first.pct != null ? Math.max(8, Math.min(100, Math.round(first.pct))) : 35
+})
+
+const effectLabel = computed(() => {
+  if (ui.effect === 'snow') return t('shell.effectSnow')
+  if (ui.effect === 'off') return t('shell.effectOff')
+  return t('shell.effectAntigravity')
+})
 
 watchEffect(() => { document.title = `${pageTitle.value} · ${t('shell.appTitle')}` })
 onMounted(() => {
@@ -83,7 +97,8 @@ watch(
 </script>
 
 <template>
-  <div class="flex min-h-dvh">
+  <AmbientBackdrop />
+  <div class="relative z-10 flex min-h-dvh">
     <a
       href="#main"
       class="sr-only focus:not-sr-only focus:absolute focus:left-2 focus:top-2 focus:z-[60] focus:rounded focus:bg-panel focus:px-3 focus:py-1.5 focus:text-sm"
@@ -93,44 +108,44 @@ watch(
 
     <!-- 桌面侧栏 -->
     <aside
-      class="sticky top-0 hidden h-dvh shrink-0 flex-col border-r border-line bg-panel transition-[width] duration-150 lg:flex"
+      class="sticky top-0 hidden h-dvh shrink-0 flex-col border-r border-line/75 bg-panel/82 backdrop-blur-md transition-[width] duration-150 lg:flex"
       :class="sidebarCollapsed ? 'w-16' : 'w-56'"
     >
-      <div class="flex items-center gap-2 px-4 py-4" :class="sidebarCollapsed ? 'justify-center px-2' : ''">
-        <span class="flex h-8 w-8 items-center justify-center rounded-md bg-pine text-paper">
+      <div class="flex items-center gap-2.5 px-4 py-4" :class="sidebarCollapsed ? 'justify-center px-2' : ''">
+        <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-pine to-pine-soft text-paper shadow-xs">
           <BookOpen class="h-4 w-4" aria-hidden="true" />
         </span>
         <div v-if="!sidebarCollapsed" class="min-w-0">
-          <p class="truncate text-sm font-semibold text-ink">{{ t('shell.appTitle') }}</p>
+          <p class="font-display truncate text-sm font-semibold text-ink">{{ t('shell.appTitle') }}</p>
           <p class="truncate text-[11px] text-ink-soft">{{ t('shell.appSubtitle') }}</p>
         </div>
       </div>
-      <nav class="flex-1 space-y-3 overflow-y-auto px-2" aria-label="Main">
-        <div v-for="group in groups" :key="group.label" class="space-y-1">
-          <p v-if="!sidebarCollapsed" class="px-3 text-[11px] font-medium text-ink-soft">{{ t(group.label) }}</p>
-        <RouterLink
-          v-for="item in group.links"
-          :key="item.name"
-          :to="item.to"
-          class="flex items-center gap-2.5 rounded-md px-3 py-2 text-sm font-medium transition-colors"
-          :class="
-            [
+      <nav class="flex-1 space-y-4 overflow-y-auto px-2.5 py-1" aria-label="Main">
+        <div v-for="group in groups" :key="group.label" class="space-y-0.5">
+          <p v-if="!sidebarCollapsed" class="px-2.5 pb-1 text-[10px] font-semibold tracking-wider uppercase text-ink-soft/80">
+            {{ t(group.label) }}
+          </p>
+          <RouterLink
+            v-for="item in group.links"
+            :key="item.name"
+            :to="item.to"
+            class="flex items-center rounded-lg py-2 text-sm font-medium transition-all"
+            :class="[
               isNavActive(item.name)
-                ? 'bg-accent-soft text-pine'
-                : 'text-ink-soft hover:bg-panel-soft hover:text-ink',
-              sidebarCollapsed ? 'justify-center px-2' : 'gap-2.5 px-3',
-            ]
-          "
-          :aria-current="isNavActive(item.name) ? 'page' : undefined"
-          :aria-label="sidebarCollapsed ? t(item.labelKey) : undefined"
-          :title="sidebarCollapsed ? t(item.labelKey) : undefined"
-        >
-          <component :is="item.icon" class="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span v-if="!sidebarCollapsed">{{ t(item.labelKey) }}</span>
-        </RouterLink>
+                ? 'bg-gradient-to-r from-accent-soft to-accent-soft/45 text-pine shadow-[inset_2px_0_0_0_var(--pine)]'
+                : 'text-ink-soft hover:bg-panel-soft/75 hover:text-ink',
+              sidebarCollapsed ? 'justify-center px-2' : (item.secondary ? 'gap-2.5 pl-6 pr-3 text-[13px]' : 'gap-2.5 px-3'),
+            ]"
+            :aria-current="isNavActive(item.name) ? 'page' : undefined"
+            :aria-label="sidebarCollapsed ? t(item.labelKey) : undefined"
+            :title="sidebarCollapsed ? t(item.labelKey) : undefined"
+          >
+            <component :is="item.icon" class="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span v-if="!sidebarCollapsed" class="truncate">{{ t(item.labelKey) }}</span>
+          </RouterLink>
         </div>
       </nav>
-      <p v-if="!sidebarCollapsed" class="border-t border-line px-4 py-3 text-[11px] leading-relaxed text-ink-soft">
+      <p v-if="!sidebarCollapsed" class="border-t border-line/70 px-4 py-3 text-[11px] leading-relaxed text-ink-soft">
         {{ t('shell.workspaceHint') }}
       </p>
     </aside>
@@ -139,36 +154,37 @@ watch(
     <Teleport to="body">
       <div v-if="sidebarOpen" class="fixed inset-0 z-50 lg:hidden">
         <div
-          class="absolute inset-0 bg-ink/40"
+          class="absolute inset-0 bg-ink/40 backdrop-blur-xs"
           aria-hidden="true"
           @click="sidebarOpen = false"
         />
         <nav
-          class="absolute inset-y-0 left-0 flex w-64 flex-col overflow-y-auto border-r border-line bg-panel shadow-lg"
+          class="absolute inset-y-0 left-0 flex w-64 flex-col overflow-y-auto border-r border-line/80 bg-panel/95 backdrop-blur-md shadow-lg"
           aria-label="Mobile"
         >
           <div class="flex items-center justify-between px-4 py-4">
-            <p class="text-sm font-semibold text-ink">{{ t('shell.appTitle') }}</p>
+            <p class="font-display text-sm font-semibold text-ink">{{ t('shell.appTitle') }}</p>
             <Button variant="ghost" size="icon-sm" :aria-label="t('common.close')" @click="sidebarOpen = false">
               <X />
             </Button>
           </div>
-          <div v-for="group in groups" :key="group.label" class="mb-2">
-            <p class="px-4 text-[11px] font-medium text-ink-soft">{{ t(group.label) }}</p>
-          <RouterLink
-            v-for="item in group.links"
-            :key="item.name"
-            :to="item.to"
-            class="flex items-center gap-2.5 rounded-md px-4 py-2.5 text-sm font-medium"
-            :class="
-              isNavActive(item.name)
-                ? 'bg-accent-soft text-pine'
-                : 'text-ink-soft hover:bg-panel-soft hover:text-ink'
-            "
-          >
-            <component :is="item.icon" class="h-4 w-4 shrink-0" aria-hidden="true" />
-            {{ t(item.labelKey) }}
-          </RouterLink>
+          <div v-for="group in groups" :key="group.label" class="mb-3 space-y-0.5 px-2">
+            <p class="px-3 pb-1 text-[10px] font-semibold tracking-wider uppercase text-ink-soft/80">{{ t(group.label) }}</p>
+            <RouterLink
+              v-for="item in group.links"
+              :key="item.name"
+              :to="item.to"
+              class="flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium"
+              :class="[
+                isNavActive(item.name)
+                  ? 'bg-accent-soft text-pine'
+                  : 'text-ink-soft hover:bg-panel-soft hover:text-ink',
+                item.secondary ? 'pl-6 text-[13px]' : '',
+              ]"
+            >
+              <component :is="item.icon" class="h-4 w-4 shrink-0" aria-hidden="true" />
+              {{ t(item.labelKey) }}
+            </RouterLink>
           </div>
         </nav>
       </div>
@@ -176,7 +192,7 @@ watch(
 
     <div class="flex min-w-0 flex-1 flex-col">
       <header
-        class="sticky top-0 z-40 flex flex-wrap items-center gap-2 border-b border-line bg-panel/95 px-4 py-2.5 backdrop-blur"
+        class="relative sticky top-0 z-40 flex flex-wrap items-center gap-2 border-b border-line/75 bg-panel/80 px-4 py-2.5 backdrop-blur-md"
       >
         <Button
           variant="ghost"
@@ -198,15 +214,32 @@ watch(
         >
           <Menu />
         </Button>
-        <h1 class="min-w-0 flex-1 truncate text-sm font-semibold text-ink md:text-base">
+        <p class="font-display min-w-0 flex-1 truncate text-sm font-semibold text-ink md:text-base">
           {{ pageTitle }}
-        </h1>
+        </p>
         <div v-if="running.length" class="order-last flex w-full flex-wrap gap-1.5 md:order-none md:w-auto">
-          <RouterLink v-for="item in running" :key="item.label" :to="item.to"
-            class="rounded-full border border-line bg-accent-soft px-2 py-1 text-xs font-medium text-pine hover:underline">
+          <RouterLink
+            v-for="item in running"
+            :key="item.label"
+            :to="item.to"
+            class="inline-flex items-center gap-1.5 rounded-full border border-pine/30 bg-accent-soft/85 px-2.5 py-1 text-xs font-medium text-pine hover:underline"
+          >
+            <span class="size-1.5 animate-pulse rounded-full bg-pine" aria-hidden="true" />
             {{ t(item.label) }}<template v-if="item.pct != null"> · {{ Math.round(item.pct) }}%</template>
           </RouterLink>
         </div>
+        <Button
+          variant="ghost"
+          size="sm"
+          :aria-label="t('shell.effectToggle', { mode: effectLabel })"
+          :title="t('shell.effectToggle', { mode: effectLabel })"
+          @click="ui.cycleEffect()"
+        >
+          <Snowflake v-if="ui.effect === 'snow'" class="size-4 text-pine" />
+          <CircleOff v-else-if="ui.effect === 'off'" class="size-4 text-ink-soft" />
+          <Sparkles v-else class="size-4 text-pine" />
+          <span class="hidden md:inline text-xs">{{ effectLabel }}</span>
+        </Button>
         <Button
           variant="ghost"
           size="icon-sm"
@@ -225,6 +258,17 @@ watch(
           <Languages class="size-4" />
           <span class="hidden sm:inline">{{ t('shell.language') }}</span>
         </Button>
+        <!-- 顶栏底部 2px 渐变活动细线 -->
+        <div
+          v-if="running.length"
+          class="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] overflow-hidden bg-line/40"
+          aria-hidden="true"
+        >
+          <div
+            class="h-full bg-gradient-to-r from-pine via-pine-soft to-emerald-400 transition-[width] duration-500"
+            :style="{ width: `${topProgressPct}%` }"
+          />
+        </div>
       </header>
 
       <main id="main" class="min-w-0 flex-1 px-4 py-5 sm:px-6 lg:px-8">

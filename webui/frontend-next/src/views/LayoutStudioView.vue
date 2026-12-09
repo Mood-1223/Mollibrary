@@ -2,11 +2,11 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { BookOpen, RotateCcw, Save, Trash2 } from 'lucide-vue-next'
+import { BookOpen, Download, ExternalLink, FolderOpen, RotateCcw, Save, Trash2 } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
-import { api, type OutputRow } from '../api'
+import { api, downloadUrl, type OutputRow } from '../api'
 import { isLayoutSourceOutput } from '../lib/bilingual-outputs'
 import EpubReaderPanel from '../components/EpubReaderPanel.vue'
 import {
@@ -34,6 +34,8 @@ const sourceOutputs = ref<OutputRow[]>([])
 const selectedSourceName = ref('')
 const exportingLayout = ref(false)
 const readerKey = ref(0)
+const localOpen = ref(false)
+const lastExportedName = ref('')
 
 const layoutSources = computed(() => sourceOutputs.value.filter(isLayoutSourceOutput))
 
@@ -90,7 +92,26 @@ async function loadLayoutSources(): Promise<void> {
 onMounted(() => {
   ensureAppFontFace()
   void loadLayoutSources()
+  void api.info().then((res) => { localOpen.value = Boolean(res.local_open) }).catch(() => undefined)
 })
+
+async function openExportedFile(): Promise<void> {
+  if (!lastExportedName.value) return
+  try {
+    await api.openOutput(lastExportedName.value)
+  } catch (error) {
+    notice.value = `${t('layout.exportFailed')}: ${error instanceof Error ? error.message : String(error)}`
+  }
+}
+
+async function revealExportedFolder(): Promise<void> {
+  if (!lastExportedName.value) return
+  try {
+    await api.revealOutput(lastExportedName.value)
+  } catch (error) {
+    notice.value = `${t('layout.exportFailed')}: ${error instanceof Error ? error.message : String(error)}`
+  }
+}
 
 function sourceLabel(output: OutputRow): string {
   const kind = output.layout
@@ -123,6 +144,7 @@ async function exportLayout(): Promise<void> {
       : ''
     notice.value = base + fonts
     selectedSourceName.value = result.name
+    lastExportedName.value = result.name
     // 清掉入口查询参数，避免 remount 的阅读器被旧 ?source= 拉回原文件。
     if (route.query.source) void router.replace({ query: {} })
     await loadLayoutSources()
@@ -194,7 +216,7 @@ function resetDraft(): void {
   <div class="mx-auto max-w-7xl space-y-5">
     <header class="flex flex-wrap items-start justify-between gap-3">
       <div>
-        <h2 class="text-lg font-semibold text-ink">{{ t('layout.title') }}</h2>
+        <h2 class="font-display text-xl font-semibold text-ink">{{ t('layout.title') }}</h2>
         <p class="text-sm text-ink-soft">{{ t('layout.subtitle') }}</p>
       </div>
       <Badge variant="secondary">{{ t('layout.levelOne') }}</Badge>
@@ -351,6 +373,22 @@ function resetDraft(): void {
         <Button type="button" :disabled="!selectedSourceName || exportingLayout" @click="void exportLayout()">
           {{ exportingLayout ? t('layout.exportingLayout') : t('layout.exportLayout') }}
         </Button>
+        <div v-if="lastExportedName" class="flex w-full flex-wrap items-center justify-between gap-2 rounded-lg border border-pine/30 bg-accent-soft/50 px-3 py-2 text-xs">
+          <span class="truncate font-medium text-ink" :title="lastExportedName">{{ lastExportedName }}</span>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <Button variant="outline" size="xs" as-child>
+              <a :href="downloadUrl('/api/download', { name: lastExportedName })">
+                <Download class="size-3.5" />{{ t('common.download') }}
+              </a>
+            </Button>
+            <Button v-if="localOpen" variant="outline" size="xs" @click="void openExportedFile()">
+              <ExternalLink class="size-3.5" />{{ t('common.openFile') }}
+            </Button>
+            <Button v-if="localOpen" variant="outline" size="xs" @click="void revealExportedFolder()">
+              <FolderOpen class="size-3.5" />{{ t('common.revealFolder') }}
+            </Button>
+          </div>
+        </div>
       </CardContent>
     </Card>
 

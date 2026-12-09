@@ -3,12 +3,14 @@ import { ref } from 'vue'
 import { setLocale, type Locale } from '../i18n'
 
 export type Theme = 'light' | 'dark'
+export type AmbientEffect = 'antigravity' | 'snow' | 'off'
 
 const STORAGE_KEY = 'mollibrary.ui.v1'
 
 interface PersistedUi {
   theme?: Theme
   locale?: Locale
+  effect?: AmbientEffect
 }
 
 function detectLocale(): Locale {
@@ -18,6 +20,7 @@ function detectLocale(): Locale {
 export const useUiStore = defineStore('ui', () => {
   const theme = ref<Theme>('light')
   const locale = ref<Locale>(detectLocale())
+  const effect = ref<AmbientEffect>('antigravity')
   const mobileNavOpen = ref(false)
 
   function apply(): void {
@@ -28,7 +31,11 @@ export const useUiStore = defineStore('ui', () => {
 
   function persist(): void {
     try {
-      const data: PersistedUi = { theme: theme.value, locale: locale.value }
+      const data: PersistedUi = {
+        theme: theme.value,
+        locale: locale.value,
+        effect: effect.value,
+      }
       localStorage.setItem(STORAGE_KEY, JSON.stringify(data))
     } catch {
       /* localStorage 不可用时静默降级为会话内记忆 */
@@ -42,6 +49,9 @@ export const useUiStore = defineStore('ui', () => {
         const data = JSON.parse(raw) as PersistedUi
         if (data.theme === 'light' || data.theme === 'dark') theme.value = data.theme
         if (data.locale === 'zh-CN' || data.locale === 'en') locale.value = data.locale
+        if (data.effect === 'antigravity' || data.effect === 'snow' || data.effect === 'off') {
+          effect.value = data.effect
+        }
       }
     } catch {
       /* 损坏的持久化数据按默认值处理 */
@@ -65,5 +75,27 @@ export const useUiStore = defineStore('ui', () => {
     setLocalePersisted(locale.value === 'zh-CN' ? 'en' : 'zh-CN')
   }
 
-  return { theme, locale, mobileNavOpen, init, toggleTheme, toggleLocale, setLocalePersisted }
+  function setEffect(next: AmbientEffect): void {
+    effect.value = next
+    persist()
+  }
+
+  function cycleEffect(): void {
+    const order: AmbientEffect[] = ['antigravity', 'snow', 'off']
+    const next = order[(order.indexOf(effect.value) + 1) % order.length]!
+    setEffect(next)
+  }
+
+  return {
+    theme,
+    locale,
+    effect,
+    mobileNavOpen,
+    init,
+    toggleTheme,
+    toggleLocale,
+    setLocalePersisted,
+    setEffect,
+    cycleEffect,
+  }
 })

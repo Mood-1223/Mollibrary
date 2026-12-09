@@ -2,19 +2,20 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { BookOpen, Cpu, Download, Languages, LoaderCircle, Play, Square, Wifi, WifiOff } from 'lucide-vue-next'
+import { BookOpen, Cpu, Download, ExternalLink, FolderOpen, Languages, LoaderCircle, Play, Square, Wifi, WifiOff } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Progress } from '@/components/ui/progress'
+import WorkspaceTabs from '../components/WorkspaceTabs.vue'
 import {
   api, downloadUrl,
   type AppConfig, type BookMeta, type BookRow, type CloudProfile, type LanguageRow,
-  type LocalModelCatalog, type LocalModelHealth, type LocalModelSetupStatus,
-  type OutputRow, type TaskStartPayload,
+  type LocalModelHealth, type OutputRow, type TaskStartPayload,
 } from '../api'
 import { buildOnlyFilelist, buildTranslatePayload } from '../lib/translate-payload'
 import { errorMessage } from '../stores/library'
+import { useLocalModelStore } from '../stores/local-model'
 import { useTaskStore } from '../stores/task'
 import { formatSize, formatTimestamp } from '../utils/format'
 
@@ -26,22 +27,22 @@ type ProfileChoice = 'standard' | 'inst_trans' | 'hymt_fast' | 'hymt_literary'
 const route = useRoute()
 const { t } = useI18n()
 const task = useTaskStore()
+const localModel = useLocalModelStore()
 
 const books = ref<BookRow[]>([])
 const languages = ref<LanguageRow[]>([])
 const config = ref<AppConfig | null>(null)
+const localOpen = ref(false)
 const cloudProfiles = ref<CloudProfile[]>([])
 const selectedCloudProfileId = ref('')
 const switchingCloudProfile = ref(false)
-const localHealth = ref<LocalModelHealth | null>(null)
-const localHealthLoading = ref(false)
-const localCatalog = ref<LocalModelCatalog | null>(null)
+const localHealthError = ref<LocalModelHealth | null>(null)
+const localHealth = computed(() => localModel.health ?? localHealthError.value)
+const localHealthLoading = computed(() => localModel.loadingHealth)
+const localCatalog = computed(() => localModel.catalog)
 const selectedLocalModelKey = ref('')
-const localSetup = ref<LocalModelSetupStatus>({
-  state: 'idle', mode: '', error: '', started_at: null, finished_at: null,
-})
+const localSetup = computed(() => localModel.setupStatus)
 const switchingLocalModel = ref(false)
-let localSetupPollTimer: ReturnType<typeof setTimeout> | null = null
 const meta = ref<BookMeta | null>(null)
 const metaError = ref<string | null>(null)
 const loading = ref(true)
@@ -178,9 +179,13 @@ async function loadData(): Promise<void> {
   loading.value = true
   pageError.value = null
   void loadOutputs()
-  const [bookResult, languageResult, configResult] = await Promise.allSettled([
-    api.listBooks(), api.languages(), api.config(),
+  const [bookResult, languageResult, configResult, infoResult] = await Promise.allSettled([
+    api.listBooks(),
+    api.languages(),
+    api.config(),
+    typeof api.info === 'function' ? api.info() : Promise.resolve(null),
   ])
+  if (infoResult.status === 'fulfilled' && infoResult.value) localOpen.value = Boolean(infoResult.value.local_open)
   if (bookResult.status === 'fulfilled') books.value = bookResult.value
   else pageError.value = errorMessage(bookResult.reason)
   if (languageResult.status === 'fulfilled') languages.value = languageResult.value
@@ -229,11 +234,9 @@ async function onCloudProfileChange(): Promise<void> {
 }
 
 async function loadLocalCatalog(syncSelection = false): Promise<void> {
-  if (typeof api.localModelCatalog !== 'function') return
   try {
-    const res = await api.localModelCatalog()
-    localCatalog.value = res
-    if (syncSelection || !selectedLocalModelKey.value) {
+    const res = await localModel.refreshCatalog()
+    if (res && (syncSelection || !selectedLocalModelKey.value)) {
       selectedLocalModelKey.value = res.current || res.default || ''
     }
   } catch {
@@ -241,36 +244,8 @@ async function loadLocalCatalog(syncSelection = false): Promise<void> {
   }
 }
 
-function stopLocalSetupPolling(): void {
-  if (localSetupPollTimer !== null) clearTimeout(localSetupPollTimer)
-  localSetupPollTimer = null
-}
-
-function scheduleLocalSetupPolling(): void {
-  stopLocalSetupPolling()
-  if (!['running', 'stopping'].includes(localSetup.value.state)) return
-  localSetupPollTimer = setTimeout(() => void refreshLocalSetupStatus(), 1000)
-}
-
 async function refreshLocalSetupStatus(): Promise<void> {
-  if (typeof api.localModelSetupStatus !== 'function') return
-  const wasBusy = ['running', 'stopping'].includes(localSetup.value.state)
-  try {
-    localSetup.value = await api.localModelSetupStatus()
-    if (['running', 'stopping'].includes(localSetup.value.state)) scheduleLocalSetupPolling()
-    else {
-      stopLocalSetupPolling()
-      if (wasBusy) {
-        await Promise.all([
-          checkLocalHealth(),
-          loadLocalCatalog(true),
-          api.config().then((v) => { config.value = v }).catch(() => {}),
-        ])
-      }
-    }
-  } catch {
-    stopLocalSetupPolling()
-  }
+  await localModel.refreshSetupStatus()
 }
 
 async function switchLocalModel(): Promise<void> {
@@ -279,14 +254,20 @@ async function switchLocalModel(): Promise<void> {
   pageError.value = null
   try {
     const mode = localCatalog.value?.current_mode || 'auto'
-    localSetup.value = await api.setupLocalModel(mode, selectedLocalModelKey.value)
-    scheduleLocalSetupPolling()
+    await localModel.startSetup(mode, selectedLocalModelKey.value)
   } catch (err) {
     pageError.value = errorMessage(err)
   } finally {
     switchingLocalModel.value = false
   }
 }
+
+watch(() => localModel.setupBusy, (busyNow, busyPrev) => {
+  if (busyPrev && !busyNow) {
+    void loadLocalCatalog(true)
+    void api.config().then((v) => { config.value = v }).catch(() => {})
+  }
+})
 
 async function loadMeta(bookName: string): Promise<void> {
   const requestId = ++metaRequest
@@ -303,13 +284,11 @@ async function loadMeta(bookName: string): Promise<void> {
 }
 
 async function checkLocalHealth(): Promise<void> {
-  localHealthLoading.value = true
+  localHealthError.value = null
   try {
-    localHealth.value = await api.localModelHealth()
+    await localModel.refreshHealth()
   } catch (err) {
-    localHealth.value = { available: false, healthy: false, probe: 'error', models: [], hint: errorMessage(err) }
-  } finally {
-    localHealthLoading.value = false
+    localHealthError.value = { available: false, healthy: false, probe: 'error', models: [], hint: errorMessage(err) }
   }
 }
 
@@ -339,7 +318,7 @@ watch(() => form.model_source, (source) => {
   }
 })
 
-onUnmounted(stopLocalSetupPolling)
+onUnmounted(() => { localModel.stopPolling() })
 onMounted(loadData)
 task.useStreamLifetime()
 
@@ -403,13 +382,37 @@ async function stopTask(): Promise<void> {
 function statusTime(value: number | null | undefined): string {
   return value ? formatTimestamp(value) : '—'
 }
+
+async function openOutputFile(name: string): Promise<void> {
+  try {
+    await api.openOutput(name)
+  } catch (err) {
+    pageError.value = errorMessage(err)
+  }
+}
+
+async function revealOutputFolder(name: string): Promise<void> {
+  try {
+    await api.revealOutput(name)
+  } catch (err) {
+    pageError.value = errorMessage(err)
+  }
+}
 </script>
 
 <template>
   <div class="mx-auto max-w-6xl space-y-5">
-    <header>
-      <h2 class="text-lg font-semibold text-ink">{{ t('studio.title') }}</h2>
-      <p class="text-sm text-ink-soft">{{ t('studio.subtitle') }}</p>
+    <header class="flex flex-wrap items-start justify-between gap-3">
+      <div>
+        <h2 class="font-display text-xl font-semibold text-ink">{{ t('studio.title') }}</h2>
+        <p class="text-sm text-ink-soft">{{ t('studio.subtitle') }}</p>
+      </div>
+      <WorkspaceTabs
+        :tabs="[
+          { to: '/translate', routeName: 'translation', label: t('studio.tabInstant') },
+          { to: '/schedule', routeName: 'schedule', label: t('studio.tabSchedule') },
+        ]"
+      />
     </header>
 
     <div v-if="pageError" class="rounded-lg border border-danger/40 bg-danger/10 px-4 py-3 text-sm text-danger" role="alert">
@@ -729,6 +732,26 @@ function statusTime(value: number | null | undefined): string {
             >
               <Download class="size-3.5" />{{ t('studio.downloadOutput') }}
             </a>
+            <Button
+              v-if="localOpen"
+              type="button"
+              variant="ghost"
+              size="xs"
+              :title="t('common.openFile')"
+              @click="void openOutputFile(output.name)"
+            >
+              <ExternalLink class="size-3.5" />{{ t('common.openFile') }}
+            </Button>
+            <Button
+              v-if="localOpen"
+              type="button"
+              variant="ghost"
+              size="xs"
+              :title="t('common.revealFolder')"
+              @click="void revealOutputFolder(output.name)"
+            >
+              <FolderOpen class="size-3.5" />{{ t('common.revealFolder') }}
+            </Button>
             <RouterLink
               v-if="output.format.toLowerCase() === 'epub'"
               :to="{ path: '/layout', query: { source: output.name } }"

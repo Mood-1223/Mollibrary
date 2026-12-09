@@ -29,6 +29,7 @@ import {
 } from '../lib/schedule-windows'
 import { errorMessage } from '../stores/library'
 import { useTaskStore } from '../stores/task'
+import WorkspaceTabs from '../components/WorkspaceTabs.vue'
 import { formatCountdown, formatServerTime } from '../utils/format'
 
 const { t } = useI18n()
@@ -291,9 +292,17 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="mx-auto max-w-6xl space-y-5">
-    <header>
-      <h2 class="text-lg font-semibold text-ink">{{ t('schedule.title') }}</h2>
-      <p class="text-sm text-ink-soft">{{ t('schedule.subtitle') }}</p>
+    <header class="flex flex-wrap items-start justify-between gap-3">
+      <div>
+        <h2 class="font-display text-xl font-semibold text-ink">{{ t('schedule.title') }}</h2>
+        <p class="text-sm text-ink-soft">{{ t('schedule.subtitle') }}</p>
+      </div>
+      <WorkspaceTabs
+        :tabs="[
+          { to: '/translate', routeName: 'translation', label: t('studio.tabInstant') },
+          { to: '/schedule', routeName: 'schedule', label: t('studio.tabSchedule') },
+        ]"
+      />
     </header>
 
     <div v-if="error" class="rounded-lg border border-danger/40 bg-danger/10 px-4 py-3 text-sm text-danger" role="alert">{{ error }}</div>

@@ -108,7 +108,7 @@ async function exportOutput(o: OutputRow, fmt: string): Promise<void> {
 async function openFolder(): Promise<void> {
   actionBusy.value = true
   try {
-    const outputName = exportable.value[0]?.name
+    const outputName = exportable.value[0]?.name || bookOutputs.value[0]?.name
     if (!outputName) return
     const loc = await api.outputLocation(outputName)
     if (!loc.local_open) {
@@ -117,6 +117,29 @@ async function openFolder(): Promise<void> {
       await api.revealOutput(outputName)
       flash('ok', t('detail.revealOk'))
     }
+  } catch (err) {
+    flash('fail', `${t('detail.revealFailed')}: ${errorMessage(err)}`)
+  } finally {
+    actionBusy.value = false
+  }
+}
+
+async function openOutputFile(name: string): Promise<void> {
+  actionBusy.value = true
+  try {
+    await api.openOutput(name)
+  } catch (err) {
+    flash('fail', `${t('detail.revealFailed')}: ${errorMessage(err)}`)
+  } finally {
+    actionBusy.value = false
+  }
+}
+
+async function revealOutputFolder(name: string): Promise<void> {
+  actionBusy.value = true
+  try {
+    await api.revealOutput(name)
+    flash('ok', t('detail.revealOk'))
   } catch (err) {
     flash('fail', `${t('detail.revealFailed')}: ${errorMessage(err)}`)
   } finally {
@@ -171,7 +194,13 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
     <div class="grid gap-4 lg:grid-cols-[240px_1fr]">
       <!-- 封面与源书 -->
       <div class="space-y-3">
-        <BookCover :name="props.name" :title="lib.displayTitle({ name: props.name })" />
+        <BookCover
+          :name="props.name"
+          :title="lib.displayTitle({ name: props.name })"
+          :author="metaAuthor"
+          :format="book?.type"
+          :has-cover="book?.has_cover"
+        />
         <Card v-if="book">
           <CardContent class="space-y-2 text-sm">
             <p class="truncate text-xs text-ink-soft" :title="book.name">{{ book.name }}</p>
@@ -276,6 +305,26 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
               >
                 <Download class="size-3.5" />{{ o.format.toUpperCase() }}
               </a>
+              <Button
+                v-if="bookOutputs.length"
+                variant="ghost"
+                size="xs"
+                :disabled="actionBusy"
+                :title="t('common.openFile')"
+                @click="void openOutputFile(o.name)"
+              >
+                <ExternalLink class="size-3" />{{ t('common.openFile') }}
+              </Button>
+              <Button
+                v-if="bookOutputs.length"
+                variant="ghost"
+                size="xs"
+                :disabled="actionBusy"
+                :title="t('common.revealFolder')"
+                @click="void revealOutputFolder(o.name)"
+              >
+                <FolderOpen class="size-3" />{{ t('common.revealFolder') }}
+              </Button>
               <Button
                 v-for="fmt in ['pdf', 'mobi', 'azw3', 'txt'].filter((f) => f !== o.format)"
                 :key="fmt"
