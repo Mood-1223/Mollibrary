@@ -120,8 +120,7 @@ def _linux_pci():
 def _windows_wmi():
     out = _run([
         "powershell", "-NoProfile", "-Command",
-        "(Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name) "
-        "-join \"\\n\"",
+        "Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }",
     ])
     if not out:
         return []
