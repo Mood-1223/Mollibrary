@@ -67,7 +67,9 @@ _FILENAME_SAFE_RE = re.compile(r"[^\w一-鿿.\- ]+", re.UNICODE)
 _CHUNK = 1024 * 1024
 
 #: DocStartPayload → DocConfig 的字段清单（其余键忽略，与 DocConfig.from_dict 同律）
-_START_FIELDS = (
+_VLM_OPTIONS = ("vlm_enabled", "vlm_target", "vlm_output", "vlm_pages",
+                "vlm_split", "vlm_mixed", "vlm_style", "vlm_glossary", "vlm_embed_figures")
+_START_FIELDS = (*_VLM_OPTIONS,
     "formats", "title", "author", "language", "ocr", "ocr_lang", "tesseract_lang",
     "ocr_dpi", "chapters", "chapter_split_chars", "mode", "resume", "stage",
     "stitch_paragraphs", "remove_headers", "join_lines", "sample_chars",
@@ -263,6 +265,15 @@ class DocStartPayload(BaseModel):
     processing_profile: Optional[str] = None   # auto | text | layout | scan
     parser_backend: Optional[str] = None       # auto | pymupdf4llm | docling | legacy
     visual_mode: Optional[str] = None          # ignore | images | structured
+    vlm_enabled: Optional[bool] = None
+    vlm_target: Optional[str] = None
+    vlm_output: Optional[str] = None
+    vlm_pages: Optional[str] = None
+    vlm_split: Optional[bool] = None
+    vlm_mixed: Optional[bool] = None
+    vlm_style: Optional[str] = None
+    vlm_glossary: Optional[str] = None
+    vlm_embed_figures: Optional[bool] = None
     proofread: Optional[ProofreadPayload] = None
     proxy: Optional[str] = None
     ebook_convert_cmd: Optional[str] = None
@@ -721,6 +732,15 @@ async def start_document(p: DocStartPayload) -> dict:
     doc_id = _safe_doc_id(p.doc_id)
     row = await _db_call(_get_row, doc_id)
     cfg = _cfg_from_start_payload(p, row)
+    if cfg.vlm_enabled:
+        from . import vlm_renderer
+        import pymupdf
+        cfg.pdf = str(_safe_doc_path(doc_id, cfg.pdf))
+        try:
+            with pymupdf.open(cfg.pdf) as pdf:
+                vlm_renderer.page_numbers(cfg.vlm_pages, len(pdf))
+        except (ValueError, RuntimeError, OSError) as exc:
+            raise HTTPException(400, str(exc)) from exc
     return await DOCTASK.start(cfg, resume=bool(cfg.resume), from_review=False,
                                title=row.get("title") or cfg.title)
 
@@ -747,7 +767,7 @@ def _cfg_for_resume(conn, doc_id: str) -> tuple[DocConfig, Optional[str]]:
         except (ValueError, TypeError):
             base = DocConfig()
     merged = base.to_dict()
-    for key in ("formats", "ocr", "ocr_lang", "tesseract_lang", "ocr_dpi", "chapters",
+    for key in (*_VLM_OPTIONS, "vlm_model_key", "vlm_scope", "formats", "ocr", "ocr_lang", "tesseract_lang", "ocr_dpi", "chapters",
                 "chapter_split_chars", "mode", "sample_chars", "min_header_footer_ratio",
                 "stitch_paragraphs", "remove_headers", "join_lines", "proxy",
                 "ebook_convert_cmd", "title", "author", "language",
@@ -776,9 +796,79 @@ async def resume_document(id: Optional[str] = None) -> dict:  # noqa: A002 - 契
     return await DOCTASK.start(cfg, resume=True, from_review=False, title=title)
 
 
+class VisionEditPayload(BaseModel):
+    page: int = Field(ge=1)
+    part: int = Field(ge=0, le=2)
+    markdown: Optional[str] = Field(max_length=30000)
+
+
+def _vision_cfg(conn, doc_id: str) -> Optional[DocConfig]:
+    cfg, _ = _cfg_for_resume(conn, doc_id)
+    return cfg if cfg.vlm_enabled and cfg.vlm_scope else None
+
+
+@router.get("/api/doc/vision/pages")
+async def vision_pages(id: str, page: Optional[int] = None) -> dict:
+    from . import vlm_pipeline, vlm_renderer
+    doc_id = _safe_doc_id(id)
+
+    def read(conn):
+        cfg = _vision_cfg(conn, doc_id)
+        if not cfg:
+            return {"enabled": False, "rows": []}
+        count = int(_get_row(conn, doc_id).get("page_count") or 0)
+        selected = {n + 1 for n in vlm_renderer.page_numbers(cfg.vlm_pages, count)} if count else set()
+        rows = [row for row in vlm_pipeline.pages(conn, cfg, page, include_text=page is not None)
+                if row["page_number"] in selected]
+        return {"enabled": True, "rows": rows, "selected": sorted(selected),
+                "busy": DOCTASK.is_active(doc_id), "mode": cfg.vlm_output}
+
+    return await _db_call(read)
+
+
+@router.put("/api/doc/vision/page")
+async def edit_vision_page(id: str, p: VisionEditPayload) -> dict:
+    from . import vlm_pipeline, vlm_translator
+    doc_id = _safe_doc_id(id)
+
+    def edit(conn):
+        cfg = _vision_cfg(conn, doc_id)
+        if not cfg:
+            raise HTTPException(404, "未找到视觉直译任务")
+        count = int(_get_row(conn, doc_id).get("page_count") or 0)
+        if p.page - 1 not in vlm_pipeline.vlm_renderer.page_numbers(cfg.vlm_pages, count):
+            raise HTTPException(404, "该页不在直译范围内")
+        if DOCTASK.is_active(doc_id):
+            raise HTTPException(409, "请等待任务结束")
+        try:
+            if not vlm_pipeline.edit(conn, cfg, p.page, p.part, p.markdown):
+                raise HTTPException(404, "未找到该页的直译结果")
+        except (ValueError, vlm_translator.PageError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {"ok": True}
+
+    return await _db_call(edit)
+
+
+@router.post("/api/doc/vision/retry")
+async def retry_vision_page(id: str, page: int = Query(ge=1)) -> dict:
+    doc_id = _safe_doc_id(id)
+    cfg = await _db_call(_vision_cfg, doc_id)
+    if not cfg:
+        raise HTTPException(404, "未找到视觉直译任务")
+    cfg.vlm_retry_page = page
+    return await DOCTASK.start(cfg, resume=True, title=cfg.title)
+
+
 @router.post("/api/doc/build")
 async def build_document(p: BuildPayload) -> dict:
     doc_id = _safe_doc_id(p.doc_id)
+    vision = await _db_call(_vision_cfg, doc_id)
+    if vision:
+        vision.from_review = True
+        if p.formats:
+            vision.formats = p.formats
+        return await DOCTASK.start(vision, from_review=True, title=vision.title)
 
     def _gate(conn) -> tuple[bool, list[str]]:
         _get_row(conn, doc_id)

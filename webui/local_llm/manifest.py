@@ -77,7 +77,15 @@ MODEL_CATALOG = {
     "index-translate-2b": {
         "label": "Index-Translate 2B（Bilibili，轻量多语，约 1.3 GB）",
         "repo": "IndexTeam/Index-Translate-2B-GGUF",
+        "modelscope": True,
         "file": "Index-Translate-2B.Q4_K_M.gguf",
+        "vision_ctx": 8192,
+        "vision_full_gpu_mib": 4096,
+        "mmproj": {
+            "file": "Index-Translate-2B.mmproj-Q8_0.gguf",
+            "sha256": "b100ca29aaf437461d0b22ada7492d5d2dfeaa15959e329c4267598ddebe446d",
+            "bytes": 361518144,
+        },
         "sha256": "044b313d29342bd3b2c77cbb64023ca0d209bd9b3247763f9d162767ef2d746a",
         "bytes": 1312164352,
         "ngl": 24,
@@ -86,7 +94,15 @@ MODEL_CATALOG = {
     "index-translate-9b": {
         "label": "Index-Translate 9B（Bilibili，高质量，约 5.8 GB，建议 8G+ 显存）",
         "repo": "IndexTeam/Index-Translate-9B-GGUF",
+        "modelscope": True,
         "file": "Index-Translate-9B.Q4_K_M.gguf",
+        "vision_ctx": 8192,
+        "vision_full_gpu_mib": 10240,
+        "mmproj": {
+            "file": "Index-Translate-9B.mmproj-Q8_0.gguf",
+            "sha256": "0c654bbb219cea5dbb80656ec506e308c82b06aac7287f7636b9b6d06a44b957",
+            "bytes": 620690272,
+        },
         "sha256": "9cc6758b0007f4cbf42ea3400768cbff91ae74ef8d640e467158348426d33713",
         "bytes": 5780090304,
         "ngl": 28,
@@ -105,6 +121,15 @@ MODEL_URLS = [
 ]
 
 
+def model_urls(entry, filename):
+    repo = entry["repo"]
+    urls = ["https://%s/%s/resolve/main/%s" % (host, repo, filename)
+            for host in ("huggingface.co", "hf-mirror.com")]
+    if entry.get("modelscope"):
+        urls.insert(0, "https://modelscope.cn/models/%s/resolve/master/%s" % (repo, filename))
+    return urls
+
+
 def select_model(key):
     """选择目录中的模型，重绑模块级 MODEL_* 常量（其他模块按属性读取）。"""
     global MODEL_KEY, MODEL_REPO, MODEL_FILE, MODEL_SHA256, MODEL_BYTES, MODEL_URLS, MODEL_NGL, MODEL_EXTRA_ARGS
@@ -115,10 +140,7 @@ def select_model(key):
     MODEL_KEY, MODEL_REPO, MODEL_FILE = key, m["repo"], m["file"]
     MODEL_SHA256, MODEL_BYTES, MODEL_NGL = m["sha256"], m["bytes"], m["ngl"]
     MODEL_EXTRA_ARGS = tuple(m.get("extra_args") or ())
-    MODEL_URLS = [
-        "https://huggingface.co/%s/resolve/main/%s" % (MODEL_REPO, MODEL_FILE),
-        "https://hf-mirror.com/%s/resolve/main/%s" % (MODEL_REPO, MODEL_FILE),
-    ]
+    MODEL_URLS = model_urls(m, MODEL_FILE)
     return key
 
 

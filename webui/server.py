@@ -2730,6 +2730,7 @@ class LocalModelSetupPayload(BaseModel):
     model_config = {"extra": "forbid", "protected_namespaces": ()}
     mode: str = "auto"
     model_key: Optional[str] = None
+    enable_vision: Optional[bool] = None
 
 
 def _local_model_setup_snapshot() -> dict:
@@ -2737,7 +2738,8 @@ def _local_model_setup_snapshot() -> dict:
         return dict(_LOCAL_MODEL_SETUP_STATE)
 
 
-def _run_local_model_setup(mode: str, model_key: Optional[str] = None) -> None:
+def _run_local_model_setup(mode: str, model_key: Optional[str] = None,
+                           enable_vision: Optional[bool] = None) -> None:
     """后台复用既有 local_llm stage；该函数只由用户触发的 API 作业调用。"""
     with _LOCAL_MODEL_SETUP_LOCK:
         _LOCAL_MODEL_SETUP_STATE.update(
@@ -2757,6 +2759,8 @@ def _run_local_model_setup(mode: str, model_key: Optional[str] = None) -> None:
         kwargs: dict[str, Any] = {"configure": True, "local_mode": mode, "interactive": False}
         if model_key:
             kwargs["model_key"] = model_key
+        if enable_vision is not None:
+            kwargs["enable_vision"] = enable_vision
         with progress_listener(_on_progress):
             ready = stage_local_model(PROJECT_ROOT, **kwargs)
         active_base = local_runtime.running_healthy(PROJECT_ROOT) if ready else None
@@ -2797,7 +2801,18 @@ def local_model_catalog() -> dict:
             cached = path.is_file() and path.stat().st_size == entry["bytes"]
         except OSError:
             cached = False
+        projector = entry.get("mmproj")
+        projector_cached = False
+        if projector:
+            try:
+                projector_cached = (models_dir / projector["file"]).stat().st_size == projector["bytes"]
+            except OSError:
+                pass
         items.append({
+            "supports_vision": bool(projector),
+            "mmproj_cached": projector_cached,
+            "mmproj_bytes": projector["bytes"] if projector else 0,
+            "vision_enabled": key == current and bool(contract.get("vision_enabled")),
             "key": key,
             "label": entry["label"],
             "file": entry["file"],
@@ -2850,7 +2865,13 @@ async def setup_local_model(payload: LocalModelSetupPayload,
     model_key = (payload.model_key or "").strip().lower() or None
     if model_key is not None and model_key not in manifest.MODEL_CATALOG:
         raise HTTPException(400, f"未知本地模型：{model_key}")
+    if payload.enable_vision:
+        selected = model_key or local_model_catalog()["current"]
+        if not manifest.MODEL_CATALOG[selected].get("mmproj"):
+            raise HTTPException(400, "所选模型没有视觉投影器")
     with _LOCAL_MODEL_SETUP_LOCK:
+        if DOCTASK and DOCTASK.is_active() and getattr(DOCTASK.cfg, "vlm_enabled", False):
+            raise HTTPException(409, "文档正在使用本地视觉模型")
         if TASK.state in ("running", "stopping") and TASK.active_model_source == "local":
             raise HTTPException(409, "本地模型正在用于翻译任务，暂不能重新配置")
         if _LOCAL_MODEL_SETUP_STATE["state"] in ("running", "stopping"):
@@ -2858,7 +2879,9 @@ async def setup_local_model(payload: LocalModelSetupPayload,
         _LOCAL_MODEL_SETUP_STATE.update(
             state="running", mode=mode, model_key=model_key or "", error="",
             started_at=time.time(), finished_at=None, progress=None)
-    if model_key:
+    if payload.enable_vision is not None:
+        background_tasks.add_task(_run_local_model_setup, mode, model_key, payload.enable_vision)
+    elif model_key:
         background_tasks.add_task(_run_local_model_setup, mode, model_key)
     else:
         background_tasks.add_task(_run_local_model_setup, mode)
@@ -2869,6 +2892,8 @@ async def setup_local_model(payload: LocalModelSetupPayload,
 def stop_local_model() -> dict:
     """停止由 Mollibrary 登记且身份核验通过的本地服务；外部服务不受影响。"""
     with _LOCAL_MODEL_SETUP_LOCK:
+        if DOCTASK and DOCTASK.is_active() and getattr(DOCTASK.cfg, "vlm_enabled", False):
+            raise HTTPException(409, "文档正在使用本地视觉模型")
         if TASK.state in ("running", "stopping") and TASK.active_model_source == "local":
             raise HTTPException(409, "本地模型正在用于翻译任务，暂不能停止")
         if _LOCAL_MODEL_SETUP_STATE["state"] in ("running", "stopping"):

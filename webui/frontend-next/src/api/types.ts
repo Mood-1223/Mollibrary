@@ -227,6 +227,10 @@ export interface LocalModelCatalogItem {
   file: string
   bytes: number
   cached: boolean
+  supports_vision?: boolean
+  vision_enabled?: boolean
+  mmproj_bytes?: number
+  mmproj_cached?: boolean
 }
 
 export interface LocalModelCatalog {
@@ -239,7 +243,7 @@ export interface LocalModelCatalog {
 export interface LocalModelDevices {
   os: string
   gpu_supported: boolean
-  devices: Array<{ index: number; name: string; via: string }>
+  devices: Array<{ index: number; name: string; via: string; vram_mib?: number; free_vram_mib?: number }>
 }
 
 export interface LocalModelSetupProgress {

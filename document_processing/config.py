@@ -127,6 +127,19 @@ class DocConfig:
     ebook_convert_cmd: Optional[str] = None    # env MOL_EBOOK_CONVERT 优先
     max_upload_mb: int = 500
 
+    vlm_enabled: bool = False
+    vlm_target: str = "zh-hans"
+    vlm_output: str = "translated"
+    vlm_pages: str = ""
+    vlm_split: bool = True
+    vlm_mixed: bool = True
+    vlm_style: str = ""
+    vlm_glossary: str = ""
+    vlm_embed_figures: bool = False
+    vlm_model_key: str = ""  # resolved by the worker and persisted with the job
+    vlm_scope: str = ""      # resolved from PDF content and the translation settings
+    vlm_retry_page: Optional[int] = None
+
     # -- construction -------------------------------------------------------
 
     @classmethod
@@ -190,6 +203,17 @@ class DocConfig:
                     errors.append(f"输入文件必须是 .pdf：{self.pdf}")
                 if not p.is_file():
                     errors.append(f"PDF 文件不存在：{self.pdf}")
+        if self.vlm_enabled:
+            if str(self.vlm_output) not in ("translated", "bilingual"):
+                errors.append("视觉直译输出须为 translated 或 bilingual")
+            if not re.fullmatch(r"[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8}){0,4}", str(self.vlm_target)):
+                errors.append("视觉直译目标语言应为语言标签，例如 zh-hans")
+            if any(len(value) > 4000 for value in (self.vlm_style, self.vlm_glossary, self.vlm_pages)):
+                errors.append("视觉直译的文风、术语或页码设置过长")
+            if set(self.formats) - {"epub", "azw3", "mobi"}:
+                errors.append("视觉直译支持 EPUB、AZW3 和 MOBI")
+            if self.stage:
+                errors.append("视觉直译不接受传统流水线的 --stage")
         if not self.formats:
             errors.append("formats 不能为空（至少 epub 或 azw3 之一）")
         bad = [f for f in self.formats if f not in models.OUTPUT_FORMATS]

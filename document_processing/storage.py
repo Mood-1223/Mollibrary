@@ -39,12 +39,13 @@ try:
 except ImportError:  # 直接以脚本方式运行（python document_processing/storage.py）
     import models  # type: ignore[no-redef]
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # v1 -> v2：page_states 补页面几何，documents 补书签快照。
 # v2 -> v3：page_states 补 review_note（人工标记原因，CCR-D1）——needs_review 是机器判定，
 #           review_status 是人工进度，review_note 是人工「为什么标记」的自由文本，三者语义独立。
-# CREATE TABLE IF NOT EXISTS 对已存在的表不会补列，所以老库要靠 ALTER TABLE。
+# v3 -> v4：新增独立 vlm_pages 表，由 _DDL 创建。
+# CREATE TABLE IF NOT EXISTS 对已存在的表不会补列，所以老库加列要靠 ALTER TABLE。
 # SQLite 不支持 ADD COLUMN IF NOT EXISTS，只能先读 table_info 再决定。
 _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     # (table, column, column-ddl)
@@ -97,6 +98,28 @@ CREATE TABLE IF NOT EXISTS jobs (              -- 每次子进程运行一条（
   finished_at  REAL,
   exit_code    INTEGER,
   config_json  TEXT NOT NULL
+);
+
+-- v4: separate page results for the local vision workflow; OCR tables stay untouched.
+CREATE TABLE IF NOT EXISTS vlm_pages (
+  document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+  scope TEXT NOT NULL,
+  page_number INTEGER NOT NULL,
+  split_part INTEGER NOT NULL,
+  image_sha256 TEXT NOT NULL,
+  model_key TEXT NOT NULL,
+  output_mode TEXT NOT NULL,
+  target_lang TEXT NOT NULL,
+  raw_markdown TEXT NOT NULL DEFAULT '',
+  edited_md TEXT,
+  status TEXT NOT NULL,
+  finish_reason TEXT NOT NULL DEFAULT '',
+  tokens_in INTEGER NOT NULL DEFAULT 0,
+  tokens_out INTEGER NOT NULL DEFAULT 0,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  error_msg TEXT NOT NULL DEFAULT '',
+  updated_at REAL NOT NULL,
+  PRIMARY KEY (document_id, scope, page_number, split_part)
 );
 
 CREATE TABLE IF NOT EXISTS page_states (

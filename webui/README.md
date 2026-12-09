@@ -16,6 +16,8 @@ bash webui/start_webui.sh
 
 首次运行会自动探测 Python 3.10–3.12、创建 `.venv`、安装依赖（约 2–5 分钟），之后秒开。浏览器打开 **http://127.0.0.1:8723**。
 
+交互式首次启动可选择 PDF/OCR 组件、多款普通本地模型和多款视觉直译模型，再指定一款启动。缺失文件按需下载并校验，失败的项目可在下次交互启动继续。使用 `--setup` 重开完整向导，云端接口在 WebUI「模型中心」配置。
+
 > 已有 Python 环境也可手动：`pip install -r requirements.txt -r webui/requirements-webui.txt` 后 `python webui/server.py`。
 
 ### 启动流程（bootstrap.py）

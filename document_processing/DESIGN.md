@@ -165,7 +165,7 @@ PRAGMA journal_mode=WAL;        # 子进程写 + server 读/写并存
 PRAGMA busy_timeout=10000;      # 双写者靠等待解决，不抛 database is locked
 PRAGMA synchronous=NORMAL;
 PRAGMA foreign_keys=ON;
-PRAGMA user_version = SCHEMA_VERSION;   # 当前 = 3
+PRAGMA user_version = SCHEMA_VERSION;   # 当前 = 4
 ```
 
 **Schema 版本与迁移**（`storage.SCHEMA_VERSION` / `storage._MIGRATIONS`）：
@@ -177,6 +177,34 @@ PRAGMA user_version = SCHEMA_VERSION;   # 当前 = 3
 v1 → v2 新增：`documents.bookmarks`、`page_states.width/height/has_images`。
 v2 → v3 新增：`page_states.review_note`（CCR-D1）——人工标记原因自由文本，与机器
 `needs_review`、人工进度 `review_status` 三者语义独立；`review_store.flag_page(reason=…)` 落库于此。
+
+v3 → v4 新增 `vlm_pages`。该表独立保存本机视觉直译结果，随文档删除，旧 OCR 表无须迁移。
+`page_number` 从 1 开始，而已有 OCR 表继续从 0 开始。
+`scope` 由源文件哈希、模型、目标语言、输出、切分及提示设置派生，不含页码范围，因此试译可续跑全书。
+`edited_md` 保存人工修订，单页重新直译更新模型输出时保留人工修订。
+
+```sql
+CREATE TABLE IF NOT EXISTS vlm_pages (
+  document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+  scope TEXT NOT NULL,
+  page_number INTEGER NOT NULL,
+  split_part INTEGER NOT NULL,
+  image_sha256 TEXT NOT NULL,
+  model_key TEXT NOT NULL,
+  output_mode TEXT NOT NULL,
+  target_lang TEXT NOT NULL,
+  raw_markdown TEXT NOT NULL DEFAULT '',
+  edited_md TEXT,
+  status TEXT NOT NULL,
+  finish_reason TEXT NOT NULL DEFAULT '',
+  tokens_in INTEGER NOT NULL DEFAULT 0,
+  tokens_out INTEGER NOT NULL DEFAULT 0,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  error_msg TEXT NOT NULL DEFAULT '',
+  updated_at REAL NOT NULL,
+  PRIMARY KEY (document_id, scope, page_number, split_part)
+);
+```
 
 ```sql
 CREATE TABLE IF NOT EXISTS documents (

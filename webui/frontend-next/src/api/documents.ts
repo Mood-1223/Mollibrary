@@ -94,7 +94,34 @@ export interface DocumentPageBlocks {
   stats?: { total?: number; corrected?: number; by_human?: number; by_llm?: number } | null
 }
 
+export interface VisionPage {
+  page_number: number
+  split_part: number
+  status: string
+  edited?: boolean
+  raw_markdown?: string
+  edited_md?: string | null
+  error_msg?: string
+}
+
+export interface VisionPages {
+  enabled: boolean
+  rows: VisionPage[]
+  selected?: number[]
+  busy?: boolean
+  mode?: string
+}
+
 export interface DocumentStartPayload {
+  vlm_enabled?: boolean
+  vlm_target?: string
+  vlm_pages?: string
+  vlm_output?: string
+  vlm_split?: boolean
+  vlm_mixed?: boolean
+  vlm_style?: string
+  vlm_glossary?: string
+  vlm_embed_figures?: boolean
   doc_id: string
   formats?: string[]
   title?: string | null
@@ -132,6 +159,11 @@ export const documentApi = {
   resume: (id: string) => post<DocumentTaskStatus>(`/api/doc/resume?id=${encodeURIComponent(id)}`),
   pages: (id: string, params: { from?: number; limit?: number; filter?: string; offset?: number } = {}) =>
     get<DocumentReviewPages>('/api/doc/pages', { id, ...params }),
+  visionPages: (id: string, page?: number) => get<VisionPages>('/api/doc/vision/pages', { id, page }),
+  saveVisionPage: (id: string, page: number, part: number, markdown: string | null) =>
+    put<{ ok: boolean }>(`/api/doc/vision/page?id=${encodeURIComponent(id)}`, { page, part, markdown }),
+  retryVisionPage: (id: string, page: number) =>
+    post<DocumentTaskStatus>(`/api/doc/vision/retry?id=${encodeURIComponent(id)}&page=${page}`),
   blocks: (id: string, page: number) => get<DocumentPageBlocks>('/api/doc/blocks', { id, page }),
   pageImageUrl: (id: string, page: number, dpi = 120) =>
     `/api/doc/page_image?id=${encodeURIComponent(id)}&page=${page}&dpi=${dpi}`,

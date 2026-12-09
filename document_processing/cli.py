@@ -68,6 +68,10 @@ def build_parser() -> argparse.ArgumentParser:
             "  python make_ebook.py --doc-id <ID> --from-review --formats epub,azw3\n"
         ),
     )
+    parser.add_argument("--vlm", action="store_true", default=None, help="本地视觉 PDF 直译")
+    parser.add_argument("--vlm-pages", default=None, help="一基页码范围，如 1-5")
+    parser.add_argument("--vlm-target", default=None, help="目标语言，如 zh-hans")
+    parser.add_argument("--vlm-output", choices=("translated", "bilingual"), default=None)
     parser.add_argument("--pdf", dest="pdf", default=None,
                         help="输入 PDF 路径（--from-review 时可省略，用 --doc-id 定位）")
     parser.add_argument("--doc-id", dest="doc_id", default=None,
@@ -196,11 +200,14 @@ def config_from_args(args: argparse.Namespace) -> DocConfig:
 
     simple = ("pdf", "doc_id", "output_dir", "workdir", "doc_root", "title",
               "author", "language", "ocr", "ocr_lang", "tesseract_lang",
-              "tesseract_cmd", "chapters", "mode", "stage", "ebook_convert_cmd", "proxy")
+              "tesseract_cmd", "chapters", "mode", "stage", "ebook_convert_cmd", "proxy",
+              "vlm_pages", "vlm_target", "vlm_output")
     for name in simple:
         value = getattr(args, name, None)
         if value is not None and value != "":
             setattr(cfg, name, str(value))
+    if getattr(args, "vlm", None):
+        cfg.vlm_enabled = True
     if args.formats:
         cfg.formats = [f.strip().lower() for f in str(args.formats).split(",") if f.strip()]
     if args.ocr_dpi is not None:

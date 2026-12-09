@@ -4,6 +4,8 @@ REM First run auto-detects Python 3.10-3.12, creates .venv and installs deps.
 REM All smart logic lives in bootstrap.py; this file only finds a Python to run it.
 REM NOTE: keep this file ASCII-only (cmd reads .bat as GBK on Chinese systems,
 REM so Chinese text here would be mojibake). Chinese messages live in bootstrap.py.
+REM Interactive first run offers PDF/OCR and multiple text or vision models.
+REM Pass --setup to reopen the wizard. Downloads are verified and cached.
 setlocal
 title Mollibrary WebUI
 cd /d "%~dp0.."

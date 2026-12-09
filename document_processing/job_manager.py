@@ -575,7 +575,10 @@ class DocumentJobManager:
         # 整段由 _completed_stages 负责，否则会把同一阶段算两遍。
         if self.total and self.done < self.total:
             intra = max(0.0, min(1.0, self.done / float(self.total)))
-        pct = round((self._completed_stages + intra) / len(models.STAGES) * 100, 1)
+        if self.cfg and self.cfg.vlm_enabled:
+            pct = round(90 * self.done / self.total, 1) if self.stage == "vlm" and self.total else 95
+        else:
+            pct = round((self._completed_stages + intra) / len(models.STAGES) * 100, 1)
         self._pct_max = max(self._pct_max, pct)
         self.pct = self._pct_max
         if self.rate and self.rate > 0 and self.total and self.done < self.total:
@@ -634,7 +637,7 @@ class DocumentJobManager:
             self.error = self._last_errors() or f"文档处理子进程异常退出（exit={code}）"
         if state in ("completed", "completed_with_warnings"):
             self.error = None
-            if code == 0:
+            if code == 0 or (self.cfg and self.cfg.vlm_enabled):
                 # 全部阶段都过了：把进度锁到 100%（review 停闸走上面那条分支）
                 self._completed_stages = len(models.STAGES)
                 self.done = self.total or self.done

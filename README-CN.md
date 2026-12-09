@@ -99,6 +99,8 @@ Debian/Ubuntu 若缺 Python：`sudo apt install python3.12 python3.12-venv`；Fe
 
 首次运行自动完成：探测 Python 3.10–3.12 → 在项目内创建 `.venv` → 安装 `requirements.txt` 与 `webui/requirements-webui.txt`（约 2–5 分钟）→ 预检端口 → 启动服务。之后运行秒开（依赖无变化则跳过安装）。前端已预构建：UI 2.0 在 `webui/frontend-next/dist`（由 `/next/` 提供），旧界面在 `webui/frontend/dist`（`/legacy/`），无需 Node 环境。
 
+交互式首次启动会打开安装向导。先选择 PDF 文字提取或 OCR，再多选普通本地模型和视觉直译模型，最后选择启动一款模型，或只下载。安装前会显示预计下载量及 Calibre 检测结果。同一模型的文字和视觉模式共用主模型文件，选择视觉直译会补齐 PDF 基础组件。模型文件会校验 SHA-256，缓存在 `webui/.llm-cache/`（可用 `BBM_LLM_CACHE` 自定义）。云端接口在 WebUI「模型中心」配置。
+
 启动器参数与环境变量：
 
 | 参数 / 变量 | 作用 |
@@ -107,8 +109,10 @@ Debian/Ubuntu 若缺 Python：`sudo apt install python3.12 python3.12-venv`；Fe
 | `--reinstall` | 忽略缓存标记，强制重装依赖 |
 | `--recreate-venv` | 删除并重建 `.venv` |
 | `--python <路径>` / `BBM_PYTHON` | 指定解释器 |
+| `--setup` | 重新打开完整安装向导，可补装组件或选择多个模型 |
 | `--configure-local` / `--setup-local` | 交互式重新配置本地翻译模型 |
 | `--local auto\|cpu\|gpu:N\|skip` | 非交互指定本地模型模式 |
+| `--local-model <KEY>` | 指定本地模型；与 `--local auto` 一起使用可在首次启动自动下载并配置 |
 | `--stop-local` | 停止启动器拉起的本地 llama-server |
 | `BBM_PIP_INDEX` | pip 镜像源（如 `https://pypi.tuna.tsinghua.edu.cn/simple`） |
 | `BBM_WEBUI_HOST` / `BBM_WEBUI_PORT` | 服务地址 / 端口（默认 `127.0.0.1:8723`） |
@@ -221,6 +225,23 @@ python make_ebook.py --info                                    # 能力自检（
 WebUI 用法：侧边栏「文档处理」→ 拖入 PDF（按 SHA-256 查重）→（可选）勾选「启用可选 AI 校对」（默认关闭）→ 建任务 → 看十阶段进度与实时日志 → 在文档详情进入「逐页校正」页编辑文本块、标记页面审核状态（可跳过，页内也有可选的「AI 校对本页」）→ 校正后「生成成品」重建并下载 EPUB/AZW3 → （可选）「送到翻译书库」。
 
 完整细节（依赖冲突注意事项、环境变量、数据目录、故障排查、API 一览）见 [docs/document_processing.md](./docs/document_processing.md)。
+
+### 扫描 PDF 本地视觉直译
+
+1. 在 UI 2.0 的「模型中心」选择 Index-Translate 2B 或 9B，勾选「启用扫描 PDF 视觉直译」后配置本地模型。首次额外下载约 362 MB 或 621 MB 的视觉投影文件。
+2. 在「文档处理」上传 PDF，解析器选择「本地视觉端到端直译」。建议先输入 `1-5` 试译，确认效果后清空页码并沿用其余设置开始全书任务。已完成页会复用。文字层可靠的页面可走文本翻译，扫描页由本机模型直接读取页图。
+3. 在「逐页校正」编辑 Markdown 或让模型重译单页。重新打包会读取已保存译文。双语成品可送到排版工作台。AZW3 / MOBI 转换另需 Calibre。
+
+命令行也可调用已启用视觉的本机模型：
+
+```bash
+python make_ebook.py --pdf book.pdf --doc-id my-book --vlm --vlm-pages 1-5 --formats epub,azw3
+```
+
+Vulkan 视觉模式会读取所选设备报告的可用显存。9B 在可用显存达到 10 GiB 时默认全量 GPU 卸载，显存较少时沿用模型默认卸载层数。环境变量 `BBM_LLM_NGL` 可以手动指定层数。
+
+使用同一 `--doc-id` 和翻译设置可续跑。文风、术语等可用 `--config` 的 `vlm_style`、`vlm_glossary` 设置；术语每行一组 `原文=译文`。
+
 
 ## 9. 任务历史、版本、下载与日志
 

@@ -402,3 +402,14 @@ def ensure_model(root):
     return ensure_file(
         manifest.MODEL_URLS, cache / "models" / manifest.MODEL_FILE,
         manifest.MODEL_SHA256, manifest.MODEL_BYTES, "模型 " + manifest.MODEL_FILE)
+
+
+def ensure_mmproj(root):
+    entry = manifest.MODEL_CATALOG[manifest.MODEL_KEY]
+    projector = entry.get("mmproj")
+    if not projector:
+        raise FetchError("所选模型没有视觉投影器")
+    name = projector["file"]
+    urls = manifest.model_urls(entry, name)
+    return ensure_file(urls, cache_dir(root) / "models" / name,
+                       projector["sha256"], projector["bytes"], "视觉投影器 " + name)

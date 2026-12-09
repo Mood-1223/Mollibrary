@@ -122,13 +122,17 @@ def reuse(root, cfg):
     server_path = fetch.ensure_llama_runtime(root, kind=srv)
     model_path = fetch.ensure_model(root)
     api_base = "http://%s:%d/v1" % (manifest.DEFAULT_HOST, port)
+    vision = cfg.get("vision_enabled", False)
+    mmproj = fetch.ensure_mmproj(root) if vision else None
+    recorded = (store.load_pid(root) or {}).get("cmdline") or []
+    same_vision = str(mmproj) in recorded if vision else "--mmproj" not in recorded
     # 1. 检查托管服务状态：健康且模型别名匹配直接复用
-    if runtime.running_healthy(root) == api_base and runtime.alias_matches(api_base):
+    if same_vision and runtime.running_healthy(root) == api_base and runtime.alias_matches(api_base):
         info("本地服务已在运行，直接复用：%s" % api_base)
         return
     # 2. 端口已被占用时先探测是否为外部/用户手动启动的兼容共享 llama-server：
     #    若是则直接连接复用，绝不杀该进程，也不在 pid.json 中冒领所有权。
-    if not runtime.port_is_free(manifest.DEFAULT_HOST, port):
+    if not vision and not runtime.port_is_free(manifest.DEFAULT_HOST, port):
         if runtime.health_ok(api_base, timeout=3) and runtime.alias_matches(api_base):
             info("检测到外部/共享 llama-server 已在运行，直接连接复用（不由 Mollibrary 管理启停）：%s"
                  % api_base)
@@ -137,29 +141,42 @@ def reuse(root, cfg):
     port = runtime.pick_port(manifest.DEFAULT_HOST, port)
     api_base = "http://%s:%d/v1" % (manifest.DEFAULT_HOST, port)
     mode = cfg.get("mode", "auto")
-    ngl = _ngl_for(cfg)
     ctx = (cfg.get("server", {}) or {}).get("ctx") or manifest.DEFAULT_CTX
     gpu_name = None
     device_index = None
+    gpu = None
     if srv == "vulkan":
-        device_index, gpu_name = select_vulkan_device(server_path, mode)
+        gpu = select_vulkan_device(server_path, mode)
+        device_index, gpu_name = gpu["index"], gpu["name"]
         previous = (cfg.get("verified") or {}).get("gpu_name")
         if mode.startswith("gpu:") and previous and previous != gpu_name:
             raise StageError("保存的显卡已变化，请用 --setup-local 重新选择。")
+    ngl = _ngl_for(cfg, kind=srv, vision=vision, gpu=gpu)
     try:
         _start_and_verify(root, mode=mode, kind=srv,
                           server_path=server_path, model_path=model_path,
-                          port=port, ngl=ngl, ctx=ctx, gpu_name=gpu_name, device_index=device_index)
+                          port=port, ngl=ngl, ctx=ctx, gpu_name=gpu_name, device_index=device_index,
+                          mmproj_path=mmproj)
     except (StageError, ServerError, FetchError):
         raise
     except Exception as e:  # noqa: BLE001 - 本地模型任何意外都不应阻断 WebUI
         raise StageError("本地服务重启失败：%s" % e)
 
 
-def _ngl_for(cfg):
+def _ngl_for(cfg, *, kind="vulkan", vision=False, gpu=None):
+    if kind == "cpu":
+        return 0
     env = os.environ.get("BBM_LLM_NGL")
     if env and env.strip().isdigit():
         return int(env)
+    if vision and kind == "vulkan":
+        entry = manifest.MODEL_CATALOG[manifest.MODEL_KEY]
+        budget = entry.get("vision_full_gpu_mib")
+        free = (gpu or {}).get("free_vram_mib", 0)
+        if budget and free >= budget:
+            info("Vulkan 可用显存 %d MiB，视觉模型使用全量 GPU 卸载" % free)
+            return 99
+        return manifest.MODEL_NGL
     return (cfg.get("server", {}) or {}).get("ngl", manifest.MODEL_NGL)
 
 
@@ -169,28 +186,31 @@ def _ngl_for(cfg):
 def select_vulkan_device(server_path, mode):
     gpus = devices.enumerate_runtime_gpus(server_path)
     if mode == "auto" and gpus:
-        return gpus[0]["index"], gpus[0]["name"]
+        return gpus[0]
     if mode.startswith("gpu:"):
         index = int(mode.split(":")[1])
         for gpu in gpus:
             if gpu["index"] == index:
-                return index, gpu["name"]
+                return gpu
     raise StageError("找不到可用的所选 Vulkan 显卡，请检查驱动或用 --setup-local 重新选择。")
 
 
-def setup(root, mode, old_cfg=None):
+def setup(root, mode, old_cfg=None, *, enable_vision=False):
     os_name = devices.detect_os()
     arch = devices.detect_arch()
     kind = devices.build_kind_for(mode, os_name)
     server_path = fetch.ensure_llama_runtime(root, os_name=os_name, arch=arch, kind=kind)
     gpu_name = None
     device_index = None
+    gpu = None
     if mode != "cpu" and kind == "cpu":
         raise StageError("此平台的 GPU 构建不可用，请显式选择 CPU 或连接已有接口。")
     if kind == "vulkan":
-        device_index, gpu_name = select_vulkan_device(server_path, mode)
+        gpu = select_vulkan_device(server_path, mode)
+        device_index, gpu_name = gpu["index"], gpu["name"]
         info("使用 Vulkan GPU %d：%s" % (device_index, gpu_name))
     model_path = fetch.ensure_model(root)
+    mmproj = fetch.ensure_mmproj(root) if enable_vision else None
     info("模型：%s" % model_path)
     preferred = None
     if old_cfg:
@@ -201,12 +221,14 @@ def setup(root, mode, old_cfg=None):
     runtime.stop_managed(root)
     port = runtime.pick_port(manifest.DEFAULT_HOST, preferred or manifest.DEFAULT_PORT)
     same_model = (old_cfg or {}).get("model_key", manifest.DEFAULT_MODEL_KEY) == manifest.MODEL_KEY
-    ngl = 0 if kind == "cpu" else _ngl_for((old_cfg or {}) if same_model else {})
+    ngl = _ngl_for((old_cfg or {}) if same_model and not (old_cfg or {}).get("vision_enabled") else {},
+                   kind=kind, vision=enable_vision, gpu=gpu)
     ctx = manifest.DEFAULT_CTX
     try:
         _start_and_verify(root, mode=mode, kind=kind,
                           server_path=server_path, model_path=model_path,
-                          port=port, ngl=ngl, ctx=ctx, gpu_name=gpu_name, device_index=device_index)
+                          port=port, ngl=ngl, ctx=ctx, gpu_name=gpu_name, device_index=device_index,
+                          mmproj_path=mmproj)
     except (StageError, ServerError, FetchError):
         raise
     except Exception as e:  # noqa: BLE001
@@ -222,7 +244,7 @@ def _is_port_bind_conflict(root):
 
 
 def _start_and_verify(root, mode, kind, server_path, model_path,
-                      port, ngl, ctx, gpu_name, device_index=None):
+                      port, ngl, ctx, gpu_name, device_index=None, mmproj_path=None):
     """拉起 llama-server 并按顺序验证：HTTP 健康 → 模型可用 →（GPU）卸载/试译。
     - 端口 TOCTOU 竞态导致的绑定冲突最多自动换端口重试 MAX_START_ATTEMPTS 次（绝不无限重启）；
     - 任何异常（含 KeyboardInterrupt）均先清理我们自己拉起的进程再上抛，绝不留孤儿。"""
@@ -230,6 +252,10 @@ def _start_and_verify(root, mode, kind, server_path, model_path,
     if kind == "vulkan" and device_index is not None:
         device = "Vulkan%d" % device_index
 
+    options = {}
+    if mmproj_path:
+        ctx = max(ctx, manifest.MODEL_CATALOG[manifest.MODEL_KEY]["vision_ctx"])
+        options["mmproj_path"] = mmproj_path
     cur_port = int(port)
     max_attempts = max(1, int(getattr(runtime, "MAX_START_ATTEMPTS", 3)))
     api_base = "http://%s:%d/v1" % (manifest.DEFAULT_HOST, cur_port)
@@ -239,7 +265,7 @@ def _start_and_verify(root, mode, kind, server_path, model_path,
         fetch.emit_progress("starting", "llama-server (%s)" % manifest.MODEL_KEY)
         proc = runtime.start(root, server_path, model_path, manifest.DEFAULT_HOST, cur_port,
                              ctx=ctx, parallel=manifest.DEFAULT_PARALLEL, kind=kind,
-                             ngl=ngl, device=device)
+                             ngl=ngl, device=device, **options)
         info("llama-server 启动中（127.0.0.1:%d，首次需加载模型，稍候）..." % cur_port)
         try:
             # 进程早退立即失败（带日志尾），不盲等 180s；健康检查为真实 HTTP 直连
@@ -273,6 +299,9 @@ def _start_and_verify(root, mode, kind, server_path, model_path,
             text = runtime.test_translate(api_base)
             real_gpu, offloaded = None, None
             info("CPU 模式：不涉及 GPU 卸载。短试译通过：%s" % text[:60])
+        if mmproj_path:
+            runtime.test_translate(api_base, vision=True)
+            info("视觉试译通过")
     except BaseException:
         runtime.stop_managed(root)
         raise
@@ -284,6 +313,9 @@ def _start_and_verify(root, mode, kind, server_path, model_path,
         kind=kind, llama_tag=manifest.LLAMA_TAG,
         server_path=server_path, model_path=model_path,
         gpu_name=real_gpu, offloaded=offloaded)
+    if mmproj_path:
+        contract["vision_enabled"] = True
+        contract["runtime"]["mmproj_path"] = str(mmproj_path)
     store.save(root, contract)
     info("已保存配置 webui/local_model.json；WebUI 可用：%s（model=%s）"
          % (api_base, manifest.MODEL_ALIAS))
@@ -292,7 +324,7 @@ def _start_and_verify(root, mode, kind, server_path, model_path,
 # ---------------------------------------------------------------- 对外入口
 
 
-def stage(root, configure=False, local_mode=None, interactive=False, model_key=None):
+def stage(root, configure=False, local_mode=None, interactive=False, model_key=None, enable_vision=None):
     root = Path(root).resolve()
     mode = None
     if local_mode:
@@ -316,6 +348,13 @@ def stage(root, configure=False, local_mode=None, interactive=False, model_key=N
         else:
             info("本地模型未启用。")
         return
+    if enable_vision and mode is None:
+        saved = cfg or {}
+        saved_mode = saved.get("mode") or "auto"
+        same_vision = (saved.get("enabled") and saved.get("vision_enabled")
+                       and saved.get("model_key") == manifest.MODEL_KEY and saved_mode != "cpu")
+        if configure or not same_vision:
+            mode = saved_mode if saved_mode.startswith("gpu:") else "auto"
     if (model_key and mode is None and cfg and cfg.get("enabled") and not configure
             and cfg.get("model_key", manifest.DEFAULT_MODEL_KEY) != manifest.MODEL_KEY):
         mode = cfg.get("mode", "auto")  # 换模型：沿用原设备，按新模型重新配置
@@ -337,7 +376,13 @@ def stage(root, configure=False, local_mode=None, interactive=False, model_key=N
             return
         if not model_key:
             manifest.select_model(choose_model())
-    setup(root, mode, old_cfg=cfg)
+    if enable_vision is None:
+        enable_vision = ((cfg or {}).get("model_key") == manifest.MODEL_KEY
+                         and bool((cfg or {}).get("vision_enabled")))
+    if enable_vision:
+        setup(root, mode, old_cfg=cfg, enable_vision=True)
+    else:
+        setup(root, mode, old_cfg=cfg)
     return True
 
 
