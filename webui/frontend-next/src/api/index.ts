@@ -11,6 +11,7 @@ import type {
   DocTaskStatus,
   ExportResult,
   LanguageRow,
+  LocalModelCatalog,
   LocalModelHealth,
   LocalModelDevices,
   LocalModelSetupStatus,
@@ -78,10 +79,11 @@ export const api = {
   deleteCloudProfile: (id: string) =>
     del<CloudProfilesResponse>(`/api/cloud-profiles/${encodeURIComponent(id)}`),
   localModelHealth: () => get<LocalModelHealth>('/api/local-model/health'),
+  localModelCatalog: () => get<LocalModelCatalog>('/api/local-model/catalog'),
   localModelDevices: () => get<LocalModelDevices>('/api/local-model/devices'),
   localModelSetupStatus: () => get<LocalModelSetupStatus>('/api/local-model/setup/status'),
-  setupLocalModel: (mode: string) =>
-    post<LocalModelSetupStatus>('/api/local-model/setup', { mode }),
+  setupLocalModel: (mode: string, model_key?: string) =>
+    post<LocalModelSetupStatus>('/api/local-model/setup', model_key ? { mode, model_key } : { mode }),
   stopLocalModel: () => post<LocalModelStopResult>('/api/local-model/stop'),
   fetchModels: (api_base: string, api_key: string, api_style: '' | 'openai' | 'anthropic') =>
     post<ModelsFetchResult>('/api/models/fetch', { api_base, api_key, api_style }),

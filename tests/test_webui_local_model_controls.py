@@ -213,3 +213,52 @@ def test_setup_cannot_start_during_stop(monkeypatch):
 
     monkeypatch.setattr(runtime, "stop_managed", stop_then_try_setup)
     assert server.stop_local_model()["status"] == "external"
+
+
+def test_catalog_endpoint_lists_models_and_cache_status(local_model_env):
+    from webui.local_llm import manifest, store
+
+    models_dir = store.cache_dir(local_model_env) / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    # 模拟仅缓存了一个尺寸匹配的文件
+    gemma = manifest.MODEL_CATALOG["translategemma-4b"]
+    p = models_dir / gemma["file"]
+    with p.open("wb") as f:
+        f.truncate(gemma["bytes"])
+
+    result = server.local_model_catalog()
+    assert result["default"] == manifest.DEFAULT_MODEL_KEY
+    by_key = {m["key"]: m for m in result["models"]}
+    assert set(by_key) == {"hymt2-1.8b", "translategemma-4b", "hunyuan-mt-7b"}
+    assert by_key["translategemma-4b"]["cached"] is True
+    assert by_key["hymt2-1.8b"]["cached"] is False
+    assert by_key["hunyuan-mt-7b"]["cached"] is False
+
+
+def test_setup_accepts_and_forwards_model_key(local_model_env, monkeypatch):
+    import webui.local_llm as local_llm
+
+    tasks = BackgroundTasks()
+    res = asyncio.run(server.setup_local_model(
+        server.LocalModelSetupPayload(mode="auto", model_key="translategemma-4b"), tasks))
+    assert res["state"] == "running"
+    assert res["model_key"] == "translategemma-4b"
+    assert tasks.tasks[0].args == ("auto", "translategemma-4b")
+
+    calls = []
+    monkeypatch.setattr(local_llm, "stage", lambda *a, **kw: calls.append((a, kw)) or True)
+    monkeypatch.setattr(local_llm.runtime, "running_healthy", lambda _root: "http://127.0.0.1:8724/v1")
+    server._run_local_model_setup("auto", "translategemma-4b")
+    assert calls == [((local_model_env,), {
+        "configure": True, "local_mode": "auto", "interactive": False,
+        "model_key": "translategemma-4b",
+    })]
+
+
+def test_setup_rejects_unknown_model_key():
+    tasks = BackgroundTasks()
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(server.setup_local_model(
+            server.LocalModelSetupPayload(mode="auto", model_key="nonexistent-model"), tasks))
+    assert exc.value.status_code == 400
+    assert tasks.tasks == []

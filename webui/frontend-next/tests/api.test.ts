@@ -141,17 +141,24 @@ describe('model settings API', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     await api.localModelDevices()
+    await api.localModelCatalog()
     await api.localModelSetupStatus()
     await api.setupLocalModel('gpu:1')
+    await api.setupLocalModel('auto', 'translategemma-4b')
     await api.stopLocalModel()
 
     expect(fetchMock.mock.calls.map(([url, init]) => [url, (init as RequestInit | undefined)?.method ?? 'GET'])).toEqual([
       ['/api/local-model/devices', 'GET'],
+      ['/api/local-model/catalog', 'GET'],
       ['/api/local-model/setup/status', 'GET'],
+      ['/api/local-model/setup', 'POST'],
       ['/api/local-model/setup', 'POST'],
       ['/api/local-model/stop', 'POST'],
     ])
-    expect(JSON.parse(fetchMock.mock.calls[2]![1]!.body as string)).toEqual({ mode: 'gpu:1' })
+    expect(JSON.parse(fetchMock.mock.calls[3]![1]!.body as string)).toEqual({ mode: 'gpu:1' })
+    expect(JSON.parse(fetchMock.mock.calls[4]![1]!.body as string)).toEqual({
+      mode: 'auto', model_key: 'translategemma-4b',
+    })
   })
 
   it('manages saved cloud profiles through dedicated endpoints', async () => {
