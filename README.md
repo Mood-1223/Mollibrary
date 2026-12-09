@@ -98,7 +98,7 @@ Missing Python on Debian/Ubuntu: `sudo apt install python3.12 python3.12-venv`; 
 
 ### What the launcher does (bootstrap.py)
 
-On first run it automatically: finds a Python 3.10–3.12 → creates a project-local `.venv` → installs `requirements.txt` and `webui/requirements-webui.txt` (~2–5 min) → pre-checks the port → starts the service. Later runs start instantly (installation is skipped while dependencies are unchanged). The frontend is pre-built in `webui/frontend/dist`; no Node.js needed.
+On first run it automatically: finds a Python 3.10–3.12 → creates a project-local `.venv` → installs `requirements.txt` and `webui/requirements-webui.txt` (~2–5 min) → pre-checks the port → starts the service. Later runs start instantly (installation is skipped while dependencies are unchanged). The frontends are pre-built — UI 2.0 in `webui/frontend-next/dist` (served at `/next/`) and the previous interface in `webui/frontend/dist` (`/legacy/`); no Node.js needed.
 
 Launcher flags and environment variables:
 
@@ -357,7 +357,7 @@ To host the WebUI on a remote server and reach it from your other devices, prefe
 Issues and PRs are welcome:
 
 - Frontend: `cd webui/frontend && npm install && npm run dev` (proxies `/api` to 127.0.0.1:8723); builds output to `frontend/dist` (committed to git and served by the backend), so run `npm run build` after changes
-- UI 2.0: `cd webui/frontend-next && npm install && npm run dev`; the `/next/` dev page proxies `/api` to 127.0.0.1:8723. `npm run build` writes `frontend-next/dist`, served by the backend at `/next/`; the root path `/` redirects to `/next/` by default and the previous interface stays at `/legacy/`. Run `npm test`, `npm run typecheck`, and `npm run typecheck:e2e`; `npm run test:e2e` builds and runs local Chrome flows for synthetic EPUB upload/detail/layout export, text-PDF upload/analysis/correction/rebuild/download, and scanned-PDF review with local RapidOCR weights when installed. Test data is isolated under `/tmp`; it makes no translation-model API calls.
+- UI 2.0: `cd webui/frontend-next && npm install && npm run dev`; the `/next/` dev page proxies `/api` to 127.0.0.1:8723. `npm run build` writes `frontend-next/dist` (committed to git and served by the backend at `/next/`); the root path `/` redirects to `/next/` by default and the previous interface stays at `/legacy/`. Run `npm test`, `npm run typecheck`, and `npm run typecheck:e2e`; `npm run test:e2e` builds and runs local Chrome flows for synthetic EPUB upload/detail/layout export, text-PDF upload/analysis/correction/rebuild/download, and scanned-PDF review with local RapidOCR weights when installed. Test data is isolated under `/tmp`; it makes no translation-model API calls.
 - Python: install deps into the launcher-maintained `.venv` and run the tests from section 11
 - Keep changes focused and include reproduction steps; the document subsystem's design specs live in [document_processing/DESIGN.md](./document_processing/DESIGN.md) and [document_processing/CONTRACT.md](./document_processing/CONTRACT.md)
 
