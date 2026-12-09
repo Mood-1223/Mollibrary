@@ -681,6 +681,7 @@ const en = {
     pdfMissing: "Install the PDF components with the startup wizard (--setup) to analyze or translate PDFs.",
     visionChecking: "Checking the local vision model…",
     visionReady: "Vision ready · {model}",
+    refresh: "Refresh",
     visionUnavailable: "Activate an Index-Translate model with vision in Model Center before starting.",
     visionCheckFailed: "Could not check the vision model.",
     visionTrial: "Try the first 5 pages",

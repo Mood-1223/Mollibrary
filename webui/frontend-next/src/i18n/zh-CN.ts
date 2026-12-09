@@ -681,6 +681,7 @@ const zhCN = {
     pdfMissing: "请用启动向导（--setup）补装 PDF 组件，再分析或翻译 PDF。",
     visionChecking: "正在检查本地视觉模型…",
     visionReady: "视觉直译已就绪 · {model}",
+    refresh: "刷新",
     visionUnavailable: "请在模型中心启动 Index-Translate，并启用视觉组件。",
     visionCheckFailed: "无法检查视觉模型状态。",
     visionTrial: "试译前 5 页",
