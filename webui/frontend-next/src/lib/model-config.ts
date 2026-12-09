@@ -16,7 +16,7 @@ export interface ModelSettingsForm {
   clearSavedKey: boolean
   apiStyle: ApiStyle
   temperature: number
-  profile: 'standard' | 'hymt_fast' | 'hymt_literary'
+  profile: 'standard' | 'inst_trans' | 'hymt_fast' | 'hymt_literary'
   segmentChars: number
   singleSentence: boolean
   glossary: boolean
@@ -69,7 +69,7 @@ export function buildVerificationPayload(
     api_base: form.modelSource === 'cloud' ? form.apiBase.trim() : '',
     model_name: form.modelSource === 'cloud' ? form.modelName.trim() : '',
     api_style: form.modelSource === 'cloud' ? effectiveApiStyle(form.apiStyle, form.apiBase) : '',
-    translation_profile: form.modelSource === 'local' ? form.profile : 'standard',
+    translation_profile: form.modelSource === 'local' || form.profile === 'inst_trans' ? form.profile : 'standard',
     language: 'zh-hans',
     source_language: 'auto',
   }

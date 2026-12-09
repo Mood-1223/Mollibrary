@@ -127,7 +127,9 @@ function readConfig(value: AppConfig): void {
   form.modelName = value.cloud?.model_name || ''
   form.apiStyle = (value.cloud?.api_style || 'auto') as ApiStyle
   form.temperature = value.temperature ?? 1
-  form.profile = value.translation_profile === 'hymt_fast' || value.translation_profile === 'hymt_literary'
+  form.profile = value.translation_profile === 'inst_trans'
+    || value.translation_profile === 'hymt_fast'
+    || value.translation_profile === 'hymt_literary'
     ? value.translation_profile
     : 'standard'
   form.segmentChars = Math.max(0, Math.min(5000, Math.trunc(value.max_segment_chars ?? 320)))
@@ -190,7 +192,7 @@ function setSegmentChoice(choice: typeof segmentChoice.value): void {
 
 watch(() => form.modelSource, (source) => {
   verification.value = null
-  if (source === 'cloud' && form.profile !== 'standard') form.profile = 'standard'
+  if (source === 'cloud' && form.profile !== 'standard' && form.profile !== 'inst_trans') form.profile = 'standard'
   if (source === 'local') {
     if (!localDevices.value) void refreshLocalDevices()
     if (!localCatalog.value) void refreshLocalCatalog()
@@ -662,6 +664,7 @@ onMounted(load)
               <span>{{ t('models.profile') }}</span>
               <select v-model="form.profile" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm" :disabled="loading || busy">
                 <option value="standard">{{ t('models.profileStandard') }}</option>
+                <option value="inst_trans">{{ t('models.profileInstTrans') }}</option>
                 <option v-if="form.modelSource === 'local'" value="hymt_fast">{{ t('models.profileFast') }}</option>
                 <option v-if="form.modelSource === 'local'" value="hymt_literary">{{ t('models.profileLiterary') }}</option>
               </select>

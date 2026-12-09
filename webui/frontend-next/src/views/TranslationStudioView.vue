@@ -21,7 +21,7 @@ import { formatSize, formatTimestamp } from '../utils/format'
 type ResumeChoice = 'auto' | 'force' | 'fresh'
 type SegmentChoice = '160' | '320' | '640' | 'custom' | 'off' | 'sentence'
 type OrderChoice = 'original_first' | 'translation_first' | 'single'
-type ProfileChoice = 'standard' | 'hymt_fast' | 'hymt_literary'
+type ProfileChoice = 'standard' | 'inst_trans' | 'hymt_fast' | 'hymt_literary'
 
 const route = useRoute()
 const { t } = useI18n()
@@ -148,7 +148,7 @@ function applyConfig(value: AppConfig): void {
   form.language = value.language || 'zh-hans'
   form.source_language = value.source_language || 'auto'
   if (value.temperature != null) form.temperature = value.temperature
-  if (value.translation_profile && ['standard', 'hymt_fast', 'hymt_literary'].includes(value.translation_profile)) {
+  if (value.translation_profile && ['standard', 'inst_trans', 'hymt_fast', 'hymt_literary'].includes(value.translation_profile)) {
     form.translation_profile = value.translation_profile as ProfileChoice
   }
   form.max_segment_chars = value.max_segment_chars ?? 320
@@ -334,7 +334,9 @@ watch(() => form.model_source, (source) => {
     void loadLocalCatalog()
     void refreshLocalSetupStatus()
   }
-  if (source === 'cloud' && form.translation_profile !== 'standard') form.translation_profile = 'standard'
+  if (source === 'cloud' && form.translation_profile !== 'standard' && form.translation_profile !== 'inst_trans') {
+    form.translation_profile = 'standard'
+  }
 })
 
 onUnmounted(stopLocalSetupPolling)
@@ -536,10 +538,12 @@ function statusTime(value: number | null | undefined): string {
                 <span>{{ t('studio.profile') }}</span>
                 <select v-model="form.translation_profile" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm">
                   <option value="standard">{{ t('studio.profileStandard') }}</option>
+                  <option value="inst_trans">{{ t('studio.profileInstTrans') }}</option>
                   <option v-if="form.model_source === 'local'" value="hymt_fast">{{ t('studio.profileFast') }}</option>
                   <option v-if="form.model_source === 'local'" value="hymt_literary">{{ t('studio.profileLiterary') }}</option>
                 </select>
-                <span v-if="form.model_source === 'local'" class="block text-xs font-normal text-ink-soft">{{ t('studio.localProfilesHint') }}</span>
+                <span v-if="form.translation_profile === 'inst_trans'" class="block text-xs font-normal text-ink-soft">{{ t('studio.instTransHint') }}</span>
+                <span v-else-if="form.model_source === 'local'" class="block text-xs font-normal text-ink-soft">{{ t('studio.localProfilesHint') }}</span>
               </label>
               <label class="block space-y-1.5 text-sm font-medium text-ink">
                 <span>{{ t('studio.order') }}</span>

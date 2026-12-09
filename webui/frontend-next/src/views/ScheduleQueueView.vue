@@ -182,7 +182,7 @@ async function saveWindow(): Promise<void> {
 function taskPayloadForBook(book: string) {
   const defaults = config.value
   if (!defaults) throw new Error(t('schedule.settingsUnavailable'))
-  const profile: TranslationProfile = ['standard', 'hymt_fast', 'hymt_literary'].includes(defaults.translation_profile || '')
+  const profile: TranslationProfile = ['standard', 'inst_trans', 'hymt_fast', 'hymt_literary'].includes(defaults.translation_profile || '')
     ? defaults.translation_profile as TranslationProfile
     : 'standard'
   const payload = buildTranslatePayload({
@@ -191,7 +191,7 @@ function taskPayloadForBook(book: string) {
     sourceLanguage: newTask.sourceLanguage,
     language: newTask.language,
     temperature: defaults.temperature ?? 1,
-    profile: newTask.modelSource === 'local' ? profile : 'standard',
+    profile: newTask.modelSource === 'local' || profile === 'inst_trans' ? profile : 'standard',
     segmentChars: defaults.max_segment_chars ?? 320,
     singleSentence: !!defaults.single_sentence,
     order: defaults.single_translate ? 'single' : defaults.translation_first ? 'translation_first' : 'original_first',

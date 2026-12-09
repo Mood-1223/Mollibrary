@@ -27,6 +27,7 @@ jobs:
       - name: Run core backend tests
         run: |
           pytest -q \
+            tests/test_inst_trans_prompt.py \
             tests/test_webui_local_model_controls.py \
             tests/test_epub_bilingual_layout.py \
             tests/test_network_policy.py \
