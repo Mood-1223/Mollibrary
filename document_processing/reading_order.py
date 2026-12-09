@@ -545,10 +545,14 @@ if __name__ == "__main__":
                                 lang_hint=models.guess_lang(text))
 
     say("# reading_order.py self-test")
-    say(f"# CJK 断行: {join_lines('雾从河面上升起来，像一匹缓慢展开的\n灰布，把对岸的灯火裹进去。\n第二段。', 'zh')!r}")
-    say(f"# Latin 断行: {join_lines('The quick brown fox\njumps over the lazy dog.', 'en')!r}")
-    say(f"# 连字符: {join_lines('hypo-\nthesis is stated', 'en')!r}")
-    say(f"# 空行分段: {join_lines('第一段。\n\n第二段。', 'zh')!r}")
+    _r1 = join_lines('雾从河面上升起来，像一匹缓慢展开的\n灰布，把对岸的灯火裹进去。\n第二段。', 'zh')
+    say(f"# CJK 断行: {_r1!r}")
+    _r2 = join_lines('The quick brown fox\njumps over the lazy dog.', 'en')
+    say(f"# Latin 断行: {_r2!r}")
+    _r3 = join_lines('hypo-\nthesis is stated', 'en')
+    say(f"# 连字符: {_r3!r}")
+    _r4 = join_lines('第一段。\n\n第二段。', 'zh')
+    say(f"# 空行分段: {_r4!r}")
 
     single = [mk(i, 40 + i * 30, 60 + i * 30, f"第{i}段正文内容") for i in range(5)]
     lay1 = layout_analyzer.detect_columns(single, 500.0)
