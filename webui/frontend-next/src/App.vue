@@ -5,7 +5,9 @@ import AppShell from './components/AppShell.vue'
 <template>
   <AppShell>
     <RouterView v-slot="{ Component, route }">
-      <component :is="Component" :key="route.name === 'document-review' ? route.path : route.name" />
+      <Transition name="page-fade" mode="out-in">
+        <component :is="Component" :key="route.name === 'document-review' ? route.path : route.name" />
+      </Transition>
     </RouterView>
   </AppShell>
 </template>

@@ -111,11 +111,11 @@ watch(
 
     <!-- 桌面侧栏 -->
     <aside
-      class="sticky top-0 hidden h-dvh shrink-0 flex-col border-r border-line/75 bg-panel/82 backdrop-blur-md transition-[width] duration-150 lg:flex"
-      :class="sidebarCollapsed ? 'w-16' : 'w-56'"
+      class="sticky top-0 hidden h-dvh shrink-0 flex-col border-r border-line/70 bg-panel/72 backdrop-blur-xl transition-[width,background-color] duration-200 lg:flex"
+      :class="sidebarCollapsed ? 'w-16' : 'w-58'"
     >
       <div class="flex items-center gap-2.5 px-4 py-4" :class="sidebarCollapsed ? 'justify-center px-2' : ''">
-        <span class="acg-breathe flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-pine to-pine-soft text-paper shadow-xs">
+        <span class="acg-breathe flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-pine via-pine to-pine-soft text-paper shadow-sm ring-1 ring-white/25">
           <BookOpen class="h-4 w-4" aria-hidden="true" />
         </span>
         <div v-if="!sidebarCollapsed" class="min-w-0">
@@ -135,7 +135,7 @@ watch(
             class="flex items-center rounded-lg py-2 text-sm font-medium transition-all"
             :class="[
               isNavActive(item.name)
-                ? 'bg-gradient-to-r from-accent-soft to-accent-soft/45 text-pine shadow-[inset_2px_0_0_0_var(--pine)]'
+                ? 'bg-gradient-to-r from-accent-soft via-accent-soft/85 to-accent-soft/35 text-pine shadow-[inset_3px_0_0_0_var(--pine),0_1px_8px_-4px_color-mix(in_srgb,var(--pine)_35%,transparent)]'
                 : 'text-ink-soft hover:bg-panel-soft/75 hover:text-ink',
               sidebarCollapsed ? 'justify-center px-2' : (item.secondary ? 'gap-2.5 pl-6 pr-3 text-[13px]' : 'gap-2.5 px-3'),
             ]"
@@ -195,7 +195,7 @@ watch(
 
     <div class="flex min-w-0 flex-1 flex-col">
       <header
-        class="relative sticky top-0 z-40 flex flex-wrap items-center gap-2 border-b border-line/75 bg-panel/80 px-4 py-2.5 backdrop-blur-md"
+        class="relative sticky top-0 z-40 flex flex-wrap items-center gap-2 border-b border-line/70 bg-panel/72 px-4 py-2.5 backdrop-blur-xl transition-colors duration-300"
       >
         <Button
           variant="ghost"
@@ -232,17 +232,19 @@ watch(
           </RouterLink>
         </div>
         <Button
-          variant="ghost"
+          variant="outline"
           size="sm"
+          class="rounded-full px-3"
+          :class="ui.effect === 'acg' ? 'border-pine/45 bg-accent-soft/80 text-pine shadow-xs' : ''"
           :aria-label="t('shell.effectToggle', { mode: effectLabel })"
           :title="t('shell.effectToggle', { mode: effectLabel })"
           @click="ui.cycleEffect()"
         >
-          <Snowflake v-if="ui.effect === 'snow'" class="size-4 text-pine" />
-          <Flower2 v-else-if="ui.effect === 'acg'" class="size-4 text-rose-400 dark:text-rose-300" />
-          <CircleOff v-else-if="ui.effect === 'off'" class="size-4 text-ink-soft" />
-          <Sparkles v-else class="size-4 text-pine" />
-          <span class="hidden md:inline text-xs">{{ effectLabel }}</span>
+          <Snowflake v-if="ui.effect === 'snow'" class="size-3.5 text-pine" />
+          <Flower2 v-else-if="ui.effect === 'acg'" class="size-3.5 text-pine" />
+          <CircleOff v-else-if="ui.effect === 'off'" class="size-3.5 text-ink-soft" />
+          <Sparkles v-else class="size-3.5 text-pine" />
+          <span class="hidden md:inline text-xs font-medium">{{ effectLabel }}</span>
         </Button>
         <Button
           variant="ghost"
