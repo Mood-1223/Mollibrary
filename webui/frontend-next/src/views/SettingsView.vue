@@ -2,7 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
-import { CircleOff, Download, ExternalLink, Flower2, FolderOpen, Languages, Moon, RefreshCw, Snowflake, Sparkles, Sun, Trash2, Upload } from 'lucide-vue-next'
+import { CircleOff, Download, ExternalLink, FolderOpen, Languages, Moon, RefreshCw, Sparkles, Sun, Trash2, Upload } from 'lucide-vue-next'
 import WorkspaceTabs from '../components/WorkspaceTabs.vue'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -250,9 +250,7 @@ onMounted(() => { void refresh() })
           </div>
           <div class="flex flex-wrap items-center gap-2 border-t border-line/60 pt-3">
             <span class="text-xs font-medium text-ink-soft">{{ t('settings.effectLabel') }}:</span>
-            <Button size="sm" :variant="ui.effect === 'antigravity' ? 'default' : 'outline'" @click="ui.setEffect('antigravity')"><Sparkles class="mr-1.5 h-3.5 w-3.5" />{{ t('shell.effectAntigravity') }}</Button>
-            <Button size="sm" :variant="ui.effect === 'snow' ? 'default' : 'outline'" @click="ui.setEffect('snow')"><Snowflake class="mr-1.5 h-3.5 w-3.5" />{{ t('shell.effectSnow') }}</Button>
-            <Button size="sm" :variant="ui.effect === 'acg' ? 'default' : 'outline'" @click="ui.setEffect('acg')"><Flower2 class="mr-1.5 h-3.5 w-3.5" />{{ t('shell.effectAcg') }}</Button>
+            <Button size="sm" :variant="ui.effect === 'on' ? 'default' : 'outline'" @click="ui.setEffect('on')"><Sparkles class="mr-1.5 h-3.5 w-3.5" />{{ t('shell.effectOn') }}</Button>
             <Button size="sm" :variant="ui.effect === 'off' ? 'default' : 'outline'" @click="ui.setEffect('off')"><CircleOff class="mr-1.5 h-3.5 w-3.5" />{{ t('shell.effectOff') }}</Button>
           </div>
         </CardContent>

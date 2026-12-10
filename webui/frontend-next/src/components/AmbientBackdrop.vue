@@ -2,7 +2,7 @@
 import { onMounted, onUnmounted, ref, watch } from 'vue'
 import { useUiStore } from '../stores/ui'
 
-interface Particle {
+interface StudyBubble {
   x: number
   y: number
   r: number
@@ -11,22 +11,21 @@ interface Particle {
   alpha: number
   phase: number
   tint: string
+  rimTint: string
 }
 
-interface SakuraPetal {
+interface CrispSnow {
   x: number
   y: number
-  size: number
+  r: number
   vx: number
   vy: number
+  alpha: number
+  phase: number
   angle: number
   spin: number
-  flutter: number
-  flutterSpeed: number
-  phase: number
-  alpha: number
+  crystal: boolean
   tint: string
-  tipTint: string
 }
 
 const ui = useUiStore()
@@ -34,92 +33,85 @@ const canvasRef = ref<HTMLCanvasElement | null>(null)
 
 let rafId: number | null = null
 let lastFrameTime = 0
-let particles: Particle[] = []
-let petals: SakuraPetal[] = []
+let bubbles: StudyBubble[] = []
+let flakes: CrispSnow[] = []
 let width = 0
 let height = 0
+let pointerX = -9999
+let pointerY = -9999
 let reducedMotion = false
 
 function pickFrom<T>(items: readonly T[]): T {
   return items[Math.floor(Math.random() * items.length)]!
 }
 
-function pickTint(mode: 'antigravity' | 'snow', dark: boolean): string {
-  if (mode === 'snow') {
-    return dark ? '235, 245, 248' : '110, 146, 142'
-  }
-  const lightPalette = ['62, 98, 75', '88, 146, 140', '174, 142, 82']
-  const darkPalette = ['232, 234, 242', '176, 196, 224', '196, 198, 212']
-  return pickFrom(dark ? darkPalette : lightPalette)
-}
-
-function createParticle(randomY: boolean): Particle {
-  const mode = ui.effect === 'snow' ? 'snow' : 'antigravity'
-  const dark = ui.theme === 'dark'
-  const depth = 0.4 + Math.random() * 0.85
-  const r = mode === 'snow' ? 1.1 + depth * 2.1 : 1.0 + depth * 1.9
-  const speed = mode === 'snow' ? 0.25 + depth * 0.52 : -(0.22 + depth * 0.46)
+// 白天模式：沿用反重力星尘的墨绿/青绿/暖金书房色系，呈现清透上升泡沫粒子
+function createBubble(randomY: boolean): StudyBubble {
+  const palettes: readonly (readonly [string, string])[] = [
+    ['62, 98, 75', '112, 162, 134'],
+    ['88, 146, 140', '134, 192, 186'],
+    ['174, 142, 82', '214, 186, 128'],
+    ['74, 126, 108', '156, 182, 136'],
+  ]
+  const [tint, rimTint] = pickFrom(palettes)
+  const depth = 0.35 + Math.random() * 0.95
+  const r = 3.8 + depth * 10.5
   return {
     x: Math.random() * (width || 1280),
-    y: randomY ? Math.random() * (height || 800) : (mode === 'snow' ? -12 : (height || 800) + 12),
+    y: randomY ? Math.random() * (height || 800) : (height || 800) + r * 2.4,
     r,
-    vx: (Math.random() - 0.5) * 0.22,
-    vy: speed,
-    alpha: (dark ? 0.22 : 0.20) + depth * (dark ? 0.30 : 0.22),
+    vx: (Math.random() - 0.5) * 0.24,
+    vy: -(0.28 + depth * 0.48),
+    alpha: 0.32 + depth * 0.26,
     phase: Math.random() * Math.PI * 2,
-    tint: pickTint(mode, dark),
+    tint,
+    rimTint,
   }
 }
 
-function createPetal(randomY: boolean): SakuraPetal {
-  const dark = ui.theme === 'dark'
-  const lightPalettes: readonly (readonly [string, string])[] = [
-    ['248, 146, 182', '255, 218, 230'],
-    ['252, 176, 202', '255, 236, 242'],
-    ['242, 132, 174', '255, 206, 224'],
-  ]
-  const darkPalettes: readonly (readonly [string, string])[] = [
-    ['250, 158, 198', '255, 224, 240'],
-    ['236, 142, 190', '248, 208, 234'],
-    ['255, 192, 220', '255, 236, 246'],
-  ]
-  const [tint, tipTint] = pickFrom(dark ? darkPalettes : lightPalettes)
-  const depth = 0.45 + Math.random() * 0.8
-  const size = 6 + depth * 5.5
+// 黑夜模式（纯黑底色）：高密度、更清晰的书房轻雪（清晰实心雪粒 + 少量精致六角雪晶）
+function createSnow(randomY: boolean): CrispSnow {
+  const palettes = ['248, 252, 255', '224, 238, 255', '255, 255, 255'] as const
+  const crystal = Math.random() < 0.18
+  const depth = 0.4 + Math.random() * 0.9
+  const r = crystal ? 4.0 + Math.random() * 3.2 : 1.15 + depth * 2.15
   return {
     x: Math.random() * (width || 1280),
-    y: randomY ? Math.random() * (height || 800) : -size * 2,
-    size,
-    vx: 0.16 + Math.random() * 0.3,
-    vy: 0.38 + depth * 0.48,
-    angle: Math.random() * Math.PI * 2,
-    spin: (Math.random() - 0.5) * 0.024,
-    flutter: Math.random() * Math.PI * 2,
-    flutterSpeed: 0.02 + Math.random() * 0.025,
+    y: randomY ? Math.random() * (height || 800) : -r * 2.5,
+    r,
+    vx: (Math.random() - 0.5) * 0.32,
+    vy: (crystal ? 0.42 : 0.34) + depth * 0.72,
+    alpha: crystal ? 0.56 + Math.random() * 0.32 : 0.48 + depth * 0.42,
     phase: Math.random() * Math.PI * 2,
-    alpha: (dark ? 0.34 : 0.44) + depth * 0.22,
-    tint,
-    tipTint,
+    angle: Math.random() * Math.PI * 2,
+    spin: (Math.random() - 0.5) * 0.02,
+    crystal,
+    tint: pickFrom(palettes),
   }
 }
 
-function targetCount(): number {
+function targetBubbleCount(): number {
   if (width <= 0) return 0
-  if (ui.effect === 'acg') return width < 768 ? 14 : 26
-  return width < 768 ? 20 : 40
+  return width < 768 ? 28 : 58
+}
+
+function targetSnowCount(): number {
+  if (width <= 0) return 0
+  return width < 768 ? 54 : 112
 }
 
 function syncPools(): void {
-  const want = targetCount()
-  if (ui.effect === 'acg') {
-    while (petals.length < want) petals.push(createPetal(true))
-    if (petals.length > want) petals.length = want
-    particles = []
+  if (ui.theme === 'dark') {
+    const want = targetSnowCount()
+    while (flakes.length < want) flakes.push(createSnow(true))
+    if (flakes.length > want) flakes.length = want
+    bubbles = []
     return
   }
-  while (particles.length < want) particles.push(createParticle(true))
-  if (particles.length > want) particles.length = want
-  petals = []
+  const want = targetBubbleCount()
+  while (bubbles.length < want) bubbles.push(createBubble(true))
+  if (bubbles.length > want) bubbles.length = want
+  flakes = []
 }
 
 function resizeCanvas(): void {
@@ -138,14 +130,13 @@ function resizeCanvas(): void {
 }
 
 function resetParticles(): void {
-  const want = targetCount()
-  if (ui.effect === 'acg') {
-    petals = Array.from({ length: want }, () => createPetal(true))
-    particles = []
+  if (ui.theme === 'dark') {
+    flakes = Array.from({ length: targetSnowCount() }, () => createSnow(true))
+    bubbles = []
     return
   }
-  petals = []
-  particles = Array.from({ length: want }, () => createParticle(true))
+  bubbles = Array.from({ length: targetBubbleCount() }, () => createBubble(true))
+  flakes = []
 }
 
 function stopLoop(): void {
@@ -158,33 +149,93 @@ function stopLoop(): void {
 
 function clearCanvas(): void {
   const canvas = canvasRef.value
-  if (!canvas) return
-  const ctx = canvas.getContext('2d')
+  const ctx = canvas?.getContext('2d')
   if (ctx) ctx.clearRect(0, 0, width, height)
 }
 
-function drawPetal(ctx: CanvasRenderingContext2D, p: SakuraPetal): void {
-  const s = p.size
-  const tilt = 0.34 + 0.66 * Math.abs(Math.cos(p.flutter))
+function drawBubble(ctx: CanvasRenderingContext2D, b: StudyBubble, t: number): void {
+  const pulse = 0.94 + 0.06 * Math.sin(t * 1.4 + b.phase)
+  const r = b.r * pulse
+
   ctx.save()
-  ctx.translate(p.x, p.y)
-  ctx.rotate(p.angle)
-  ctx.scale(1, tilt)
+  const fill = ctx.createRadialGradient(b.x - r * 0.3, b.y - r * 0.3, r * 0.08, b.x, b.y, r)
+  fill.addColorStop(0, `rgba(255, 255, 255, ${Math.min(0.62, b.alpha * 0.9)})`)
+  fill.addColorStop(0.58, `rgba(${b.tint}, ${b.alpha * 0.14})`)
+  fill.addColorStop(1, `rgba(${b.rimTint}, ${b.alpha * 0.40})`)
 
   ctx.beginPath()
-  ctx.moveTo(0, -s * 0.62)
-  ctx.bezierCurveTo(s * 0.34, -s * 1.04, s * 0.94, -s * 0.44, s * 0.7, s * 0.34)
-  ctx.bezierCurveTo(s * 0.46, s * 0.82, s * 0.14, s * 0.96, 0, s * 0.98)
-  ctx.bezierCurveTo(-s * 0.14, s * 0.96, -s * 0.46, s * 0.82, -s * 0.7, s * 0.34)
-  ctx.bezierCurveTo(-s * 0.94, -s * 0.44, -s * 0.34, -s * 1.04, 0, -s * 0.62)
-  ctx.closePath()
+  ctx.arc(b.x, b.y, r, 0, Math.PI * 2)
+  ctx.fillStyle = fill
+  ctx.fill()
 
-  const grad = ctx.createLinearGradient(0, -s, 0, s)
-  grad.addColorStop(0, `rgba(${p.tipTint}, ${p.alpha})`)
-  grad.addColorStop(1, `rgba(${p.tint}, ${p.alpha})`)
-  ctx.fillStyle = grad
+  ctx.lineWidth = r > 9 ? 1.35 : 1.05
+  ctx.strokeStyle = `rgba(${b.tint}, ${Math.min(0.88, b.alpha * 0.95)})`
+  ctx.stroke()
+
+  // 内壁月牙反光弧
+  if (r > 6) {
+    ctx.beginPath()
+    ctx.arc(b.x, b.y, r * 0.78, Math.PI * 1.12, Math.PI * 1.54)
+    ctx.lineWidth = 1.25
+    ctx.strokeStyle = `rgba(255, 255, 255, ${Math.min(0.75, b.alpha * 1.15)})`
+    ctx.stroke()
+  }
+
+  // 顶部清透高光点
+  ctx.beginPath()
+  ctx.arc(b.x - r * 0.33, b.y - r * 0.33, Math.max(1.1, r * 0.2), 0, Math.PI * 2)
+  ctx.fillStyle = `rgba(255, 255, 255, ${Math.min(0.95, b.alpha * 1.5)})`
   ctx.fill()
   ctx.restore()
+}
+
+function drawSnowCrystal(ctx: CanvasRenderingContext2D, f: CrispSnow): void {
+  ctx.save()
+  ctx.translate(f.x, f.y)
+  ctx.rotate(f.angle)
+  ctx.strokeStyle = `rgba(${f.tint}, ${f.alpha})`
+  ctx.lineWidth = 1.15
+  ctx.lineCap = 'round'
+
+  const r = f.r
+  for (let i = 0; i < 6; i += 1) {
+    ctx.rotate(Math.PI / 3)
+    ctx.beginPath()
+    ctx.moveTo(0, 0)
+    ctx.lineTo(0, -r)
+    // 细枝晶杈
+    ctx.moveTo(0, -r * 0.56)
+    ctx.lineTo(r * 0.26, -r * 0.76)
+    ctx.moveTo(0, -r * 0.56)
+    ctx.lineTo(-r * 0.26, -r * 0.76)
+    ctx.stroke()
+  }
+
+  ctx.beginPath()
+  ctx.arc(0, 0, 1.2, 0, Math.PI * 2)
+  ctx.fillStyle = `rgba(255, 255, 255, ${Math.min(0.95, f.alpha * 1.15)})`
+  ctx.fill()
+  ctx.restore()
+}
+
+function drawSnowFlake(ctx: CanvasRenderingContext2D, f: CrispSnow): void {
+  if (f.crystal) {
+    drawSnowCrystal(ctx, f)
+    return
+  }
+  // 紧致微晕 + 明亮清晰实心雪点，保证纯黑背景下锐利透亮
+  const halo = ctx.createRadialGradient(f.x, f.y, 0, f.x, f.y, f.r * 1.9)
+  halo.addColorStop(0, `rgba(${f.tint}, ${f.alpha * 0.55})`)
+  halo.addColorStop(1, `rgba(${f.tint}, 0)`)
+  ctx.fillStyle = halo
+  ctx.beginPath()
+  ctx.arc(f.x, f.y, f.r * 1.9, 0, Math.PI * 2)
+  ctx.fill()
+
+  ctx.fillStyle = `rgba(${f.tint}, ${Math.min(0.96, f.alpha * 1.05)})`
+  ctx.beginPath()
+  ctx.arc(f.x, f.y, f.r * 0.72, 0, Math.PI * 2)
+  ctx.fill()
 }
 
 function step(now: number): void {
@@ -203,59 +254,65 @@ function step(now: number): void {
   const dt = lastFrameTime > 0 ? Math.min(0.05, Math.max(0.001, (now - lastFrameTime) * 0.001)) : 1 / 60
   lastFrameTime = now
   const scale = dt * 60
-
-  ctx.clearRect(0, 0, width, height)
-  const mode = ui.effect
   const t = now * 0.001
 
-  // 背景只保留单一粒子：acg 为单一樱花飘落，snow 为轻雪，antigravity 为星尘
-  if (mode === 'acg') {
-    for (let i = 0; i < petals.length; i += 1) {
-      const p = petals[i]!
-      p.x += (p.vx + Math.sin(t * 0.85 + p.phase) * 0.42) * scale
-      p.y += p.vy * scale
-      p.angle += p.spin * scale
-      p.flutter += p.flutterSpeed * scale
+  ctx.clearRect(0, 0, width, height)
 
-      if (p.x > width + p.size * 2) p.x = -p.size * 2
-      else if (p.x < -p.size * 2) p.x = width + p.size * 2
-      if (p.y > height + p.size * 2) {
-        petals[i] = createPetal(false)
+  if (ui.theme === 'dark') {
+    for (let i = 0; i < flakes.length; i += 1) {
+      const f = flakes[i]!
+      f.x += (f.vx + Math.sin(t * 0.85 + f.phase) * 0.36) * scale
+      f.y += f.vy * scale
+      if (f.crystal) f.angle += f.spin * scale
+
+      if (pointerX > -9000) {
+        const dx = f.x - pointerX
+        const dy = f.y - pointerY
+        const distSq = dx * dx + dy * dy
+        if (distSq > 1 && distSq < 120 * 120) {
+          const dist = Math.sqrt(distSq)
+          const push = (1 - dist / 120) * 1.05 * scale
+          f.x += (dx / dist) * push
+          f.y += (dy / dist) * push * 0.45
+        }
+      }
+
+      if (f.x < -16) f.x = width + 16
+      else if (f.x > width + 16) f.x = -16
+      if (f.y > height + 18) {
+        flakes[i] = createSnow(false)
         continue
       }
-      drawPetal(ctx, p)
+      drawSnowFlake(ctx, f)
     }
     rafId = requestAnimationFrame(step)
     return
   }
 
-  for (let i = 0; i < particles.length; i += 1) {
-    const p = particles[i]!
-    const sway = Math.sin(t * 0.8 + p.phase) * (mode === 'snow' ? 0.34 : 0.22)
-    p.x += (p.vx + sway) * scale
-    p.y += p.vy * scale
+  for (let i = 0; i < bubbles.length; i += 1) {
+    const b = bubbles[i]!
+    b.x += (b.vx + Math.sin(t * 0.9 + b.phase) * 0.3) * scale
+    b.y += b.vy * scale
 
-    if (p.x < -16) p.x = width + 16
-    else if (p.x > width + 16) p.x = -16
-    if (mode === 'snow' && p.y > height + 16) {
-      particles[i] = createParticle(false)
+    if (pointerX > -9000) {
+      const dx = b.x - pointerX
+      const dy = b.y - pointerY
+      const distSq = dx * dx + dy * dy
+      if (distSq > 1 && distSq < 130 * 130) {
+        const dist = Math.sqrt(distSq)
+        const push = (1 - dist / 130) * 1.2 * scale
+        b.x += (dx / dist) * push
+        b.y += (dy / dist) * push
+      }
+    }
+
+    if (b.x < -b.r * 2) b.x = width + b.r * 2
+    else if (b.x > width + b.r * 2) b.x = -b.r * 2
+    if (b.y < -b.r * 2.2) {
+      bubbles[i] = createBubble(false)
       continue
     }
-    if (mode === 'antigravity' && p.y < -16) {
-      particles[i] = createParticle(false)
-      continue
-    }
-
-    const pulse = mode === 'antigravity' ? 0.72 + 0.28 * Math.sin(t * 1.4 + p.phase) : 1
-    const a = Math.max(0.06, Math.min(0.82, p.alpha * pulse))
-    const grad = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, p.r * 2.2)
-    grad.addColorStop(0, `rgba(${p.tint}, ${a})`)
-    grad.addColorStop(0.55, `rgba(${p.tint}, ${a * 0.45})`)
-    grad.addColorStop(1, `rgba(${p.tint}, 0)`)
-    ctx.fillStyle = grad
-    ctx.beginPath()
-    ctx.arc(p.x, p.y, p.r * 2.2, 0, Math.PI * 2)
-    ctx.fill()
+    drawBubble(ctx, b, t)
   }
 
   rafId = requestAnimationFrame(step)
@@ -268,10 +325,20 @@ function startLoop(): void {
     return
   }
   resizeCanvas()
-  if ((ui.effect === 'acg' && !petals.length) || (ui.effect !== 'acg' && !particles.length)) {
+  if ((ui.theme === 'dark' && !flakes.length) || (ui.theme === 'light' && !bubbles.length)) {
     resetParticles()
   }
   rafId = requestAnimationFrame(step)
+}
+
+function onPointerMove(ev: PointerEvent): void {
+  pointerX = ev.clientX
+  pointerY = ev.clientY
+}
+
+function onPointerLeave(): void {
+  pointerX = -9999
+  pointerY = -9999
 }
 
 function onVisibilityChange(): void {
@@ -286,12 +353,16 @@ onMounted(() => {
   resetParticles()
   startLoop()
   window.addEventListener('resize', resizeCanvas)
+  window.addEventListener('pointermove', onPointerMove, { passive: true })
+  window.addEventListener('pointerleave', onPointerLeave)
   document.addEventListener('visibilitychange', onVisibilityChange)
 })
 
 onUnmounted(() => {
   stopLoop()
   window.removeEventListener('resize', resizeCanvas)
+  window.removeEventListener('pointermove', onPointerMove)
+  window.removeEventListener('pointerleave', onPointerLeave)
   document.removeEventListener('visibilitychange', onVisibilityChange)
 })
 
@@ -304,14 +375,11 @@ watch(() => [ui.effect, ui.theme] as const, () => {
 <template>
   <div class="pointer-events-none fixed inset-0 z-0 overflow-hidden" aria-hidden="true">
     <div
-      class="ambient-aura absolute -inset-12 transition-all duration-500"
-      :class="[
-        ui.effect !== 'off' ? 'ambient-aura-animated opacity-100' : 'opacity-70',
-        ui.effect === 'acg' ? 'ambient-aura-acg' : '',
-      ]"
+      class="ambient-aura absolute -inset-12 transition-opacity duration-500"
+      :class="ui.effect === 'on' ? 'ambient-aura-animated opacity-100' : 'opacity-65'"
     />
     <canvas
-      v-show="ui.effect !== 'off'"
+      v-show="ui.effect === 'on'"
       ref="canvasRef"
       class="absolute inset-0 h-full w-full"
     />
