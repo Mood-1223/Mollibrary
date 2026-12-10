@@ -37,6 +37,7 @@ const fullVisionDialog = ref(false)
 const documentTask = useDocumentTaskStore()
 documentTask.useStreamLifetime()
 let pollTimer: ReturnType<typeof setInterval> | undefined
+const localOpen = ref(false)
 const vision = ref<VisionReadiness | null>(null)
 const checkingVision = ref(false)
 const languages = ref<LanguageRow[]>([])
@@ -420,6 +421,7 @@ watch(() => route.query.id, (id) => {
 })
 
 onMounted(() => {
+  void api.info().then((value) => { localOpen.value = !!value.local_open }).catch(() => undefined)
   void Promise.all([loadInfo(), loadDocuments()])
   pollTimer = setInterval(() => {
     if (!documentTask.connected) void refreshSelected()
@@ -440,7 +442,7 @@ onUnmounted(() => {
         <p class="mt-1 text-sm text-ink-soft">{{ t('documents.subtitle') }}</p>
       </div>
       <div class="flex flex-wrap gap-2">
-        <Button v-if="info?.local_open !== false" variant="outline" @click="openDocsDir"><FolderOpen class="mr-2 h-4 w-4" />{{ t('documents.openDocsDir') }}</Button>
+        <Button v-if="localOpen" variant="outline" @click="openDocsDir"><FolderOpen class="mr-2 h-4 w-4" />{{ t('documents.openDocsDir') }}</Button>
         <Button variant="outline" :disabled="loading" @click="loadDocuments"><RefreshCw class="mr-2 h-4 w-4" />{{ t('common.refresh') }}</Button>
       </div>
     </header>
@@ -565,8 +567,10 @@ onUnmounted(() => {
                 <input type="checkbox" :checked="form.vision ? item.key === 'epub' || (item.key !== 'txt' && form.formats.includes(item.key)) : form.formats.includes(item.key)" :disabled="(form.vision && (item.key === 'epub' || item.key === 'txt')) || !formats.includes(item.key) || ((item.key === 'azw3' || item.key === 'mobi') && info?.calibre === false)" @change="toggleFormat(item.key)" />{{ item.label }}
               </label>
             </div>
+            <p v-if="info?.calibre === false" class="text-xs text-ink-soft">{{ t('review.calibreRequired') }}</p>
+            <p v-if="form.vision" class="text-xs text-ink-soft">{{ t('documents.visionFormats') }}</p>
             <div class="grid gap-2 sm:grid-cols-2">
-              <label class="flex items-center gap-2 text-sm text-ink"><input v-model="form.stitchParagraphs" type="checkbox" />{{ t('documents.stitchParagraphs') }}</label>
+              <label v-if="!form.vision" class="flex items-center gap-2 text-sm text-ink"><input v-model="form.stitchParagraphs" type="checkbox" />{{ t('documents.stitchParagraphs') }}</label>
               <label v-if="!form.vision" class="flex items-center gap-2 text-sm text-ink"><input v-model="form.removeHeaders" type="checkbox" />{{ t('documents.removeHeaders') }}</label>
               <label v-if="!form.vision" class="flex items-center gap-2 text-sm text-ink"><input v-model="form.joinLines" type="checkbox" />{{ t('documents.joinLines') }}</label>
               <label v-if="!form.vision" class="flex items-center gap-2 text-sm text-ink"><input v-model="form.proofread" type="checkbox" />{{ t('documents.llmProofread') }}</label>
@@ -593,8 +597,8 @@ onUnmounted(() => {
               <span class="min-w-0"><span class="block text-sm font-medium text-ink">{{ output.format.toUpperCase() }}</span><span class="text-xs text-ink-soft">{{ formatBytes(output.size) }}</span></span>
               <div class="flex flex-wrap items-center gap-1.5">
                 <a class="inline-flex items-center rounded-md border border-line px-3 py-1.5 text-sm text-ink hover:bg-panel-soft" :href="documentApi.downloadUrl(selected.doc_id, output.format)"><Download class="mr-2 h-4 w-4" />{{ t('common.download') }}</a>
-                <Button variant="ghost" size="sm" @click="openDocOutput(selected.doc_id, output.format)"><ExternalLink class="mr-1.5 h-3.5 w-3.5" />{{ t('common.openFile') }}</Button>
-                <Button variant="ghost" size="sm" @click="revealDocOutput(selected.doc_id, output.format)"><FolderOpen class="mr-1.5 h-3.5 w-3.5" />{{ t('common.revealFolder') }}</Button>
+                <Button v-if="localOpen" variant="ghost" size="sm" @click="openDocOutput(selected.doc_id, output.format)"><ExternalLink class="mr-1.5 h-3.5 w-3.5" />{{ t('common.openFile') }}</Button>
+                <Button v-if="localOpen" variant="ghost" size="sm" @click="revealDocOutput(selected.doc_id, output.format)"><FolderOpen class="mr-1.5 h-3.5 w-3.5" />{{ t('common.revealFolder') }}</Button>
               </div>
             </div>
             <p v-if="!outputs.length" class="text-sm text-ink-soft">{{ t('documents.noOutputs') }}</p>

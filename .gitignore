@@ -172,6 +172,7 @@ doc_library/
 !requirements-pdf.txt
 
 /webui/local_model.json
+/webui/tailscale-enabled
 
 # ---- 临时验证产物 / 本地模型缓存（运行产物，绝不入库） ----
 /tmp/

@@ -18,6 +18,7 @@ export const useLocalModelStore = defineStore('local-model', () => {
   })
   const loadingHealth = ref(false)
   const loadingDevices = ref(false)
+  const setupStatusUnavailable = ref(false)
   let pollTimer: ReturnType<typeof setTimeout> | null = null
 
   const setupBusy = computed(() =>
@@ -36,10 +37,10 @@ export const useLocalModelStore = defineStore('local-model', () => {
     }
   }
 
-  function schedulePolling(): void {
+  function schedulePolling(delay = 1000): void {
     stopPolling()
     if (!setupBusy.value) return
-    pollTimer = setTimeout(() => void refreshSetupStatus(), 1000)
+    pollTimer = setTimeout(() => void refreshSetupStatus(), delay)
   }
 
   async function refreshHealth(): Promise<LocalModelHealth | null> {
@@ -75,6 +76,7 @@ export const useLocalModelStore = defineStore('local-model', () => {
     const wasBusy = setupBusy.value
     try {
       setupStatus.value = await api.localModelSetupStatus()
+      setupStatusUnavailable.value = false
       if (setupBusy.value) {
         schedulePolling()
       } else {
@@ -85,7 +87,8 @@ export const useLocalModelStore = defineStore('local-model', () => {
       }
       return setupStatus.value
     } catch {
-      stopPolling()
+      setupStatusUnavailable.value = true
+      schedulePolling(3000)
       return setupStatus.value
     }
   }
@@ -96,6 +99,7 @@ export const useLocalModelStore = defineStore('local-model', () => {
       : modelKey !== undefined
         ? await api.setupLocalModel(mode, modelKey)
         : await api.setupLocalModel(mode)
+    setupStatusUnavailable.value = false
     schedulePolling()
     return setupStatus.value
   }
@@ -114,6 +118,7 @@ export const useLocalModelStore = defineStore('local-model', () => {
     loadingHealth,
     loadingDevices,
     setupBusy,
+    setupStatusUnavailable,
     activeLabel,
     refreshHealth,
     refreshCatalog,

@@ -43,6 +43,7 @@ const outputsError = ref<string | null>(null)
 const versions = ref<VersionRow[]>([])
 const versionsLoaded = ref(false)
 const actionBusy = ref(false)
+const localOpen = ref(false)
 const notice = ref<{ kind: 'ok' | 'fail'; text: string } | null>(null)
 
 const book = computed(() => lib.books.find((b) => b.name === props.name) ?? null)
@@ -73,6 +74,7 @@ async function load(): Promise<void> {
 }
 
 onMounted(load)
+onMounted(() => { void api.info().then((value) => { localOpen.value = !!value.local_open }).catch(() => undefined) })
 watch(() => props.name, load)
 
 function flash(kind: 'ok' | 'fail', text: string): void {
@@ -277,7 +279,7 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
     <Card>
       <CardHeader class="flex-row items-center justify-between">
         <CardTitle class="text-base">{{ t('detail.outputsTitle') }}</CardTitle>
-        <Button variant="outline" size="sm" :disabled="actionBusy || exportable.length === 0" @click="void openFolder()">
+        <Button v-if="localOpen && bookOutputs.length" variant="outline" size="sm" :disabled="actionBusy" @click="void openFolder()">
           <FolderOpen class="size-3.5" />{{ t('common.openFolder') }}
         </Button>
       </CardHeader>
@@ -306,7 +308,7 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
                 <Download class="size-3.5" />{{ o.format.toUpperCase() }}
               </a>
               <Button
-                v-if="bookOutputs.length"
+                v-if="localOpen"
                 variant="ghost"
                 size="xs"
                 :disabled="actionBusy"
@@ -316,7 +318,7 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
                 <ExternalLink class="size-3" />{{ t('common.openFile') }}
               </Button>
               <Button
-                v-if="bookOutputs.length"
+                v-if="localOpen"
                 variant="ghost"
                 size="xs"
                 :disabled="actionBusy"
@@ -326,12 +328,12 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
                 <FolderOpen class="size-3" />{{ t('common.revealFolder') }}
               </Button>
               <Button
-                v-for="fmt in ['pdf', 'mobi', 'azw3', 'txt'].filter((f) => f !== o.format)"
+                v-for="fmt in canConvertOutput(o) ? ['pdf', 'mobi', 'azw3', 'txt'].filter((f) => f !== o.format) : []"
                 :key="fmt"
                 variant="ghost"
                 size="xs"
-                :disabled="actionBusy || !canConvertOutput(o)"
-                :title="canConvertOutput(o) ? t('detail.exportAs', { fmt }) : t('detail.exportOnlyCanonical')"
+                :disabled="actionBusy"
+                :title="t('detail.exportAs', { fmt })"
                 @click="void exportOutput(o, fmt)"
               >
                 <ExternalLink class="size-3" />{{ fmt.toUpperCase() }}

@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -24,6 +25,7 @@ import posixpath
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -69,8 +71,12 @@ NEXT_DIST_DIR = HERE / "frontend-next" / "dist"
 
 HOST = os.environ.get("BBM_WEBUI_HOST", "127.0.0.1")
 PORT = int(os.environ.get("BBM_WEBUI_PORT", "8723"))
+TAILSCALE_SETTING = HERE / "tailscale-enabled"
+TAILSCALE_RANGE = ipaddress.IPv4Network("100.64.0.0/10")
+tailscale_listener_ip: str | None = None
 
 SUPPORTED_EXT = {"epub", "txt", "srt"}
+CONVERTIBLE_IMPORT_EXT = {"mobi", "azw3"}
 # /api/outputs/export 支持的转换目标格式（ebook-convert 旁支导出，同名.<fmt>）。
 # 定义在模块头：TRANSLATION_OUTPUT_EXT 要在模块初始化时由它派生。
 EXPORT_FORMATS = ("pdf", "mobi", "azw3", "epub", "txt")
@@ -966,6 +972,72 @@ def local_open_state() -> dict:
     if _folder_opener() is None:
         return {"enabled": False, "reason": "系统里没有可用的文件夹打开器（xdg-open）"}
     return {"enabled": True, "reason": ""}
+
+
+def is_local_request(request: Request) -> bool:
+    return bool(
+        request.client and request.client.host in LOOPBACK_HOSTS
+        and request.url.hostname in LOOPBACK_HOSTS
+        and request.headers.get("origin") in (None, str(request.base_url).rstrip("/"))
+    )
+
+
+def local_open_for_request(request: Request | None) -> dict:
+    if request is not None and not is_local_request(request):
+        return {"enabled": False, "reason": "只能从本机 WebUI 打开服务器文件。远程访问时请下载成品。"}
+    return local_open_state()
+
+
+def tailscale_ipv4() -> str | None:
+    exe = shutil.which("tailscale")
+    if not exe:
+        return None
+    try:
+        result = subprocess.run([exe, "ip", "-4"], capture_output=True, text=True,
+                                timeout=3, check=True)
+        address = ipaddress.IPv4Address(result.stdout.strip())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return str(address) if address in TAILSCALE_RANGE else None
+
+
+def tailscale_access(request: Request) -> dict:
+    address = tailscale_ipv4()
+    return {
+        "enabled": TAILSCALE_SETTING.is_file(),
+        "active": tailscale_listener_ip is not None,
+        "supported": HOST == "127.0.0.1",
+        "editable": HOST == "127.0.0.1" and is_local_request(request),
+        "url": f"http://{address}:{PORT}/" if address else None,
+    }
+
+
+def listener_sockets() -> list[socket.socket] | None:
+    global tailscale_listener_ip
+    if HOST != "127.0.0.1" or not TAILSCALE_SETTING.is_file():
+        return None
+    address = tailscale_ipv4()
+    if not address:
+        LOG.warning("Tailscale access enabled, but no local Tailscale IPv4 address was found")
+        return None
+    with contextlib.ExitStack() as cleanup:
+        sockets = []
+        for host in (HOST, address):
+            sock = cleanup.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+            if os.name != "nt":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind((host, PORT))
+            except OSError:
+                if host == HOST:
+                    raise
+                LOG.warning("Could not bind Tailscale address %s:%s", address, PORT)
+                return None
+            sockets.append(sock)
+        cleanup.pop_all()
+    tailscale_listener_ip = address
+    print(f"[network] Tailscale http://{address}:{PORT}/", flush=True)
+    return sockets
 
 
 def _translation_output_path(name: str) -> Path:
@@ -2019,6 +2091,18 @@ app = FastAPI(title="Bilingual Book Maker WebUI", version="1.0.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
+@app.middleware("http")
+async def check_tailscale_origin(request: Request, call_next):
+    origin = request.headers.get("origin")
+    local_address = (request.scope.get("server") or (None,))[0]
+    if tailscale_listener_ip and local_address == tailscale_listener_ip:
+        # A page served by another site must not use this private listener's APIs.
+        if (request.url.hostname != tailscale_listener_ip
+                or origin not in (None, str(request.base_url).rstrip("/"))):
+            return JSONResponse(status_code=403, content={"detail": "请直接访问 Mollibrary 的 WebUI"})
+    return await call_next(request)
+
+
 def recover_stale_runs() -> dict:
     """启动清扫：server.py 崩溃/强杀后 runs.json 里残留的 running 记录改为 failed，
     并删除遗留的含明文密钥的临时 task_config.json（绝不触碰检查点/正本）。"""
@@ -2089,8 +2173,8 @@ async def _unhandled_exception(request: Request, exc: Exception) -> JSONResponse
 
 
 @app.get("/api/info")
-async def info() -> dict:
-    open_state = local_open_state()
+async def info(request: Request = None) -> dict:
+    open_state = local_open_for_request(request)
     return {
         "version": "1.0.0", "books_dir": str(BOOKS_DIR),
         "runs_dir": str(RUNS_DIR),
@@ -2104,6 +2188,31 @@ async def info() -> dict:
         "epubcheck": dict(_epubcheck_probe()),
         "locations": _settings_locations(),
     }
+
+
+class TailscaleAccessPayload(BaseModel):
+    enabled: bool
+
+
+@app.get("/api/network/tailscale")
+def get_tailscale_access(request: Request) -> dict:
+    return tailscale_access(request)
+
+
+@app.put("/api/network/tailscale")
+def set_tailscale_access(payload: TailscaleAccessPayload, request: Request) -> dict:
+    if not is_local_request(request):
+        raise HTTPException(403, "请在服务器本机打开 WebUI 后修改 Tailscale 设置")
+    if HOST != "127.0.0.1":
+        raise HTTPException(409, "此设置需要 WebUI 首先监听 127.0.0.1")
+    state = tailscale_access(request)
+    if payload.enabled:
+        if not state["url"]:
+            raise HTTPException(409, "未检测到 Tailscale IPv4，请先登录并连接 Tailscale")
+        TAILSCALE_SETTING.touch()
+    else:
+        TAILSCALE_SETTING.unlink(missing_ok=True)
+    return {**state, "enabled": payload.enabled}
 
 
 @app.get("/api/languages")
@@ -2188,13 +2297,21 @@ async def list_books() -> list[dict]:
 @app.post("/api/books/upload")
 async def upload_book(file: UploadFile = File(...)) -> dict:
     ext = Path(file.filename or "").suffix.lower().lstrip(".")
-    if ext not in SUPPORTED_EXT:
-        raise HTTPException(400, f"仅支持 {', '.join(sorted(SUPPORTED_EXT))}")
-    dest = safe_book_path(file.filename)
+    if ext not in SUPPORTED_EXT | CONVERTIBLE_IMPORT_EXT:
+        raise HTTPException(400, f"仅支持 {', '.join(sorted(SUPPORTED_EXT | CONVERTIBLE_IMPORT_EXT))}")
+    name = Path(file.filename or "").name
+    if ext in CONVERTIBLE_IMPORT_EXT:
+        name = Path(name).with_suffix(".epub").name
+    dest = safe_book_path(name)
     if _task_targets(dest):
         raise HTTPException(409, "该书正在翻译中")
     if dest.exists():
         raise HTTPException(409, "同名书籍已存在")
+    if ext in CONVERTIBLE_IMPORT_EXT:
+        exe = shutil.which("ebook-convert")
+        if not exe:
+            raise HTTPException(503, "导入 MOBI 或 AZW3 需要 Calibre。请在 WebUI 服务器安装 ebook-convert。")
+        return await asyncio.to_thread(_import_kindle_book, file.file, dest, ext, exe)
     fd, tmp_name = tempfile.mkstemp(dir=BOOKS_DIR, prefix=f".{dest.name}.", suffix=".part")
     tmp = Path(tmp_name)
     try:
@@ -2209,6 +2326,28 @@ async def upload_book(file: UploadFile = File(...)) -> dict:
         tmp.unlink(missing_ok=True)
         raise
     tmp.unlink(missing_ok=True)
+    return book_row(dest)
+
+
+def _import_kindle_book(source, dest: Path, ext: str, exe: str) -> dict:
+    with tempfile.TemporaryDirectory(dir=BOOKS_DIR, prefix=".kindle-import-") as work:
+        input_path = Path(work) / f"source.{ext}"
+        output_path = Path(work) / "converted.epub"
+        with input_path.open("wb") as target:
+            shutil.copyfileobj(source, target)
+        try:
+            result = subprocess.run([exe, str(input_path), str(output_path)],
+                                    capture_output=True, timeout=180)
+        except subprocess.TimeoutExpired:
+            raise HTTPException(504, "电子书转换超时，请检查原文件后重试。") from None
+        except OSError:
+            raise HTTPException(503, "无法启动 Calibre ebook-convert，请检查服务器安装。") from None
+        if result.returncode or not output_path.is_file() or not output_path.stat().st_size:
+            raise HTTPException(422, "无法转换为 EPUB。请确认文件完整、格式正确且无 DRM。")
+        try:
+            os.link(output_path, dest)
+        except FileExistsError:
+            raise HTTPException(409, "同名书籍已存在") from None
     return book_row(dest)
 
 
@@ -4009,13 +4148,9 @@ async def reveal_directory(p: DirectoryRevealPayload, request: Request) -> dict:
         raise HTTPException(400, "未知目录；只支持书库、运行数据和文档库")
     if not path.is_dir():
         raise HTTPException(404, "目录尚不存在")
-    state = local_open_state()
+    state = local_open_for_request(request)
     if not state["enabled"]:
         raise HTTPException(403, state["reason"] or "本机打开已禁用")
-    if (request.client is None or request.client.host not in LOOPBACK_HOSTS
-            or request.url.hostname not in LOOPBACK_HOSTS
-            or request.headers.get("origin") not in (None, str(request.base_url).rstrip("/"))):
-        raise HTTPException(403, "只能从本机 WebUI 打开服务器目录")
     _open_folder(path)
     return {"ok": True, "directory": p.directory, "path": str(path)}
 
@@ -4028,11 +4163,12 @@ class RevealPayload(BaseModel):
 
 @app.get("/api/outputs/location")
 async def outputs_location(kind: str = "translation", name: Optional[str] = None,
-                           doc_id: Optional[str] = None, fmt: Optional[str] = None) -> dict:
+                           doc_id: Optional[str] = None, fmt: Optional[str] = None,
+                           request: Request = None) -> dict:
     """按已知成品 ID（翻译：成品文件名；文档：doc_id + format）解析可信输出路径。
     只返回目录供前端复制；是否允许“本机打开”由 local_open 策略给出。"""
     resolved_kind, path = _resolve_output(kind, name, doc_id, fmt)
-    state = local_open_state()
+    state = local_open_for_request(request)
     return {
         "ok": True, "kind": resolved_kind,
         "name": path.name, "path": str(path), "dir": str(path.parent),
@@ -4044,13 +4180,9 @@ async def outputs_location(kind: str = "translation", name: Optional[str] = None
 async def outputs_reveal(p: RevealPayload, request: Request) -> dict:
     """在服务器本机打开成品所在文件夹（远程 / 容器部署禁用）。"""
     _, path = _resolve_output(p.kind, p.name, p.doc_id, p.fmt)
-    state = local_open_state()
+    state = local_open_for_request(request)
     if not state["enabled"]:
         raise HTTPException(403, state["reason"] or "本机打开已禁用")
-    if (request.client is None or request.client.host not in LOOPBACK_HOSTS
-            or request.url.hostname not in LOOPBACK_HOSTS
-            or request.headers.get("origin") not in (None, str(request.base_url).rstrip("/"))):
-        raise HTTPException(403, "只能从本机 WebUI 打开成品目录")
     _open_folder(path)
     return {"ok": True, "dir": str(path.parent), "path": str(path)}
 
@@ -4059,13 +4191,9 @@ async def outputs_reveal(p: RevealPayload, request: Request) -> dict:
 async def outputs_open(p: RevealPayload, request: Request) -> dict:
     """在服务器本机用默认应用打开成品文件（远程 / 容器部署禁用）。"""
     _, path = _resolve_output(p.kind, p.name, p.doc_id, p.fmt)
-    state = local_open_state()
+    state = local_open_for_request(request)
     if not state["enabled"]:
         raise HTTPException(403, state["reason"] or "本机打开已禁用")
-    if (request.client is None or request.client.host not in LOOPBACK_HOSTS
-            or request.url.hostname not in LOOPBACK_HOSTS
-            or request.headers.get("origin") not in (None, str(request.base_url).rstrip("/"))):
-        raise HTTPException(403, "只能从本机 WebUI 打开成品文件")
     _open_file(path)
     return {"ok": True, "dir": str(path.parent), "path": str(path)}
 
@@ -4219,7 +4347,7 @@ if __name__ == "__main__":
     # 长驻 SSE（/api/task/stream 无限 keepalive）会让默认 graceful shutdown 无限
     # 等待连接关闭、Ctrl-C 后进程永不退出；设上限到点强制取消请求任务。uvicorn
     # 0.55 超时路径仍会执行 lifespan shutdown（TASK.stop 的子进程检查点流程不变）。
-    uvicorn.run(app, host=HOST, port=PORT, log_level="warning",
+    config = uvicorn.Config(app, host=HOST, port=PORT, log_level="warning",
                 timeout_graceful_shutdown=5, log_config={
         "version": 1,
         "disable_existing_loggers": False,
@@ -4242,3 +4370,4 @@ if __name__ == "__main__":
             "uvicorn.error": {"level": "INFO"},
         },
     })
+    uvicorn.Server(config).run(sockets=listener_sockets())

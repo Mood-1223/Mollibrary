@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, useTemplateRef } from 'vue'
+import { computed, onMounted, reactive, ref, useTemplateRef } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   BookOpen,
@@ -94,6 +94,7 @@ interface UploadJob {
   id: number
   file: string
   pct: number
+  kindle: boolean
   state: 'uploading' | 'done' | 'failed'
   error?: string
 }
@@ -105,7 +106,9 @@ const fileInput = useTemplateRef<HTMLInputElement>('fileInput')
 async function uploadFiles(files: FileList | File[] | null): Promise<void> {
   if (!files) return
   for (const file of Array.from(files)) {
-    const job: UploadJob = { id: ++uploadSeq, file: file.name, pct: 0, state: 'uploading' }
+    const job = reactive<UploadJob>({
+      id: ++uploadSeq, file: file.name, pct: 0, kindle: /\.(?:azw3|mobi)$/i.test(file.name), state: 'uploading',
+    })
     uploads.value.push(job)
     try {
       if (file.name.toLowerCase().endsWith('.pdf')) {
@@ -125,9 +128,9 @@ async function uploadFiles(files: FileList | File[] | null): Promise<void> {
       job.error = errorMessage(err)
     }
   }
-  // 全部结束后 5 秒清掉已完结的上传条目
+  // 清理成功的条目，保留错误以便用户阅读。
   window.setTimeout(() => {
-    uploads.value = uploads.value.filter((u) => u.state === 'uploading')
+    uploads.value = uploads.value.filter((u) => u.state !== 'done')
   }, 5000)
 }
 
@@ -189,7 +192,7 @@ async function confirmDelete(): Promise<void> {
         ref="fileInput"
         type="file"
         class="hidden"
-        accept=".epub,.txt,.srt,.pdf"
+        accept=".epub,.txt,.srt,.pdf,.mobi,.azw3"
         multiple
         :aria-label="t('library.upload')"
         @change="onPick"
@@ -220,11 +223,14 @@ async function confirmDelete(): Promise<void> {
           <Loader2 v-if="u.state === 'uploading'" class="size-3.5 animate-spin text-pine" aria-hidden="true" />
           <span class="truncate">{{ u.file }}</span>
           <span class="ml-auto shrink-0 text-xs" :class="u.state === 'failed' ? 'text-danger' : 'text-ink-soft'">
-            {{ u.state === 'uploading' ? `${t('library.uploading')} ${u.pct}%` : u.state === 'done' ? t('library.uploadDone') : t('library.uploadFailed') }}
+            {{ u.state === 'uploading' ? (u.kindle && u.pct === 100 ? t('library.convertingKindle') : `${t('library.uploading')} ${u.pct}%`) : u.state === 'done' ? t('library.uploadDone') : t('library.uploadFailed') }}
           </span>
         </p>
         <Progress v-if="u.state === 'uploading'" :model-value="u.pct" class="h-1.5" />
-        <p v-if="u.error" class="text-xs text-danger">{{ u.error }}</p>
+        <div v-if="u.error" class="flex items-center justify-between gap-2" role="alert">
+          <p class="text-xs text-danger">{{ u.error }}</p>
+          <Button variant="ghost" size="xs" @click="uploads = uploads.filter((job) => job.id !== u.id)">{{ t('common.close') }}</Button>
+        </div>
       </div>
     </div>
 

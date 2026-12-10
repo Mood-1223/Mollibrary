@@ -26,6 +26,7 @@ import type {
   ScheduleUpdatePayload,
   ServerInfo,
   SystemMetrics,
+  TailscaleAccess,
   TaskLogsResult,
   TaskStartPayload,
   TaskStatus,
@@ -55,6 +56,8 @@ export function coverUrl(name: string): string {
 
 export const api = {
   info: () => get<ServerInfo>('/api/info'),
+  tailscaleAccess: () => get<TailscaleAccess>('/api/network/tailscale'),
+  saveTailscaleAccess: (enabled: boolean) => put<TailscaleAccess>('/api/network/tailscale', { enabled }),
   languages: () => get<LanguageRow[]>('/api/languages'),
 
   listBooks: () => get<BookRow[]>('/api/books'),
