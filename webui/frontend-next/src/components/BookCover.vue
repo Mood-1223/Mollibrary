@@ -50,14 +50,14 @@ const badgeText = computed(() => {
 </script>
 
 <template>
-  <div class="relative aspect-[3/4] w-full overflow-hidden rounded-lg border border-line/80 bg-panel-soft shadow-sm">
+  <div class="relative aspect-[3/4] w-full overflow-hidden rounded-xl border border-line/80 bg-panel-soft shadow-sm transition-all duration-300 group-hover:-translate-y-1.5 group-hover:shadow-xl">
     <img
       v-if="shouldShowImage"
       :key="props.name"
       :src="coverUrl(props.name)"
       :alt="props.title"
       loading="lazy"
-      class="h-full w-full object-cover"
+      class="h-full w-full object-cover transition-transform duration-500 group-hover:scale-[1.03]"
       @error="failed = true"
     />
     <div
@@ -85,5 +85,10 @@ const badgeText = computed(() => {
         {{ props.author || 'Mollibrary' }}
       </div>
     </div>
+    <!-- 封面斜向玻璃高光 -->
+    <div
+      class="pointer-events-none absolute inset-0 bg-gradient-to-tr from-transparent via-white/0 to-white/25 opacity-0 transition-opacity duration-300 group-hover:opacity-100"
+      aria-hidden="true"
+    />
   </div>
 </template>

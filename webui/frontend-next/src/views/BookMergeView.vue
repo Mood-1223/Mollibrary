@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { onBeforeRouteLeave } from 'vue-router'
-import { ArrowLeft, Download, LoaderCircle, Play, Upload, X } from 'lucide-vue-next'
+import { ArrowLeft, BookMarked, Download, LoaderCircle, Play, SlidersHorizontal, Sparkles, Upload, X } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import BookReferencePanel from '../components/BookReferencePanel.vue'
 import { Badge } from '@/components/ui/badge'
@@ -418,13 +418,13 @@ async function exportBook(): Promise<void> {
 
 <template>
   <div class="mx-auto max-w-6xl space-y-5">
-    <header class="flex flex-wrap items-center gap-3">
+    <header class="studio-hero flex flex-wrap items-center gap-3.5 px-5 py-4 sm:px-6">
       <Button variant="outline" size="icon" as-child>
         <RouterLink to="/library" :aria-label="t('bookMerge.back')"><ArrowLeft class="size-4" /></RouterLink>
       </Button>
-      <div>
-        <h2 class="font-display text-xl font-semibold text-ink">{{ t('bookMerge.title') }}</h2>
-        <p class="text-sm text-ink-soft">{{ t('bookMerge.intro') }}</p>
+      <div class="min-w-0 flex-1">
+        <h2 class="font-display text-2xl font-semibold text-ink">{{ t('bookMerge.title') }}</h2>
+        <p class="mt-0.5 text-sm text-ink-soft">{{ t('bookMerge.intro') }}</p>
       </div>
     </header>
     <p v-if="error" role="alert" class="rounded-md border border-danger/40 bg-danger/10 p-3 text-sm text-danger">{{ error }}</p>
@@ -474,10 +474,16 @@ async function exportBook(): Promise<void> {
       </CardContent>
     </Card>
 
-    <div v-if="inputs" class="flex flex-wrap gap-2">
-      <Button :variant="mode === 'auto' ? 'default' : 'outline'" :disabled="referenceBusy || !!busy" @click="mode = 'auto'">{{ t('bookMerge.autoMode') }}</Button>
-      <Button :variant="mode === 'reference' ? 'default' : 'outline'" :disabled="referenceBusy || !!busy" @click="mode = 'reference'">{{ t('bookRef.mode') }}</Button>
-      <Button :variant="mode === 'manual' ? 'default' : 'outline'" :disabled="referenceBusy || !!busy" @click="mode = 'manual'">{{ t('bookMerge.manual') }}</Button>
+    <div v-if="inputs" class="inline-flex flex-wrap gap-1.5 rounded-xl border border-line/75 bg-panel/72 p-1.5 backdrop-blur-md">
+      <Button :variant="mode === 'auto' ? 'default' : 'ghost'" size="sm" :disabled="referenceBusy || !!busy" @click="mode = 'auto'">
+        <Sparkles class="size-3.5" />{{ t('bookMerge.autoMode') }}
+      </Button>
+      <Button :variant="mode === 'reference' ? 'default' : 'ghost'" size="sm" :disabled="referenceBusy || !!busy" @click="mode = 'reference'">
+        <BookMarked class="size-3.5" />{{ t('bookRef.mode') }}
+      </Button>
+      <Button :variant="mode === 'manual' ? 'default' : 'ghost'" size="sm" :disabled="referenceBusy || !!busy" @click="mode = 'manual'">
+        <SlidersHorizontal class="size-3.5" />{{ t('bookMerge.manual') }}
+      </Button>
     </div>
 
     <Card v-if="mode === 'auto' && (inputs || autoJob)">

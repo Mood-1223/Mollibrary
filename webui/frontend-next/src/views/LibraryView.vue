@@ -174,22 +174,24 @@ async function confirmDelete(): Promise<void> {
 </script>
 
 <template>
-  <div class="mx-auto max-w-6xl space-y-4">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <h2 class="font-display text-xl font-semibold text-ink">{{ t('library.title') }}</h2>
-        <p class="text-sm text-ink-soft">{{ t('library.subtitle') }}</p>
-      </div>
-      <div class="flex flex-wrap items-center gap-2">
-        <Button v-if="localOpen" variant="outline" @click="void openBooksDir()">
-          <FolderOpen />{{ t('library.openBooksDir') }}
-        </Button>
-        <Button variant="outline" as-child>
-          <RouterLink to="/library/merge">{{ t('bookMerge.title') }}</RouterLink>
-        </Button>
-        <Button @click="fileInput?.click()">
-          <Upload />{{ t('library.upload') }}
-        </Button>
+  <div class="mx-auto max-w-6xl space-y-5">
+    <section class="studio-hero px-5 py-4 sm:px-6 sm:py-5">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 class="font-display text-2xl font-semibold text-ink">{{ t('library.title') }}</h2>
+          <p class="mt-0.5 text-sm text-ink-soft">{{ t('library.subtitle') }}</p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <Button v-if="localOpen" variant="outline" @click="void openBooksDir()">
+            <FolderOpen />{{ t('library.openBooksDir') }}
+          </Button>
+          <Button variant="outline" as-child>
+            <RouterLink to="/library/merge"><BookOpen />{{ t('bookMerge.title') }}</RouterLink>
+          </Button>
+          <Button @click="fileInput?.click()">
+            <Upload />{{ t('library.upload') }}
+          </Button>
+        </div>
       </div>
       <input
         ref="fileInput"
@@ -200,7 +202,7 @@ async function confirmDelete(): Promise<void> {
         :aria-label="t('library.upload')"
         @change="onPick"
       />
-    </div>
+    </section>
 
     <div
       v-if="uploadedPdf"
@@ -238,7 +240,7 @@ async function confirmDelete(): Promise<void> {
     </div>
 
     <!-- 工具栏 -->
-    <div class="flex flex-wrap items-center gap-2">
+    <div class="flex flex-wrap items-center gap-2 rounded-xl border border-line/75 bg-panel/72 p-2.5 backdrop-blur-md">
       <div class="relative min-w-48 flex-1">
         <Search class="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-ink-soft" aria-hidden="true" />
         <Input v-model="search" class="pl-8" :placeholder="t('library.searchPlaceholder')" type="search" />
@@ -349,8 +351,8 @@ async function confirmDelete(): Promise<void> {
       <article
         v-for="b in filtered"
         :key="b.name"
-        class="group relative space-y-2 rounded-lg border p-2 transition-colors"
-        :class="dragging ? 'border-pine bg-accent-soft' : 'border-transparent hover:border-line hover:bg-panel'"
+        class="group relative space-y-2.5 rounded-xl border p-2.5 transition-all duration-200"
+        :class="dragging ? 'border-pine bg-accent-soft' : 'border-transparent hover:border-line/80 hover:bg-panel/80 hover:shadow-md hover:backdrop-blur-md'"
       >
         <RouterLink :to="`/books/${encodeURIComponent(b.name)}`" class="block" :title="lib.displayTitle(b)">
           <BookCover

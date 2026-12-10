@@ -135,33 +135,39 @@ async function revealOutputFolder(name: string): Promise<void> {
 </script>
 
 <template>
-  <div class="mx-auto max-w-6xl space-y-5">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <h2 class="font-display text-xl font-semibold text-ink">{{ t('dashboard.title') }}</h2>
-        <p class="text-sm text-ink-soft">{{ t('dashboard.subtitle') }}</p>
+  <div class="mx-auto max-w-6xl space-y-6">
+    <section class="studio-hero px-5 py-5 sm:px-6 sm:py-6">
+      <div class="relative flex flex-wrap items-center justify-between gap-4">
+        <div class="space-y-1.5">
+          <p class="inline-flex items-center gap-1.5 rounded-full border border-pine/20 bg-accent-soft/80 px-2.5 py-0.5 text-[11px] font-semibold tracking-wide text-pine">
+            <span class="size-1.5 rounded-full bg-pine" aria-hidden="true" />
+            {{ t('shell.appSubtitle') }}
+          </p>
+          <h2 class="font-display text-2xl font-semibold tracking-tight text-ink sm:text-[1.65rem]">{{ t('dashboard.title') }}</h2>
+          <p class="max-w-xl text-sm text-ink-soft">{{ t('dashboard.subtitle') }}</p>
+        </div>
+        <div class="flex flex-wrap gap-2">
+          <Button as-child>
+            <RouterLink to="/library" class="flex items-center gap-1.5">
+              <Upload class="size-4" />{{ t('dashboard.quickUpload') }}
+            </RouterLink>
+          </Button>
+          <Button as-child variant="outline">
+            <RouterLink to="/library/merge" class="flex items-center gap-1.5">
+              <BookOpen class="size-4" />{{ t('bookMerge.title') }}
+            </RouterLink>
+          </Button>
+          <Button as-child variant="outline">
+            <RouterLink to="/translate" class="flex items-center gap-1.5">
+              <Languages class="size-4" />{{ t('dashboard.quickTranslate') }}
+            </RouterLink>
+          </Button>
+          <Button v-if="info?.local_open" variant="outline" @click="openBooksDir">
+            <FolderOpen class="size-4" />{{ t('library.openBooksDir') }}
+          </Button>
+        </div>
       </div>
-      <div class="flex flex-wrap gap-2">
-        <Button as-child>
-          <RouterLink to="/library" class="flex items-center gap-1.5">
-            <Upload class="size-4" />{{ t('dashboard.quickUpload') }}
-          </RouterLink>
-        </Button>
-        <Button as-child variant="outline">
-          <RouterLink to="/library" class="flex items-center gap-1.5">
-            <LibraryIcon class="size-4" />{{ t('dashboard.quickLibrary') }}
-          </RouterLink>
-        </Button>
-        <Button as-child variant="outline">
-          <RouterLink to="/translate" class="flex items-center gap-1.5">
-            <Languages class="size-4" />{{ t('dashboard.quickTranslate') }}
-          </RouterLink>
-        </Button>
-        <Button v-if="info?.local_open" variant="outline" @click="openBooksDir">
-          <FolderOpen class="size-4" />{{ t('library.openBooksDir') }}
-        </Button>
-      </div>
-    </div>
+    </section>
 
     <div v-if="error" class="flex flex-wrap items-center gap-3 rounded-lg border border-danger/40 bg-danger/10 px-4 py-3">
       <p class="text-sm text-danger">{{ error }}</p>
@@ -172,10 +178,13 @@ async function revealOutputFolder(name: string): Promise<void> {
 
     <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
       <!-- 书库 -->
-      <Card>
+      <Card class="studio-card-lift">
         <CardHeader>
-          <CardTitle class="flex items-center gap-2 text-base">
-            <LibraryIcon class="size-4 text-pine" aria-hidden="true" />{{ t('dashboard.cardLibrary') }}
+          <CardTitle class="flex items-center gap-2.5 text-base">
+            <span class="flex size-8 items-center justify-center rounded-lg bg-accent-soft text-pine ring-1 ring-pine/15">
+              <LibraryIcon class="size-4" aria-hidden="true" />
+            </span>
+            {{ t('dashboard.cardLibrary') }}
           </CardTitle>
           <CardDescription v-if="booksCount !== null">{{ t('dashboard.cardLibraryHint', { count: booksCount }) }}</CardDescription>
           <CardDescription v-else-if="booksLoaded">{{ t('common.unavailable') }}</CardDescription>
@@ -192,10 +201,13 @@ async function revealOutputFolder(name: string): Promise<void> {
       </Card>
 
       <!-- 翻译任务 -->
-      <Card>
+      <Card class="studio-card-lift">
         <CardHeader>
-          <CardTitle class="flex items-center gap-2 text-base">
-            <BookOpen class="size-4 text-pine" aria-hidden="true" />{{ t('dashboard.cardTask') }}
+          <CardTitle class="flex items-center gap-2.5 text-base">
+            <span class="flex size-8 items-center justify-center rounded-lg bg-accent-soft text-pine ring-1 ring-pine/15">
+              <BookOpen class="size-4" aria-hidden="true" />
+            </span>
+            {{ t('dashboard.cardTask') }}
           </CardTitle>
         </CardHeader>
         <CardContent class="space-y-2 text-sm">
@@ -225,10 +237,13 @@ async function revealOutputFolder(name: string): Promise<void> {
       </Card>
 
       <!-- PDF 任务 -->
-      <Card>
+      <Card class="studio-card-lift">
         <CardHeader>
-          <CardTitle class="flex items-center gap-2 text-base">
-            <FileText class="size-4 text-pine" aria-hidden="true" />{{ t('dashboard.cardDoc') }}
+          <CardTitle class="flex items-center gap-2.5 text-base">
+            <span class="flex size-8 items-center justify-center rounded-lg bg-accent-soft text-pine ring-1 ring-pine/15">
+              <FileText class="size-4" aria-hidden="true" />
+            </span>
+            {{ t('dashboard.cardDoc') }}
           </CardTitle>
         </CardHeader>
         <CardContent class="space-y-2 text-sm">
@@ -253,10 +268,13 @@ async function revealOutputFolder(name: string): Promise<void> {
       </Card>
 
       <!-- 本地模型 -->
-      <Card>
+      <Card class="studio-card-lift">
         <CardHeader>
-          <CardTitle class="flex items-center gap-2 text-base">
-            <Cpu class="size-4 text-pine" aria-hidden="true" />{{ t('dashboard.cardModel') }}
+          <CardTitle class="flex items-center gap-2.5 text-base">
+            <span class="flex size-8 items-center justify-center rounded-lg bg-accent-soft text-pine ring-1 ring-pine/15">
+              <Cpu class="size-4" aria-hidden="true" />
+            </span>
+            {{ t('dashboard.cardModel') }}
           </CardTitle>
         </CardHeader>
         <CardContent class="space-y-1.5 text-sm">
@@ -279,10 +297,13 @@ async function revealOutputFolder(name: string): Promise<void> {
       </Card>
 
       <!-- 定时计划 -->
-      <Card>
+      <Card class="studio-card-lift">
         <CardHeader>
-          <CardTitle class="flex items-center gap-2 text-base">
-            <CalendarClock class="size-4 text-pine" aria-hidden="true" />{{ t('dashboard.cardSchedule') }}
+          <CardTitle class="flex items-center gap-2.5 text-base">
+            <span class="flex size-8 items-center justify-center rounded-lg bg-accent-soft text-pine ring-1 ring-pine/15">
+              <CalendarClock class="size-4" aria-hidden="true" />
+            </span>
+            {{ t('dashboard.cardSchedule') }}
           </CardTitle>
         </CardHeader>
         <CardContent class="space-y-1 text-sm">
@@ -307,9 +328,14 @@ async function revealOutputFolder(name: string): Promise<void> {
       </Card>
 
       <!-- 近期成品 -->
-      <Card class="sm:col-span-2 xl:col-span-1">
+      <Card class="studio-card-lift sm:col-span-2 xl:col-span-1">
         <CardHeader>
-          <CardTitle class="text-base">{{ t('dashboard.cardOutputs') }}</CardTitle>
+          <CardTitle class="flex items-center gap-2.5 text-base">
+            <span class="flex size-8 items-center justify-center rounded-lg bg-accent-soft text-pine ring-1 ring-pine/15">
+              <ExternalLink class="size-4" aria-hidden="true" />
+            </span>
+            {{ t('dashboard.cardOutputs') }}
+          </CardTitle>
         </CardHeader>
         <CardContent class="space-y-2 text-sm">
           <template v-if="outputsLoaded">

@@ -3,19 +3,34 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
-/* 项目调色板：暖纸白 + 墨绿（docs/MISSION.md 视觉要求），融入反重力弥散氛围 */
+@property --acg-angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
+}
+
+/* 项目调色板：暖纸白 + 墨绿（docs/MISSION.md 视觉要求），融入反重力弥散玻璃质感 */
 :root {
-  --paper: #f7f5ef;
-  --panel: #fffdf8;
-  --panel-soft: #efece2;
-  --ink: #29332d;
-  --ink-soft: #66716a;
-  --line: #ddd7c7;
-  --pine: #42644e;
-  --pine-soft: #648575;
-  --accent-soft: #e6eae2;
+  --paper: #f6f3ec;
+  --panel: #fffdf9;
+  --panel-soft: #eeeae0;
+  --ink: #26312b;
+  --ink-soft: #637068;
+  --line: #dcd6c6;
+  --pine: #3e624b;
+  --pine-soft: #5f8674;
+  --accent-soft: #e5ebe2;
   --danger: #a4402f;
   --warn: #9a6b1f;
+
+  --surface-glass-alpha: 0.78;
+  --specular-top: rgba(255, 255, 255, 0.78);
+  --card-shadow:
+    0 1px 2px rgba(34, 46, 39, 0.05),
+    0 10px 28px -12px rgba(34, 46, 39, 0.12);
+  --card-shadow-hover:
+    0 4px 10px -2px rgba(34, 46, 39, 0.08),
+    0 18px 36px -14px rgba(62, 98, 75, 0.18);
 
   --font-serif-display:
     "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", "STSong",
@@ -41,21 +56,30 @@
   --border: var(--line);
   --input: var(--line);
   --ring: var(--pine-soft);
-  --radius: 0.625rem;
+  --radius: 0.75rem;
 }
 
 .dark {
-  --paper: #121915;
-  --panel: #19221d;
-  --panel-soft: #222d27;
-  --ink: #e8e6dc;
-  --ink-soft: #97a39c;
-  --line: #303d36;
-  --pine: #85ac92;
-  --pine-soft: #628574;
-  --accent-soft: #233229;
-  --danger: #d98a7a;
-  --warn: #d3a75c;
+  --paper: #101713;
+  --panel: #17211c;
+  --panel-soft: #202c26;
+  --ink: #eae7dd;
+  --ink-soft: #96a49c;
+  --line: #2d3b34;
+  --pine: #85b095;
+  --pine-soft: #638b79;
+  --accent-soft: #213229;
+  --danger: #df8b7b;
+  --warn: #d8ac60;
+
+  --surface-glass-alpha: 0.76;
+  --specular-top: rgba(255, 255, 255, 0.08);
+  --card-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.35),
+    0 12px 32px -12px rgba(0, 0, 0, 0.52);
+  --card-shadow-hover:
+    0 6px 14px -4px rgba(0, 0, 0, 0.45),
+    0 20px 42px -14px rgba(96, 152, 124, 0.22);
 
   --background: var(--paper);
   --foreground: var(--ink);
@@ -64,7 +88,7 @@
   --popover: var(--panel);
   --popover-foreground: var(--ink);
   --primary: var(--pine);
-  --primary-foreground: #121915;
+  --primary-foreground: #101713;
   --secondary: var(--panel-soft);
   --secondary-foreground: var(--ink);
   --muted: var(--panel-soft);
@@ -72,7 +96,92 @@
   --accent: var(--accent-soft);
   --accent-foreground: var(--ink);
   --destructive: var(--danger);
-  --destructive-foreground: #121915;
+  --destructive-foreground: #101713;
+  --border: var(--line);
+  --input: var(--line);
+  --ring: var(--pine-soft);
+}
+
+/* ============================================================================
+   AcgUI 灵感 · 二次元樱境主题（晴空樱境 Light / 夜樱星海 Dark）
+   ============================================================================ */
+html.effect-acg {
+  --paper: #fcf5f9;
+  --panel: #ffffff;
+  --panel-soft: #f7eaf1;
+  --ink: #2c2030;
+  --ink-soft: #6e5b75;
+  --line: #ebd3e1;
+  --pine: #c84a7c;
+  --pine-soft: #6fa7df;
+  --accent-soft: #fbe9f2;
+  --danger: #c63e56;
+  --warn: #b47324;
+
+  --surface-glass-alpha: 0.72;
+  --specular-top: rgba(255, 255, 255, 0.9);
+  --card-shadow:
+    0 2px 6px -1px rgba(200, 74, 124, 0.06),
+    0 14px 32px -12px rgba(186, 102, 150, 0.16);
+  --card-shadow-hover:
+    0 6px 16px -4px rgba(200, 74, 124, 0.14),
+    0 22px 44px -14px rgba(111, 167, 223, 0.24);
+
+  --background: var(--paper);
+  --foreground: var(--ink);
+  --card: var(--panel);
+  --card-foreground: var(--ink);
+  --popover: var(--panel);
+  --popover-foreground: var(--ink);
+  --primary: var(--pine);
+  --primary-foreground: #fff9fc;
+  --secondary: var(--panel-soft);
+  --secondary-foreground: var(--ink);
+  --muted: var(--panel-soft);
+  --muted-foreground: var(--ink-soft);
+  --accent: var(--accent-soft);
+  --accent-foreground: var(--ink);
+  --border: var(--line);
+  --input: var(--line);
+  --ring: var(--pine-soft);
+}
+
+html.dark.effect-acg {
+  --paper: #0f0f1f;
+  --panel: #18172e;
+  --panel-soft: #22203e;
+  --ink: #f4eef9;
+  --ink-soft: #a99ec4;
+  --line: #342f59;
+  --pine: #f28cb8;
+  --pine-soft: #85c5fb;
+  --accent-soft: #2b2246;
+  --danger: #f08398;
+  --warn: #e5b76b;
+
+  --surface-glass-alpha: 0.72;
+  --specular-top: rgba(255, 228, 244, 0.12);
+  --card-shadow:
+    0 2px 8px rgba(4, 4, 14, 0.45),
+    0 16px 38px -12px rgba(10, 8, 28, 0.72);
+  --card-shadow-hover:
+    0 6px 18px -4px rgba(242, 140, 184, 0.22),
+    0 22px 46px -14px rgba(133, 197, 251, 0.28);
+
+  --background: var(--paper);
+  --foreground: var(--ink);
+  --card: var(--panel);
+  --card-foreground: var(--ink);
+  --popover: var(--panel);
+  --popover-foreground: var(--ink);
+  --primary: var(--pine);
+  --primary-foreground: #140f24;
+  --secondary: var(--panel-soft);
+  --secondary-foreground: var(--ink);
+  --muted: var(--panel-soft);
+  --muted-foreground: var(--ink-soft);
+  --accent: var(--accent-soft);
+  --accent-foreground: var(--ink);
   --border: var(--line);
   --input: var(--line);
   --ring: var(--pine-soft);
@@ -121,6 +230,7 @@ html {
   background-color: var(--paper);
   color: var(--ink);
   color-scheme: light;
+  transition: background-color 0.4s ease, color 0.3s ease;
 }
 
 html.dark {
@@ -132,26 +242,236 @@ body {
     "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system,
     "Segoe UI", sans-serif;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
 }
 
 .font-display {
   font-family: var(--font-serif-display);
-  letter-spacing: -0.01em;
+  letter-spacing: -0.012em;
 }
 
-/* 反重力弥散渐变氛围层 */
+/* ============================================================================
+   全局玻璃卡片层次与微交互
+   ============================================================================ */
+.studio-card {
+  position: relative;
+  box-shadow: inset 0 1px 0 var(--specular-top), var(--card-shadow);
+  transition:
+    transform 0.26s cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 0.28s ease,
+    border-color 0.28s ease,
+    background-color 0.35s ease;
+}
+
+.studio-card:hover {
+  box-shadow: inset 0 1px 0 var(--specular-top), var(--card-shadow-hover);
+}
+
+.studio-card-lift:hover {
+  transform: translateY(-2px);
+}
+
+/* Studio Hero 横幅 */
+.studio-hero {
+  position: relative;
+  overflow: hidden;
+  border-radius: 1rem;
+  border: 1px solid color-mix(in srgb, var(--line) 82%, transparent);
+  background:
+    radial-gradient(120% 140% at 0% 0%, color-mix(in srgb, var(--accent-soft) 88%, transparent) 0%, transparent 56%),
+    radial-gradient(90% 120% at 100% 100%, color-mix(in srgb, var(--pine-soft) 14%, transparent) 0%, transparent 55%),
+    color-mix(in srgb, var(--panel) 80%, transparent);
+  backdrop-filter: blur(18px) saturate(1.25);
+  box-shadow: inset 0 1px 0 var(--specular-top), var(--card-shadow);
+}
+
+/* ============================================================================
+   氛围背景层：弥散极光、漂浮光球、纸纹噪点与 AcgUI 窗光
+   ============================================================================ */
 .ambient-aura {
   background:
-    radial-gradient(62% 52% at 14% 10%, rgba(100, 133, 117, 0.16) 0%, transparent 68%),
-    radial-gradient(48% 48% at 88% 16%, rgba(132, 184, 188, 0.18) 0%, transparent 65%),
-    radial-gradient(54% 46% at 72% 88%, rgba(226, 200, 152, 0.17) 0%, transparent 70%);
+    radial-gradient(58% 50% at 12% 8%, rgba(95, 134, 116, 0.20) 0%, transparent 66%),
+    radial-gradient(48% 48% at 88% 14%, rgba(118, 178, 184, 0.20) 0%, transparent 64%),
+    radial-gradient(56% 48% at 72% 90%, rgba(224, 194, 140, 0.22) 0%, transparent 68%),
+    radial-gradient(40% 40% at 32% 68%, rgba(146, 178, 152, 0.12) 0%, transparent 65%);
 }
 
 .dark .ambient-aura {
   background:
-    radial-gradient(60% 50% at 14% 10%, rgba(74, 148, 118, 0.20) 0%, transparent 68%),
-    radial-gradient(48% 48% at 86% 18%, rgba(56, 132, 168, 0.16) 0%, transparent 66%),
-    radial-gradient(56% 48% at 68% 90%, rgba(114, 128, 198, 0.13) 0%, transparent 70%);
+    radial-gradient(58% 50% at 12% 10%, rgba(68, 148, 114, 0.24) 0%, transparent 66%),
+    radial-gradient(48% 48% at 86% 16%, rgba(56, 136, 172, 0.20) 0%, transparent 65%),
+    radial-gradient(56% 48% at 68% 92%, rgba(118, 132, 206, 0.16) 0%, transparent 68%);
+}
+
+.ambient-aura-acg {
+  background:
+    radial-gradient(56% 52% at 10% 8%, rgba(248, 152, 188, 0.34) 0%, transparent 64%),
+    radial-gradient(52% 48% at 88% 14%, rgba(132, 198, 244, 0.32) 0%, transparent 64%),
+    radial-gradient(58% 50% at 62% 92%, rgba(254, 206, 172, 0.28) 0%, transparent 68%),
+    radial-gradient(42% 42% at 34% 62%, rgba(226, 176, 242, 0.20) 0%, transparent 64%);
+}
+
+.dark .ambient-aura-acg {
+  background:
+    radial-gradient(58% 52% at 14% 12%, rgba(232, 114, 174, 0.28) 0%, transparent 64%),
+    radial-gradient(52% 48% at 86% 16%, rgba(92, 166, 240, 0.26) 0%, transparent 64%),
+    radial-gradient(58% 50% at 64% 92%, rgba(154, 118, 232, 0.24) 0%, transparent 68%),
+    radial-gradient(38% 38% at 38% 48%, rgba(244, 162, 208, 0.12) 0%, transparent 64%);
+}
+
+/* 慢漂浮体积光球 */
+.ambient-orb {
+  position: absolute;
+  border-radius: 9999px;
+  filter: blur(72px);
+  opacity: 0.45;
+  will-change: transform;
+}
+
+.ambient-orb-1 {
+  top: -8%;
+  left: 6%;
+  width: 34rem;
+  height: 34rem;
+  background: radial-gradient(circle, rgba(95, 148, 122, 0.42), transparent 70%);
+  animation: orb-float-a 26s ease-in-out infinite;
+}
+
+.ambient-orb-2 {
+  top: 22%;
+  right: -6%;
+  width: 30rem;
+  height: 30rem;
+  background: radial-gradient(circle, rgba(114, 182, 192, 0.36), transparent 70%);
+  animation: orb-float-b 31s ease-in-out infinite;
+}
+
+.ambient-orb-3 {
+  bottom: -12%;
+  left: 34%;
+  width: 32rem;
+  height: 28rem;
+  background: radial-gradient(circle, rgba(222, 188, 134, 0.34), transparent 70%);
+  animation: orb-float-c 28s ease-in-out infinite;
+}
+
+.dark .ambient-orb {
+  opacity: 0.32;
+}
+
+html.effect-acg .ambient-orb-1 {
+  background: radial-gradient(circle, rgba(248, 138, 182, 0.56), transparent 68%);
+  opacity: 0.52;
+}
+
+html.effect-acg .ambient-orb-2 {
+  background: radial-gradient(circle, rgba(120, 194, 248, 0.52), transparent 68%);
+  opacity: 0.48;
+}
+
+html.effect-acg .ambient-orb-3 {
+  background: radial-gradient(circle, rgba(212, 162, 246, 0.44), transparent 68%);
+  opacity: 0.45;
+}
+
+/* AcgUI 动漫斜射窗光 */
+.acg-sunbeams {
+  position: absolute;
+  inset: -15%;
+  background:
+    linear-gradient(122deg, transparent 18%, rgba(255, 244, 250, 0.34) 26%, transparent 34%),
+    linear-gradient(122deg, transparent 44%, rgba(255, 224, 238, 0.24) 51%, transparent 59%),
+    linear-gradient(122deg, transparent 68%, rgba(208, 238, 255, 0.22) 74%, transparent 82%);
+  filter: blur(18px);
+  animation: acg-beam-sway 18s ease-in-out infinite;
+}
+
+.dark .acg-sunbeams {
+  background:
+    linear-gradient(122deg, transparent 18%, rgba(244, 174, 214, 0.10) 26%, transparent 34%),
+    linear-gradient(122deg, transparent 48%, rgba(144, 202, 252, 0.10) 55%, transparent 63%);
+}
+
+/* 细腻纸面/星尘颗粒纹理 */
+.ambient-grain {
+  opacity: 0.032;
+  background-image: radial-gradient(rgba(38, 49, 43, 0.7) 0.55px, transparent 0.55px);
+  background-size: 18px 18px;
+}
+
+.dark .ambient-grain {
+  opacity: 0.045;
+  background-image: radial-gradient(rgba(235, 242, 238, 0.65) 0.55px, transparent 0.55px);
+}
+
+/* ============================================================================
+   AcgUI 流光边框（对应 Border 组件）& 呼吸微光（对应 Breathing 组件）
+   ============================================================================ */
+html.effect-acg [data-slot="card"]::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  padding: 1.5px;
+  background: conic-gradient(
+    from var(--acg-angle),
+    rgba(244, 134, 178, 0.72),
+    rgba(130, 198, 248, 0.72),
+    rgba(214, 166, 246, 0.68),
+    rgba(255, 208, 168, 0.68),
+    rgba(244, 134, 178, 0.72)
+  );
+  -webkit-mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.3s ease;
+  animation: acg-border-spin 4.8s linear infinite;
+}
+
+html.effect-acg [data-slot="card"]:hover::before {
+  opacity: 1;
+}
+
+html.effect-acg .acg-breathe {
+  animation: acg-halo-breathe 3.2s ease-in-out infinite;
+}
+
+html.effect-acg .acg-btn-glow {
+  box-shadow:
+    0 2px 10px -2px rgba(200, 74, 124, 0.32),
+    0 0 0 1px rgba(244, 146, 186, 0.25);
+}
+
+html.dark.effect-acg .acg-btn-glow {
+  box-shadow:
+    0 2px 14px -2px rgba(242, 140, 184, 0.34),
+    0 0 0 1px rgba(133, 197, 251, 0.26);
+}
+
+/* ============================================================================
+   页面切换动效与关键帧
+   ============================================================================ */
+.page-fade-enter-active,
+.page-fade-leave-active {
+  transition: opacity 0.18s ease, transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.page-fade-enter-from {
+  opacity: 0;
+  transform: translateY(6px);
+}
+
+.page-fade-leave-to {
+  opacity: 0;
+  transform: translateY(-4px);
 }
 
 @keyframes aura-drift {
@@ -159,7 +479,40 @@ body {
     transform: translate3d(0, 0, 0) scale(1);
   }
   50% {
-    transform: translate3d(1.2%, -1.2%, 0) scale(1.03);
+    transform: translate3d(1.4%, -1.4%, 0) scale(1.035);
+  }
+}
+
+@keyframes orb-float-a {
+  0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
+  50% { transform: translate3d(4%, 6%, 0) scale(1.08); }
+}
+
+@keyframes orb-float-b {
+  0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
+  50% { transform: translate3d(-5%, -4%, 0) scale(1.06); }
+}
+
+@keyframes orb-float-c {
+  0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
+  50% { transform: translate3d(3%, -5%, 0) scale(1.09); }
+}
+
+@keyframes acg-beam-sway {
+  0%, 100% { transform: translate3d(0, 0, 0); opacity: 0.72; }
+  50% { transform: translate3d(2.5%, 1%, 0); opacity: 0.96; }
+}
+
+@keyframes acg-border-spin {
+  to { --acg-angle: 360deg; }
+}
+
+@keyframes acg-halo-breathe {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(242, 140, 184, 0.32), 0 4px 14px -2px rgba(133, 197, 251, 0.28);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(242, 140, 184, 0.14), 0 6px 20px -2px rgba(133, 197, 251, 0.44);
   }
 }
 
@@ -167,58 +520,36 @@ body {
   animation: aura-drift 22s ease-in-out infinite;
 }
 
-/* AcgUI 灵感二次元樱境特效层（保留暖纸白/墨绿主色板，仅叠加樱空光晕、流光边框与呼吸微光） */
-.ambient-aura-acg {
-  background:
-    radial-gradient(58% 50% at 14% 12%, rgba(246, 168, 194, 0.24) 0%, transparent 66%),
-    radial-gradient(50% 48% at 86% 18%, rgba(146, 208, 236, 0.22) 0%, transparent 66%),
-    radial-gradient(54% 46% at 64% 88%, rgba(250, 212, 168, 0.20) 0%, transparent 70%);
+/* 精致滚动条 */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
 }
 
-.dark .ambient-aura-acg {
-  background:
-    radial-gradient(58% 50% at 16% 14%, rgba(226, 134, 178, 0.20) 0%, transparent 66%),
-    radial-gradient(50% 48% at 86% 18%, rgba(102, 168, 224, 0.18) 0%, transparent 66%),
-    radial-gradient(54% 46% at 64% 88%, rgba(164, 132, 220, 0.16) 0%, transparent 70%);
+::-webkit-scrollbar-track {
+  background: transparent;
 }
 
-@keyframes acg-halo-breathe {
-  0%, 100% {
-    box-shadow: 0 0 0 0 rgba(242, 152, 178, 0.22), 0 2px 10px -2px rgba(124, 194, 228, 0.25);
-  }
-  50% {
-    box-shadow: 0 0 0 5px rgba(242, 152, 178, 0.14), 0 4px 16px -2px rgba(124, 194, 228, 0.36);
-  }
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--ink-soft) 28%, transparent);
+  border-radius: 9999px;
 }
 
-@keyframes acg-border-shimmer {
-  0%, 100% {
-    border-color: rgba(242, 152, 178, 0.55);
-    box-shadow: 0 4px 20px -6px rgba(242, 152, 178, 0.26), 0 0 0 1px rgba(142, 206, 234, 0.18);
-  }
-  50% {
-    border-color: rgba(132, 198, 230, 0.62);
-    box-shadow: 0 6px 22px -6px rgba(132, 198, 230, 0.28), 0 0 0 1px rgba(242, 152, 178, 0.22);
-  }
-}
-
-html.effect-acg [data-slot="card"] {
-  transition: border-color 0.28s ease, box-shadow 0.28s ease;
-}
-
-html.effect-acg [data-slot="card"]:hover {
-  animation: acg-border-shimmer 3.2s ease-in-out infinite;
-}
-
-html.effect-acg .acg-breathe {
-  animation: acg-halo-breathe 3.4s ease-in-out infinite;
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--pine) 48%, transparent);
 }
 
 @media (prefers-reduced-motion: reduce) {
   .ambient-aura-animated,
-  html.effect-acg [data-slot="card"]:hover,
+  .ambient-orb,
+  .acg-sunbeams,
+  html.effect-acg [data-slot="card"]::before,
   html.effect-acg .acg-breathe {
     animation: none;
+  }
+  .page-fade-enter-active,
+  .page-fade-leave-active {
+    transition: none;
   }
 }
 
