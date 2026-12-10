@@ -4,6 +4,7 @@ export const router = createRouter({
   routes: [
     { path: '/', name: 'dashboard', component: () => import('../views/DashboardView.vue') },
     { path: '/library', name: 'library', component: () => import('../views/LibraryView.vue') },
+    { path: '/library/merge', name: 'book-merge', component: () => import('../views/BookMergeView.vue') },
     { path: '/translate', name: 'translation', component: () => import('../views/TranslationStudioView.vue') },
     { path: '/models', name: 'models', component: () => import('../views/ModelCenterView.vue') },
     { path: '/schedule', name: 'schedule', component: () => import('../views/ScheduleQueueView.vue') },

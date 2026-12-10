@@ -1,0 +1,5 @@
+# Optional: "reference-assisted translation" in the EPUB merge workspace.
+# Install in the same virtual environment as the WebUI.
+onnxruntime>=1.17,<2
+tokenizers>=0.19,<1
+safetensors>=0.4,<1

@@ -70,6 +70,20 @@ If port `8723` is in use, set `BBM_WEBUI_PORT` to another port before launching.
 
 Translation options include a glossary, segmentation for long paragraphs, and source-first, translation-first, or translation-only output. The dashboard shows active jobs, and the translation workspace provides progress, logs, and run history.
 
+### Merge an English original and a published Chinese edition
+
+Open **Library → Merge bilingual book → Automatic merge**. Upload or select both EPUBs, choose a quality level and display granularity, then try the first two chapters or merge the whole book. The workflow matches chapters and passages, reuses published text where supported, and translates recoverable gaps when a model is available. Unresolved passages retain the English original. Download the EPUB and a quality report with each passage's origins, or open the result in Layout Studio. Unfinished jobs resume from their latest saved chapter.
+
+Install an embedding model in the WebUI's Python environment from the project root:
+
+```sh
+python -m pip install -r requirements-alignment.txt
+python -m webui.local_llm.reference_setup                   # E5, about 135 MB
+python -m webui.local_llm.reference_setup --model labse     # Optional LaBSE, about 488 MB
+```
+
+E5 is the default. High quality mode uses paragraph boundaries and a bounded model review for uncertain matches. Start a local translation model in Model Center for review and gap translation. If you have a local Ollama instruction model, setting `BBM_MERGE_REVIEW_MODEL` before starting WebUI uses it for semantic review. Keep **Local only** for offline use. Choosing a configured cloud profile explicitly sends the selected excerpts to that provider for review or translation. Embeddings still run locally. The existing assisted and manual modes are also available.
+
 Layout Studio checks EPUB structure before export. It can also run [EPUBCheck](https://github.com/w3c/epubcheck) if the `epubcheck` command is available, or if `BBM_EPUBCHECK_JAR` points to an EPUBCheck JAR and Java is available. To export AZW3 or MOBI, make Calibre's `ebook-convert` available on the machine running the WebUI. EPUB export works independently of Calibre.
 
 ### Access from another device on Tailscale
