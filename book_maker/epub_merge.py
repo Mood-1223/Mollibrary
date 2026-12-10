@@ -443,7 +443,7 @@ def export_edition(source: Path, translation: Path, source_rev: str, translation
             if not result.ok:
                 raise MergeError("The original EPUB or the merged output failed EPUB structure validation.")
             check()
-            suffix = uuid4().hex[:12] if run_id is None else run_id
+            suffix = (uuid4().hex if run_id is None else run_id)[:12]
             name = f"{source.stem}_bilingual_layout_{suffix}.epub"
             if run_id is None:
                 os.link(temp, source.with_name(name))

@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { onBeforeRouteLeave } from 'vue-router'
-import { ArrowLeft, Download, LoaderCircle, Play } from 'lucide-vue-next'
+import { ArrowLeft, Download, LoaderCircle, Play, Upload, X } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import BookReferencePanel from '../components/BookReferencePanel.vue'
 import { Badge } from '@/components/ui/badge'
@@ -49,6 +49,8 @@ const cloudProfiles = ref<CloudProfile[]>([])
 const cloudProfile = ref('')
 const uploading = ref<'source' | 'translation' | null>(null)
 const uploadProgress = ref(0)
+const sourceFileInput = ref<HTMLInputElement | null>(null)
+const translationFileInput = ref<HTMLInputElement | null>(null)
 const granularity = ref<AutoGranularity>('paragraph')
 const chapterLimit = ref(1)
 const autoJob = ref<AutoJob | null>(null)
@@ -268,6 +270,12 @@ watch([source, translation], () => {
   notice.value = ''
   error.value = ''
   preview.value = null
+  if (autoJob.value && autoJob.value.status !== 'running') {
+    clearTimeout(autoTimer)
+    localStorage.removeItem(autoJobKey)
+    autoJob.value = null
+    autoError.value = ''
+  }
 })
 watch([source, translation, mode], () => {
   if (mode.value === 'auto' && source.value && translation.value && source.value !== translation.value
@@ -431,7 +439,12 @@ async function exportBook(): Promise<void> {
               <option value="">{{ t('bookMerge.choose') }}</option>
               <option v-for="name in books" :key="name" :value="name">{{ name }}</option>
             </select>
-            <input type="file" accept=".epub,application/epub+zip" :aria-label="t('bookMerge.autoUploadSource')" class="text-xs text-ink-soft" @change="uploadEdition($event, 'source')" />
+            <div class="flex items-center gap-2 pt-0.5">
+              <input ref="sourceFileInput" type="file" accept=".epub,application/epub+zip" :aria-label="t('bookMerge.autoUploadSource')" class="sr-only" @change="uploadEdition($event, 'source')" />
+              <Button type="button" variant="outline" size="sm" @click="sourceFileInput?.click()">
+                <Upload class="size-3.5" />{{ t('bookMerge.autoUploadSource') }}
+              </Button>
+            </div>
           </label>
           <label class="grid gap-1 text-sm">
             {{ t('bookMerge.translation') }}
@@ -439,11 +452,16 @@ async function exportBook(): Promise<void> {
               <option value="">{{ t('bookMerge.choose') }}</option>
               <option v-for="name in editions" :key="name" :value="name" :disabled="name === source">{{ name }}</option>
             </select>
-            <input type="file" accept=".epub,application/epub+zip" :aria-label="t('bookMerge.autoUploadTranslation')" class="text-xs text-ink-soft" @change="uploadEdition($event, 'translation')" />
+            <div class="flex items-center gap-2 pt-0.5">
+              <input ref="translationFileInput" type="file" accept=".epub,application/epub+zip" :aria-label="t('bookMerge.autoUploadTranslation')" class="sr-only" @change="uploadEdition($event, 'translation')" />
+              <Button type="button" variant="outline" size="sm" @click="translationFileInput?.click()">
+                <Upload class="size-3.5" />{{ t('bookMerge.autoUploadTranslation') }}
+              </Button>
+            </div>
           </label>
         </fieldset>
         <div class="flex flex-wrap gap-2">
-          <Button :disabled="loading || !!busy || referenceBusy || !source || !translation || source === translation" @click="loadBooks">
+          <Button :disabled="loading || !!busy || referenceBusy || autoActive || !source || !translation || source === translation" @click="loadBooks">
             <LoaderCircle v-if="busy === 'books'" class="size-4 animate-spin" />{{ t('bookMerge.loadBooks') }}
           </Button>
           <Button v-if="count || referenceDrafts" variant="outline" :disabled="!!busy || referenceBusy" @click="resetBooks">{{ t('bookMerge.resetBooks') }}</Button>
@@ -545,7 +563,12 @@ async function exportBook(): Promise<void> {
           <p v-if="autoJob.error" role="alert" class="text-sm text-danger">{{ autoJob.error }}</p>
         </div>
         <div v-if="autoJob?.result" role="status" class="space-y-3 rounded-md bg-accent-soft p-3">
-          <p class="break-all text-sm font-medium">{{ autoOutputName }}</p>
+          <div class="flex items-start justify-between gap-2">
+            <p class="break-all text-sm font-medium">{{ autoOutputName }}</p>
+            <Button variant="ghost" size="icon-sm" :aria-label="t('common.close')" @click="discardAutoStatus">
+              <X class="size-3.5" />
+            </Button>
+          </div>
           <p class="text-sm">{{ t('bookMerge.autoResult', { seconds: autoJob.result.report.seconds }) }}</p>
           <div class="grid grid-cols-2 gap-2 sm:grid-cols-3">
             <div v-for="stat in autoStats" :key="stat.key" class="rounded-md border border-line bg-panel p-2">

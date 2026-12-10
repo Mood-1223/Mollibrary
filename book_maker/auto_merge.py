@@ -150,13 +150,19 @@ def chapter_ranges(left, right, left_toc, right_toc, encode, model):
     return reference_align._optimal(n, m, candidates)
 
 
+_LANG_ALIASES = {"en": "en", "eng": "en", "zh": "zh", "zho": "zh", "chi": "zh"}
+
+
 def _paragraph_frames(source, target, lrows, rrows, encode, model):
     if len(source) != 1 or len(target) != 1 or max(
             len(source[0].paragraphs), len(target[0].paragraphs)) > reference_align.MAX_CHAPTER_BLOCKS:
         return []
     minimum = .84 if model == "e5" else .62
-    plan = reference_align.align_chapter(None, source[0], target[0], encode=encode,
-                                         floor=.77 if model == "e5" else .51)
+    try:
+        plan = reference_align.align_chapter(None, source[0], target[0], encode=encode,
+                                             floor=.77 if model == "e5" else .51)
+    except epub.MergeError:
+        return []
     first, second = defaultdict(list), defaultdict(list)
     for index, row in enumerate(lrows):
         first[row.block].append(index)
@@ -317,7 +323,7 @@ def merge_books(source: Path, translation: Path, request: dict, encode, checkpoi
         if not left or not right:
             raise epub.MergeError("无法从原版或译本提取正文 / No usable body text found.")
         languages = (epub.book_language(original), epub.book_language(published))
-        if any(lang and lang.lower().replace("_", "-").split("-")[0] != expected
+        if any(lang and _LANG_ALIASES.get(lang.lower().replace("_", "-").split("-")[0]) != expected
                for lang, expected in zip(languages, ("en", "zh"))):
             raise epub.MergeError("请选择英文原版和中文译本 / Select the English original and Chinese edition.")
         if any(c.bilingual for c in left):

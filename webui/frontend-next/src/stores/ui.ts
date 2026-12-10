@@ -3,7 +3,7 @@ import { ref } from 'vue'
 import { setLocale, type Locale } from '../i18n'
 
 export type Theme = 'light' | 'dark'
-export type AmbientEffect = 'antigravity' | 'snow' | 'off'
+export type AmbientEffect = 'antigravity' | 'snow' | 'acg' | 'off'
 
 const STORAGE_KEY = 'mollibrary.ui.v1'
 
@@ -25,6 +25,8 @@ export const useUiStore = defineStore('ui', () => {
 
   function apply(): void {
     document.documentElement.classList.toggle('dark', theme.value === 'dark')
+    document.documentElement.classList.toggle('effect-acg', effect.value === 'acg')
+    document.documentElement.dataset.effect = effect.value
     document.documentElement.setAttribute('lang', locale.value)
     setLocale(locale.value)
   }
@@ -49,7 +51,7 @@ export const useUiStore = defineStore('ui', () => {
         const data = JSON.parse(raw) as PersistedUi
         if (data.theme === 'light' || data.theme === 'dark') theme.value = data.theme
         if (data.locale === 'zh-CN' || data.locale === 'en') locale.value = data.locale
-        if (data.effect === 'antigravity' || data.effect === 'snow' || data.effect === 'off') {
+        if (data.effect === 'antigravity' || data.effect === 'snow' || data.effect === 'acg' || data.effect === 'off') {
           effect.value = data.effect
         }
       }
@@ -77,11 +79,12 @@ export const useUiStore = defineStore('ui', () => {
 
   function setEffect(next: AmbientEffect): void {
     effect.value = next
+    apply()
     persist()
   }
 
   function cycleEffect(): void {
-    const order: AmbientEffect[] = ['antigravity', 'snow', 'off']
+    const order: AmbientEffect[] = ['antigravity', 'snow', 'acg', 'off']
     const next = order[(order.indexOf(effect.value) + 1) % order.length]!
     setEffect(next)
   }
