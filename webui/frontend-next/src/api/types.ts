@@ -1,3 +1,11 @@
+export interface TailscaleAccess {
+  enabled: boolean
+  active: boolean
+  supported: boolean
+  editable: boolean
+  url: string | null
+}
+
 export interface ServerInfo {
   version: string
   books_dir: string

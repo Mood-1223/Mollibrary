@@ -120,9 +120,10 @@ const localModelMismatch = computed(() =>
   && !!activeLocalModelKey.value
   && selectedLocalModelKey.value !== activeLocalModelKey.value)
 const startDisabled = computed(() =>
-  loading.value || busy.value || running.value || localHealthLoading.value
-  || localSetupRunning.value || switchingCloudProfile.value || !form.book
-  || (form.model_source === 'local' && (!localHealth.value?.available || !localHealth.value?.healthy || localModelMismatch.value)),
+  loading.value || busy.value || running.value || !form.book
+  || (form.model_source === 'cloud' && switchingCloudProfile.value)
+  || (form.model_source === 'local' && (localHealthLoading.value || localSetupRunning.value
+    || !localHealth.value?.available || !localHealth.value?.healthy || localModelMismatch.value)),
 )
 const modelSummary = computed(() => {
   if (form.model_source === 'local') {
@@ -357,7 +358,7 @@ async function startTask(): Promise<void> {
   try {
     const status = await api.startTask(buildPayload())
     task.status = status
-    await task.hydrateLogs()
+    void task.hydrateLogs()
   } catch (err) {
     pageError.value = errorMessage(err)
   } finally {
@@ -499,7 +500,7 @@ async function revealOutputFolder(name: string): Promise<void> {
                   </Button>
                 </div>
                 <div v-if="localSetup.state === 'running'" class="space-y-1.5">
-                  <p class="text-xs text-ink-soft">{{ localProgressText }}</p>
+                  <p class="text-xs text-ink-soft">{{ localModel.setupStatusUnavailable ? t('models.setupRetrying') : localProgressText }}</p>
                   <Progress
                     v-if="localSetup.progress?.stage === 'download' && (localSetup.progress?.total ?? 0) > 0"
                     :model-value="localSetup.progress?.pct ?? 0"
@@ -663,7 +664,10 @@ async function revealOutputFolder(name: string): Promise<void> {
                 <Square class="size-4" />{{ t('studio.stop') }}
               </Button>
             </div>
-            <p v-if="form.model_source === 'local' && localModelMismatch" class="text-xs text-warn">
+            <p v-if="running" role="status" class="text-xs text-ink-soft">{{ t('studio.startRunning') }}</p>
+            <p v-else-if="form.model_source === 'cloud' && switchingCloudProfile" role="status" class="text-xs text-ink-soft">{{ t('studio.startSwitchingProfile') }}</p>
+            <p v-else-if="form.model_source === 'local' && (localHealthLoading || localSetupRunning)" role="status" class="text-xs text-ink-soft">{{ t('studio.startWaitingModel') }}</p>
+            <p v-else-if="form.model_source === 'local' && localModelMismatch" class="text-xs text-warn">
               {{ t('studio.localModelNotLoaded') }}
             </p>
             <p v-else-if="form.model_source === 'local' && !localHealth?.healthy" class="text-xs text-warn">

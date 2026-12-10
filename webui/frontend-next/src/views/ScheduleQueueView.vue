@@ -44,6 +44,7 @@ const queueDirty = ref(false)
 const loading = ref(true)
 const savingWindow = ref(false)
 const savingQueue = ref(false)
+const loadingDefaults = ref(false)
 const adding = ref(false)
 const error = ref('')
 const notice = ref('')
@@ -137,6 +138,14 @@ async function loadInitial(): Promise<void> {
   }
   if (!newTask.book) newTask.book = books.value.find((book) => !book.has_bilingual)?.name || ''
   loading.value = false
+}
+
+async function retryQueueDefaults(): Promise<void> {
+  loadingDefaults.value = true
+  error.value = ''
+  try { config.value = await api.config() }
+  catch (err) { error.value = errorMessage(err) }
+  finally { loadingDefaults.value = false }
 }
 
 async function pollSchedule(): Promise<void> {
@@ -437,12 +446,17 @@ onBeforeUnmount(() => {
               <Button type="button" variant="outline" :disabled="queueLocked || !newTask.book || !config" @click="addBook">
                 <Plus class="size-4" />{{ t('schedule.addBook') }}
               </Button>
-              <Button type="button" :disabled="queueLocked || !config || !queueDirty" @click="void saveQueue()">
+              <Button type="button" :disabled="queueLocked || !queueDirty" @click="void saveQueue()">
                 <LoaderCircle v-if="savingQueue" class="size-4 animate-spin" />
                 <Save v-else class="size-4" />{{ t('schedule.saveQueue') }}
               </Button>
             </div>
             <p v-if="scheduledTaskRunning" class="text-xs text-warn">{{ t('schedule.queueLocked') }}</p>
+            <div v-else-if="!loading && !config" class="flex flex-wrap items-center gap-2 text-xs text-warn" role="status">
+              {{ t('schedule.queueConfigMissing') }}
+              <Button size="sm" variant="outline" :disabled="loadingDefaults" @click="retryQueueDefaults">{{ loadingDefaults ? t('common.loading') : t('common.retry') }}</Button>
+            </div>
+            <p v-else-if="!loading && !savingQueue && !queueDirty" class="text-xs text-ink-soft">{{ t('schedule.queueNoChanges') }}</p>
 
             <ol v-if="queue.length" class="space-y-2" aria-label="Scheduled translation queue">
               <li v-for="(item, index) in queue" :key="`${item.book}-${index}`" class="flex min-w-0 items-center gap-2 rounded-md border border-line p-2.5">

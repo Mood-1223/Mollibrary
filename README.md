@@ -63,7 +63,7 @@ If port `8723` is in use, set `BBM_WEBUI_PORT` to another port before launching.
 ## Translate a book
 
 1. In **Model center**, start a local translation model or save and test an OpenAI-compatible cloud profile. Enter the provider's API base, model name, and API key for a cloud profile.
-2. In **Library**, upload an EPUB, TXT, or SRT file. EPUBs support chapter selection.
+2. In **Library**, upload an EPUB, TXT, SRT, MOBI, or AZW3 file. DRM-free MOBI and AZW3 files are converted to EPUB with Calibre on the WebUI server. EPUBs support chapter selection.
 3. In **Translation**, choose the source and target languages, model, and which chapters to translate when available. Start with a trial to check a few paragraphs. Trial output is saved separately from the full translation.
 4. Start the translation or add books to **Queue and schedule**. Scheduled runs use the server's clock, support overnight windows, and resume from a checkpoint in the next window. Keep the WebUI and the selected model service available during scheduled runs.
 5. Read or download the result from the library. In **Layout studio**, adjust typography, margins, and reading order for a bilingual EPUB, preview the changes, and export a new copy using the existing translation.
@@ -71,6 +71,14 @@ If port `8723` is in use, set `BBM_WEBUI_PORT` to another port before launching.
 Translation options include a glossary, segmentation for long paragraphs, and source-first, translation-first, or translation-only output. The dashboard shows active jobs, and the translation workspace provides progress, logs, and run history.
 
 Layout Studio checks EPUB structure before export. It can also run [EPUBCheck](https://github.com/w3c/epubcheck) if the `epubcheck` command is available, or if `BBM_EPUBCHECK_JAR` points to an EPUBCheck JAR and Java is available. To export AZW3 or MOBI, make Calibre's `ebook-convert` available on the machine running the WebUI. EPUB export works independently of Calibre.
+
+### Access from another device on Tailscale
+
+1. Connect the server and the client to Tailscale. Start Mollibrary with the launcher from a terminal on the server.
+2. Open the local WebUI at `http://127.0.0.1:8723/`, then select **Settings → Network → Enable Tailscale access**. Restart using the same launcher, or restart the WebUI service if you run it as a service.
+3. On the client, open the Tailscale URL shown in Settings. From there, choose a model, upload a book, and translate in the WebUI.
+
+This adds an HTTP listener on the server's Tailscale IPv4 address. Access is governed by your Tailscale rules, since Mollibrary has no separate sign-in. The local URL remains available and the setting is reused on later launches.
 
 ## Process a PDF
 

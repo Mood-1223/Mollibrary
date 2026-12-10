@@ -229,6 +229,7 @@ onUnmounted(() => {
       <label v-for="format in ['azw3', 'mobi']" :key="format" class="flex items-center gap-2 text-sm">
         <input type="checkbox" :checked="formats.includes(format)" :disabled="active || pending || !canCalibre" @change="toggleFormat(format)" />{{ format.toUpperCase() }}
       </label>
+      <p v-if="!canCalibre" class="text-xs text-ink-soft">{{ t('review.calibreRequired') }}</p>
       <Button :disabled="active || pending || dirty" @click="run(false)">{{ t('review.visionBuild') }}</Button>
       <a v-for="format in completedFormats" :key="format" :href="documentApi.downloadUrl(docId, format)"
         class="rounded border border-line px-3 py-2 text-sm">{{ t('review.download', { format: format.toUpperCase() }) }}</a>

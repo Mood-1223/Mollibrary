@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { ArrowLeft, ChevronLeft, ChevronRight, CircleCheck, Download, RotateCcw, Save, Sparkles, Undo2 } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -39,6 +39,8 @@ const info = ref<Record<string, unknown> | null>(null)
 
 const blocks = computed(() => bundle.value?.blocks || [])
 const dirtyBlocks = computed(() => blocks.value.filter((block) => (edits.value[block.block_id] ?? '') !== String(block.effective_text ?? '')))
+const pageBusy = computed(() => loadingPage.value || saving.value || actionBusy.value)
+const reviewActionBlocked = computed(() => !bundle.value || pageBusy.value || !!dirtyBlocks.value.length)
 const pageState = computed(() => bundle.value?.page_state || null)
 const diffMap = computed(() => new Map((bundle.value?.diff || []).map((item) => [item.block_id, item.ops || []])))
 const progress = computed(() => review.value?.progress)
@@ -76,24 +78,29 @@ async function loadList(): Promise<void> {
       filter: filter.value === 'needs' ? 'needs_review' : undefined,
     })
     review.value = result
-    if (!bundle.value || !result.pages.some((item) => item.page_number === currentPage.value)) {
+    if (!dirtyBlocks.value.length && (!bundle.value || !result.pages.some((item) => item.page_number === currentPage.value))) {
       const initial = Number(route.query.page)
-      currentPage.value = result.pages.some((item) => item.page_number === initial) ? initial : (result.pages[0]?.page_number ?? 0)
-      await loadPage(currentPage.value)
+      const next = result.pages.some((item) => item.page_number === initial) ? initial : result.pages[0]?.page_number
+      if (next != null) await loadPage(next)
     }
   } catch (cause) { notifyError(cause) }
   finally { loadingList.value = false }
 }
 
-async function loadPage(nextPage: number): Promise<void> {
-  if (!docId.value || !Number.isFinite(nextPage) || nextPage < 0) return
-  if (nextPage !== currentPage.value && dirtyBlocks.value.length && !window.confirm(t('review.discardChanges'))) return
+async function loadPage(nextPage: number, savedBlock?: string): Promise<void> {
+  if (!docId.value || loadingPage.value || !Number.isFinite(nextPage) || nextPage < 0) return
+  const switching = bundle.value !== null && nextPage !== currentPage.value
+  if (switching && (pageBusy.value || (dirtyBlocks.value.length && !window.confirm(t('review.discardChanges'))))) return
+  const drafts = savedBlock ? dirtyBlocks.value
+    .filter((block) => block.block_id !== savedBlock)
+    .map((block) => [block.block_id, edits.value[block.block_id] ?? ''] as const) : []
   loadingPage.value = true
   error.value = ''
   try {
     bundle.value = await documentApi.blocks(docId.value, nextPage)
     currentPage.value = bundle.value.page_number
     edits.value = Object.fromEntries(bundle.value.blocks.map((block) => [block.block_id, text(block.effective_text)]))
+    for (const [id, draft] of drafts) edits.value[id] = draft
     selectedBlockId.value = ''
     imageWidth.value = 0
     await router.replace({ query: { ...route.query, page: String(currentPage.value) } })
@@ -102,7 +109,7 @@ async function loadPage(nextPage: number): Promise<void> {
 }
 
 async function savePage(): Promise<void> {
-  if (!dirtyBlocks.value.length) return
+  if (pageBusy.value || !dirtyBlocks.value.length) return
   saving.value = true
   error.value = ''
   try {
@@ -116,16 +123,20 @@ async function savePage(): Promise<void> {
 }
 
 async function saveBlock(block: DocumentBlock): Promise<void> {
+  if (pageBusy.value) return
+  saving.value = true
   const value = edits.value[block.block_id] ?? ''
   try {
     await documentApi.saveCorrection({ doc_id: docId.value, page_number: currentPage.value, block_id: block.block_id, text: value })
     notice.value = t('review.blockSaved')
-    await loadPage(currentPage.value)
+    await loadPage(currentPage.value, block.block_id)
     await loadList()
   } catch (cause) { notifyError(cause) }
+  finally { saving.value = false }
 }
 
 async function changeStatus(next: string): Promise<void> {
+  if (reviewActionBlocked.value) return
   let reason: string | undefined
   if (next === 'flagged') {
     reason = window.prompt(t('review.flagReasonPrompt')) || undefined
@@ -142,6 +153,7 @@ async function changeStatus(next: string): Promise<void> {
 }
 
 async function revertPage(): Promise<void> {
+  if (reviewActionBlocked.value) return
   if (!window.confirm(t('review.revertConfirm'))) return
   actionBusy.value = true
   try {
@@ -154,6 +166,7 @@ async function revertPage(): Promise<void> {
 }
 
 async function revertLlm(): Promise<void> {
+  if (reviewActionBlocked.value) return
   if (!window.confirm(t('review.revertLlmConfirm'))) return
   actionBusy.value = true
   try {
@@ -165,6 +178,7 @@ async function revertLlm(): Promise<void> {
 }
 
 async function proofreadPage(): Promise<void> {
+  if (reviewActionBlocked.value) return
   if (!window.confirm(t('review.proofreadConfirm'))) return
   actionBusy.value = true
   try {
@@ -177,6 +191,7 @@ async function proofreadPage(): Promise<void> {
 }
 
 async function build(): Promise<void> {
+  if (reviewActionBlocked.value || !buildFormats.value.length) return
   actionBusy.value = true
   error.value = ''
   try {
@@ -217,11 +232,12 @@ function toggleFormat(format: string): void {
 
 function onKey(event: KeyboardEvent): void {
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') { event.preventDefault(); void savePage() }
-  else if (event.altKey && event.key === 'ArrowLeft' && bundle.value?.prev_page != null) { event.preventDefault(); void loadPage(bundle.value.prev_page) }
-  else if (event.altKey && event.key === 'ArrowRight' && bundle.value?.next_page != null) { event.preventDefault(); void loadPage(bundle.value.next_page) }
+  else if (!pageBusy.value && event.altKey && event.key === 'ArrowLeft' && bundle.value?.prev_page != null) { event.preventDefault(); void loadPage(bundle.value.prev_page) }
+  else if (!pageBusy.value && event.altKey && event.key === 'ArrowRight' && bundle.value?.next_page != null) { event.preventDefault(); void loadPage(bundle.value.next_page) }
 }
 
 watch(filter, () => { if (!vision.value) void loadList() })
+onBeforeRouteLeave(() => !!vision.value || !dirtyBlocks.value.length || window.confirm(t('review.discardChanges')))
 onMounted(async () => {
   try {
     const result = await documentApi.visionPages(docId.value)
@@ -246,7 +262,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKey))
         <Button variant="outline" size="icon" :aria-label="t('review.back')" @click="router.push({ path: '/documents', query: { id: docId } })"><ArrowLeft class="h-4 w-4" /></Button>
         <div><p class="text-xs font-semibold uppercase tracking-wide text-pine">{{ t('review.eyebrow') }}</p><h2 class="text-xl font-semibold text-ink">{{ t('review.title') }}<template v-if="!vision && !checkingMode"> · {{ currentPage + 1 }} / {{ pageCount || '—' }}</template></h2></div>
       </div>
-      <div v-if="!vision && !checkingMode" class="flex items-center gap-2"><Button variant="outline" size="icon" :disabled="bundle?.prev_page == null" :aria-label="t('review.previousPage')" @click="bundle?.prev_page != null && loadPage(bundle.prev_page)"><ChevronLeft class="h-4 w-4" /></Button><Button variant="outline" size="icon" :disabled="bundle?.next_page == null" :aria-label="t('review.nextPage')" @click="bundle?.next_page != null && loadPage(bundle.next_page)"><ChevronRight class="h-4 w-4" /></Button><Button :disabled="!dirtyBlocks.length || saving" @click="savePage"><Save class="mr-2 h-4 w-4" />{{ saving ? t('review.saving') : t('review.savePage') }}</Button></div>
+      <div v-if="!vision && !checkingMode" class="flex items-center gap-2"><Button variant="outline" size="icon" :disabled="pageBusy || bundle?.prev_page == null" :aria-label="t('review.previousPage')" @click="bundle?.prev_page != null && loadPage(bundle.prev_page)"><ChevronLeft class="h-4 w-4" /></Button><Button variant="outline" size="icon" :disabled="pageBusy || bundle?.next_page == null" :aria-label="t('review.nextPage')" @click="bundle?.next_page != null && loadPage(bundle.next_page)"><ChevronRight class="h-4 w-4" /></Button><Button :disabled="!dirtyBlocks.length || pageBusy" @click="savePage"><Save class="mr-2 h-4 w-4" />{{ saving ? t('review.saving') : t('review.savePage') }}</Button></div>
     </header>
 
     <VisionDocumentReview v-if="vision" :key="docId" :doc-id="docId" :initial="vision" :can-calibre="canCalibre" />
@@ -255,12 +271,14 @@ onUnmounted(() => window.removeEventListener('keydown', onKey))
     <div v-if="error" role="alert" class="rounded-md border border-danger/30 bg-danger/5 px-4 py-3 text-sm text-danger">{{ error }}</div>
     <div v-if="notice" role="status" class="rounded-md border border-pine/30 bg-accent-soft px-4 py-3 text-sm text-pine">{{ notice }}</div>
 
+    <p v-if="pageBusy" role="status" class="text-sm text-ink-soft">{{ t('review.workingOnPage') }}</p>
+    <p v-else-if="dirtyBlocks.length" role="status" class="text-sm text-ink-soft">{{ t('review.saveBeforeAction') }}</p>
     <Card>
       <CardContent class="flex flex-wrap items-center gap-4 py-4">
         <div class="min-w-36"><p class="text-xs text-ink-soft">{{ t('review.progress') }}</p><p class="text-sm font-medium text-ink">{{ progress?.approved ?? 0 }} / {{ progress?.total ?? pageCount }} {{ t('review.approvedPages') }}</p></div>
         <Progress class="w-48" :model-value="Number(progress?.pct_approved) || 0" />
         <span class="text-xs text-ink-soft">{{ t('review.flaggedCount', { count: progress?.flagged ?? 0 }) }}</span><span class="text-xs text-ink-soft">{{ t('review.needsReviewCount', { count: progress?.needs_review_auto ?? 0 }) }}</span>
-        <div class="ml-auto flex gap-2"><Button size="sm" :variant="filter === 'all' ? 'default' : 'outline'" @click="filter = 'all'">{{ t('review.allPages') }}</Button><Button size="sm" :variant="filter === 'needs' ? 'default' : 'outline'" @click="filter = 'needs'">{{ t('review.onlyNeedsReview') }}</Button></div>
+        <div class="ml-auto flex gap-2"><Button size="sm" :variant="filter === 'all' ? 'default' : 'outline'" :disabled="pageBusy" @click="filter = 'all'">{{ t('review.allPages') }}</Button><Button size="sm" :variant="filter === 'needs' ? 'default' : 'outline'" :disabled="pageBusy" @click="filter = 'needs'">{{ t('review.onlyNeedsReview') }}</Button></div>
       </CardContent>
     </Card>
 
@@ -269,7 +287,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKey))
         <CardHeader><CardTitle>{{ t('review.pageList') }}</CardTitle><CardDescription>{{ t('review.pageListHint', { count: pages.length }) }}</CardDescription></CardHeader>
         <CardContent class="max-h-[65vh] space-y-1 overflow-auto">
           <button v-for="item in pages" :key="item.page_number" class="flex w-full items-center justify-between rounded-md border px-3 py-2 text-left text-sm"
-            :class="item.page_number === currentPage ? 'border-pine bg-accent-soft text-pine' : 'border-line text-ink hover:bg-panel-soft'" @click="loadPage(item.page_number)">
+            :class="item.page_number === currentPage ? 'border-pine bg-accent-soft text-pine' : 'border-line text-ink hover:bg-panel-soft'" :disabled="pageBusy || item.page_number === currentPage" @click="loadPage(item.page_number)">
             <span>{{ t('review.pageNumber', { page: item.page_number + 1 }) }}<span v-if="item.needs_review" class="ml-1 text-danger">•</span></span><span class="text-[11px] text-ink-soft">{{ pageStateLabel(item) }}</span>
           </button>
           <p v-if="!pages.length && !loadingList" class="py-6 text-center text-sm text-ink-soft">{{ t('review.noPages') }}</p>
@@ -290,15 +308,15 @@ onUnmounted(() => window.removeEventListener('keydown', onKey))
         <CardHeader><div class="flex flex-wrap items-center justify-between gap-2"><div><CardTitle>{{ t('review.textBlocks') }}</CardTitle><CardDescription>{{ bundle?.stats?.corrected ?? 0 }} / {{ bundle?.stats?.total ?? blocks.length }} · {{ t('review.humanCorrections', { count: bundle?.stats?.by_human ?? 0 }) }} · {{ t('review.llmCorrections', { count: bundle?.stats?.by_llm ?? 0 }) }}</CardDescription></div><label class="flex items-center gap-2 text-xs text-ink-soft"><input v-model="showDiff" type="checkbox" />{{ t('review.showDiff') }}</label></div></CardHeader>
         <CardContent class="max-h-[58vh] space-y-3 overflow-auto">
           <div class="flex flex-wrap gap-2 border-b border-line pb-3">
-            <Button v-for="item in [{ key: 'in_progress', label: t('review.markInProgress') }, { key: 'approved', label: t('review.markApproved') }, { key: 'flagged', label: t('review.markFlagged') }]" :key="item.key" size="sm" variant="outline" :disabled="actionBusy || currentStatus === item.key" @click="changeStatus(item.key)">{{ item.label }}</Button>
-            <Button size="sm" variant="outline" :disabled="actionBusy" @click="revertPage"><Undo2 class="mr-1 h-3.5 w-3.5" />{{ t('review.revertPage') }}</Button>
-            <Button v-if="(bundle?.stats?.by_llm ?? 0) > 0" size="sm" variant="outline" :disabled="actionBusy" @click="revertLlm"><RotateCcw class="mr-1 h-3.5 w-3.5" />{{ t('review.revertLlm') }}</Button>
-            <Button size="sm" variant="outline" :disabled="actionBusy" @click="proofreadPage"><Sparkles class="mr-1 h-3.5 w-3.5" />{{ t('review.proofreadPage') }}</Button>
+            <Button v-for="item in [{ key: 'in_progress', label: t('review.markInProgress') }, { key: 'approved', label: t('review.markApproved') }, { key: 'flagged', label: t('review.markFlagged') }]" :key="item.key" size="sm" variant="outline" :disabled="reviewActionBlocked || currentStatus === item.key" @click="changeStatus(item.key)">{{ item.label }}</Button>
+            <Button size="sm" variant="outline" :disabled="reviewActionBlocked" @click="revertPage"><Undo2 class="mr-1 h-3.5 w-3.5" />{{ t('review.revertPage') }}</Button>
+            <Button v-if="(bundle?.stats?.by_llm ?? 0) > 0" size="sm" variant="outline" :disabled="reviewActionBlocked" @click="revertLlm"><RotateCcw class="mr-1 h-3.5 w-3.5" />{{ t('review.revertLlm') }}</Button>
+            <Button size="sm" variant="outline" :disabled="reviewActionBlocked" @click="proofreadPage"><Sparkles class="mr-1 h-3.5 w-3.5" />{{ t('review.proofreadPage') }}</Button>
           </div>
           <article v-for="(block, index) in blocks" :key="block.block_id" class="rounded-md border border-line p-3" :class="selectedBlockId === block.block_id ? 'bg-accent-soft' : ''" @click="selectedBlockId = block.block_id">
-            <div class="mb-2 flex flex-wrap items-center justify-between gap-2"><p class="text-xs font-medium text-ink-soft">#{{ block.order_index ?? index }} · {{ block.block_kind || 'body' }} · {{ block.text_origin || 'original' }}<span v-if="block.confidence != null"> · {{ Math.round(Number(block.confidence) * 100) }}%</span></p><Button size="sm" variant="ghost" :disabled="(edits[block.block_id] ?? '') === text(block.effective_text)" @click.stop="saveBlock(block)"><Save class="mr-1 h-3.5 w-3.5" />{{ t('review.saveBlock') }}</Button></div>
+            <div class="mb-2 flex flex-wrap items-center justify-between gap-2"><p class="text-xs font-medium text-ink-soft">#{{ block.order_index ?? index }} · {{ block.block_kind || 'body' }} · {{ block.text_origin || 'original' }}<span v-if="block.confidence != null"> · {{ Math.round(Number(block.confidence) * 100) }}%</span></p><Button size="sm" variant="ghost" :disabled="pageBusy || (edits[block.block_id] ?? '') === text(block.effective_text)" @click.stop="saveBlock(block)"><Save class="mr-1 h-3.5 w-3.5" />{{ t('review.saveBlock') }}</Button></div>
             <div v-if="showDiff && diffMap.has(block.block_id)" class="mb-2 rounded bg-panel-soft p-2 text-xs leading-relaxed text-ink"><span v-for="(segment, segmentIndex) in opsFor(block.block_id)" :key="segmentIndex" :class="segment.kind === 'added' ? 'bg-success/20 text-ink' : segment.kind === 'removed' ? 'bg-danger/15 text-danger line-through' : ''">{{ segment.text }}</span></div>
-            <div class="grid gap-2 lg:grid-cols-2"><div class="rounded bg-panel-soft p-2"><p class="mb-1 text-[11px] font-semibold uppercase text-ink-soft">{{ t('review.original') }}</p><p class="whitespace-pre-wrap wrap-anywhere text-sm text-ink">{{ block.original_text }}</p></div><label class="space-y-1"><span class="block text-[11px] font-semibold uppercase text-ink-soft">{{ t('review.corrected') }}</span><textarea v-model="edits[block.block_id]" rows="4" class="w-full resize-y rounded-md border border-line bg-panel px-2.5 py-2 text-sm text-ink focus:border-pine focus:outline-none" /></label></div>
+            <div class="grid gap-2 lg:grid-cols-2"><div class="rounded bg-panel-soft p-2"><p class="mb-1 text-[11px] font-semibold uppercase text-ink-soft">{{ t('review.original') }}</p><p class="whitespace-pre-wrap wrap-anywhere text-sm text-ink">{{ block.original_text }}</p></div><label class="space-y-1"><span class="block text-[11px] font-semibold uppercase text-ink-soft">{{ t('review.corrected') }}</span><textarea v-model="edits[block.block_id]" :disabled="pageBusy" rows="4" class="w-full resize-y rounded-md border border-line bg-panel px-2.5 py-2 text-sm text-ink focus:border-pine focus:outline-none" /></label></div>
           </article>
           <p v-if="!blocks.length && !loadingPage" class="py-8 text-center text-sm text-ink-soft">{{ t('review.noBlocks') }}</p>
           <p v-if="loadingPage" class="py-8 text-center text-sm text-ink-soft">{{ t('common.loading') }}</p>
@@ -308,7 +326,9 @@ onUnmounted(() => window.removeEventListener('keydown', onKey))
 
     <Card>
       <CardHeader><CardTitle class="flex items-center gap-2"><CircleCheck class="h-5 w-5" />{{ t('review.buildTitle') }}</CardTitle><CardDescription>{{ t('review.buildHint') }}</CardDescription></CardHeader>
-      <CardContent class="flex flex-wrap items-center gap-3"><label v-for="format in ['epub', 'azw3', 'mobi']" :key="format" class="flex items-center gap-2 text-sm text-ink"><input type="checkbox" :checked="buildFormats.includes(format)" :disabled="!formats.includes(format) || ((format === 'azw3' || format === 'mobi') && !canCalibre)" @change="toggleFormat(format)" />{{ format.toUpperCase() }}</label><Button :disabled="actionBusy || !buildFormats.length" @click="build"><CircleCheck class="mr-2 h-4 w-4" />{{ t('review.build') }}</Button><a v-for="format in (['epub', 'azw3', 'mobi'] as const)" :key="`download-${format}`" v-show="(review && review.doc_id)" class="inline-flex items-center rounded-md border border-line px-3 py-2 text-sm text-ink hover:bg-panel-soft" :href="documentApi.downloadUrl(docId, format)"><Download class="mr-2 h-4 w-4" />{{ t('review.download', { format: format.toUpperCase() }) }}</a></CardContent>
+      <CardContent class="flex flex-wrap items-center gap-3"><label v-for="format in ['epub', 'azw3', 'mobi']" :key="format" class="flex items-center gap-2 text-sm text-ink"><input type="checkbox" :checked="buildFormats.includes(format)" :disabled="!formats.includes(format) || ((format === 'azw3' || format === 'mobi') && !canCalibre)" @change="toggleFormat(format)" />{{ format.toUpperCase() }}</label><Button :disabled="reviewActionBlocked || !buildFormats.length" @click="build"><CircleCheck class="mr-2 h-4 w-4" />{{ t('review.build') }}</Button><a v-for="format in (['epub', 'azw3', 'mobi'] as const)" :key="`download-${format}`" v-show="(review && review.doc_id)" class="inline-flex items-center rounded-md border border-line px-3 py-2 text-sm text-ink hover:bg-panel-soft" :href="documentApi.downloadUrl(docId, format)"><Download class="mr-2 h-4 w-4" />{{ t('review.download', { format: format.toUpperCase() }) }}</a></CardContent>
+      <p v-if="!canCalibre" class="px-6 pb-3 text-xs text-ink-soft">{{ t('review.calibreRequired') }}</p>
+      <p v-if="!buildFormats.length" class="px-6 pb-3 text-xs text-ink-soft">{{ t('review.chooseFormat') }}</p>
     </Card>
     </template>
   </div>

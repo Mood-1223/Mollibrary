@@ -605,7 +605,7 @@ onMounted(load)
                 </Button>
               </div>
               <div v-if="localSetup.state === 'running'" class="mt-2 space-y-1.5" role="status">
-                <p class="text-xs text-ink-soft">{{ localProgressText }}</p>
+                <p class="text-xs text-ink-soft">{{ localModel.setupStatusUnavailable ? t('models.setupRetrying') : localProgressText }}</p>
                 <Progress
                   v-if="localSetup.progress?.stage === 'download' && (localSetup.progress?.total ?? 0) > 0"
                   :model-value="localSetup.progress?.pct ?? 0"
@@ -701,6 +701,7 @@ onMounted(load)
                 <ShieldCheck v-else class="size-4" />{{ t('models.verify') }}
               </Button>
             </div>
+            <p v-if="form.modelSource === 'local' && !localReady" class="text-xs text-warn" role="status">{{ t('models.verifyNeedsLocal') }}</p>
             <p v-if="modelError" class="rounded-md border border-warn/30 bg-warn/10 p-3 text-sm text-ink" role="alert">
               <span class="font-medium">{{ t('models.fetchFailed') }}:</span> {{ modelError }}
             </p>

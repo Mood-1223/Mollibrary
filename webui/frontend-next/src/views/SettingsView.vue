@@ -6,7 +6,7 @@ import { CircleOff, Download, ExternalLink, FolderOpen, Languages, Moon, Refresh
 import WorkspaceTabs from '../components/WorkspaceTabs.vue'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
-import { api, documentApi, type AppConfig, type CacheInventory, type ConfigUpdatePayload, type ServerInfo } from '../api'
+import { api, documentApi, type AppConfig, type CacheInventory, type ConfigUpdatePayload, type ServerInfo, type TailscaleAccess } from '../api'
 import { useUiStore } from '../stores/ui'
 import { formatSize } from '../utils/format'
 import { sanitizeApiBaseForBackup } from '../lib/settings-backup'
@@ -21,6 +21,9 @@ const config = ref<AppConfig | null>(null)
 const cache = ref<CacheInventory>({ books: [], grand_total: 0 })
 const localModel = ref<Awaited<ReturnType<typeof api.localModelHealth>> | null>(null)
 const loading = ref(false)
+const tailscale = ref<TailscaleAccess | null>(null)
+const tailscaleError = ref('')
+const savingTailscale = ref(false)
 const clearing = ref(false)
 const importBusy = ref(false)
 const error = ref('')
@@ -41,17 +44,30 @@ function failure(cause: unknown): string {
 async function refresh(): Promise<void> {
   loading.value = true
   error.value = ''
+  tailscaleError.value = ''
   const results = await Promise.allSettled([
-    api.info(), documentApi.info(), api.config(), api.cache(), api.localModelHealth(),
+    api.info(), documentApi.info(), api.config(), api.cache(), api.localModelHealth(), api.tailscaleAccess(),
   ])
   if (results[0].status === 'fulfilled') serverInfo.value = results[0].value
   if (results[1].status === 'fulfilled') documentInfo.value = results[1].value
   if (results[2].status === 'fulfilled') config.value = results[2].value
   if (results[3].status === 'fulfilled') cache.value = results[3].value
   if (results[4].status === 'fulfilled') localModel.value = results[4].value
-  const failed = results.find((result) => result.status === 'rejected')
+  if (results[5].status === 'fulfilled') tailscale.value = results[5].value
+  else tailscaleError.value = failure(results[5].reason)
+  const failed = results.slice(0, 5).find((result) => result.status === 'rejected')
   if (failed?.status === 'rejected') error.value = failure(failed.reason)
   loading.value = false
+}
+
+async function toggleTailscale(): Promise<void> {
+  if (!tailscale.value?.editable || savingTailscale.value) return
+  savingTailscale.value = true
+  tailscaleError.value = ''
+  try {
+    tailscale.value = await api.saveTailscaleAccess(!tailscale.value.enabled)
+  } catch (cause) { tailscaleError.value = failure(cause) }
+  finally { savingTailscale.value = false }
 }
 
 async function clearCache(): Promise<void> {
@@ -279,7 +295,27 @@ onMounted(() => { void refresh() })
         <CardContent class="space-y-2 text-sm text-ink-soft">
           <p>{{ t('settings.proxyLabel') }}: <span class="font-medium text-ink">{{ proxyLabel }}</span></p>
           <p>{{ t('settings.localFolderStatus') }}: <span class="font-medium text-ink">{{ serverInfo?.local_open ? t('settings.localFolderEnabled') : t('settings.statusUnavailable') }}</span></p>
-          <p>{{ t('settings.networkBoundary') }}</p>
+          <div class="space-y-2 border-t border-line pt-3">
+            <p class="font-medium text-ink">{{ t('settings.tailscaleTitle') }}</p>
+            <p>{{ t('settings.tailscaleHint') }}</p>
+            <p v-if="loading" role="status">{{ t('common.loading') }}</p>
+            <p v-if="tailscaleError" class="text-danger" role="alert">{{ tailscaleError }}</p>
+            <template v-if="tailscale">
+              <p v-if="!tailscale.supported">{{ t('settings.tailscaleBindConflict') }}</p>
+              <p v-else-if="!tailscale.editable">{{ t('settings.tailscaleLocalOnly') }}</p>
+              <p v-if="!tailscale.url">{{ t('settings.tailscaleMissing') }}</p>
+              <p v-if="tailscale.enabled !== tailscale.active" role="status">{{ t('settings.tailscaleRestart') }}</p>
+              <p v-if="tailscale.active && tailscale.url">
+                <a :href="tailscale.url" class="text-pine underline">{{ tailscale.url }}</a>
+              </p>
+              <Button
+                v-if="tailscale.editable"
+                variant="outline" size="sm"
+                :disabled="loading || savingTailscale || (!tailscale.url && !tailscale.enabled)"
+                @click="toggleTailscale"
+              >{{ savingTailscale ? t('common.loading') : t(tailscale.enabled ? 'settings.tailscaleDisable' : 'settings.tailscaleEnable') }}</Button>
+            </template>
+          </div>
         </CardContent>
       </Card>
 
