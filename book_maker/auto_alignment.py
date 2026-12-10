@@ -264,6 +264,10 @@ class Search:
             return pairs
         calls = 0
         rejected = set()
+
+        def span_key(pair: Pair) -> tuple[int, int, int, int]:
+            return (pair.source, pair.target, pair.source_count, pair.target_count)
+
         if reviewer:
             checked = {}
             uncertain = sorted(
@@ -286,9 +290,9 @@ class Search:
                 if whole in response:
                     checked[pair] = replace(pair, method="verified")
                 else:
-                    rejected.add(pair)
+                    rejected.add(span_key(pair))
                     self.issues["review_rejected_pairs"] += 1
-            pairs = [checked.get(pair, pair) for pair in pairs if pair not in rejected]
+            pairs = [checked.get(pair, pair) for pair in pairs if span_key(pair) not in rejected]
 
         used_source = {i for p in pairs for i in range(p.source, p.source + p.source_count)}
         used_target = {j for p in pairs for j in range(p.target, p.target + p.target_count)}
@@ -335,7 +339,7 @@ class Search:
                     if (i+a <= n and j+b <= m
                             and not any(k in used_source for k in range(i, i+a))
                             and not any(k in used_target for k in range(j, j+b))
-                            and (candidate := self.pair(i, j, a, b)) and candidate not in rejected):
+                            and (candidate := self.pair(i, j, a, b)) and span_key(candidate) not in rejected):
                         options.append((candidate.score - .013*(a+b-2), candidate))
             options.sort(key=lambda item: item[0], reverse=True)
             if options and options[0][0] >= self.minimum + .008 and (
@@ -376,7 +380,7 @@ class Search:
                             and all(k in left for k in range(i1, i2+1))
                             and all(k in right for k in range(j1, j2+1))
                             and (candidate := self.pair(i1, j1, a, b, reviewed=True))):
-                        if replace(candidate, method="embedding") not in rejected:
+                        if span_key(candidate) not in rejected:
                             take(candidate)
         result = sorted(pairs + added, key=lambda row: row.source)
         last = -1

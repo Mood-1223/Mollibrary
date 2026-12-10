@@ -6,6 +6,7 @@ import pytest
 from lxml import etree
 
 from book_maker import auto_alignment as align, auto_merge, epub_merge as epub
+from book_maker.bilingual_outputs import classify_bilingual_output
 from test_epub_merge import ONE, TWO, make_book
 
 ENGLISH = (
@@ -164,6 +165,10 @@ def test_web_job_state_persists_and_resumes_without_book_text_in_status(tmp_path
         status = client.get("/api/book-merge/auto/status", params={"job_id": job}).json()
         assert status["status"] == "completed"
         assert status["result"]["report"]["reused_blocks"] == 1
+        assert classify_bilingual_output(status["result"]["name"]) == {
+            "edition": "canonical", "locale": None, "layout": True, "src_stem": "a",
+        }
+        assert status["result"]["name"] in {row["name"] for row in client.get("/api/outputs").json()}
         assert "checkpoint" not in status and ENGLISH[0] not in str(status)
         file = server._auto_merge_file(job)
         state = server._auto_merge_state(file)
@@ -232,3 +237,43 @@ def test_code_listing_is_never_sent_for_retranslation(tmp_path):
     with ZipFile(tmp_path / result["path"]) as book:
         content = etree.fromstring(book.read(ONE))
         assert content.find(".//{*}pre/{*}code").text == "git status --short"
+
+
+def test_quality_mode_handles_iso639_2_languages_and_unwrappable_blocks(tmp_path):
+    source, translation = tmp_path / "source.epub", tmp_path / "translation.epub"
+    make_book(source, (
+        f'<p>{ENGLISH[0]}</p><details><p>{ENGLISH[1]}</p></details>',
+        f'<p>{ENGLISH[2]}</p>',
+    ), "eng")
+    make_book(translation, (
+        f'<p>{CHINESE[0]}</p><p>{CHINESE[1]}</p>',
+        f'<p>{CHINESE[2]}</p>',
+    ), "zho")
+    state = {"plan": [([0], [0])], "completed": []}
+    request = dict(source_revision=epub.revision(source), translation_revision=epub.revision(translation),
+                   embedding="e5", mode="quality", granularity="paragraph", chapter_limit=1)
+    result = auto_merge.merge_books(source, translation, request, encoder, state, lambda *_: None,
+                                    run_id="0123456789abcdef0123456789abcdef")
+    assert result["report"]["reused_blocks"] == 1
+    assert result["report"]["issues"]["unsupported_layout_blocks"] == 1
+    assert classify_bilingual_output(result["name"])["layout"] is True
+
+
+def test_rejected_frame_pair_is_not_reaccepted_despite_score_difference():
+    class RejectOnceThenPropose:
+        def __init__(self):
+            self.calls = 0
+
+        def window(self, source, target, left, right):
+            return left, right
+
+        def pairs(self, source, target, left, right):
+            self.calls += 1
+            return [] if self.calls == 1 else [[0, 1, 0, 1]]
+
+    search = align.Search(make_units(ENGLISH[:2]), make_units(CHINESE[:2]), encoder, "e5")
+    # Simulate a framed pair whose rounded paragraph score differs from unit-level pair score.
+    framed_pair = align.Pair(0, 0, 2, 2, 0.875, "embedding")
+    repaired = search.repair([framed_pair], RejectOnceThenPropose())
+    assert search.issues["review_rejected_pairs"] == 1
+    assert all((p.source, p.target, p.source_count, p.target_count) != (0, 0, 2, 2) for p in repaired)

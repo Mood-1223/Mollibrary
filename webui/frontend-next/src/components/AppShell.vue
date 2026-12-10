@@ -4,7 +4,7 @@ import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import {
   Activity, BookOpen, CalendarClock, ChevronLeft, ChevronRight, CircleOff,
-  Cpu, FileText, Languages, LayoutDashboard, Library, Menu, Moon, Settings,
+  Cpu, FileText, Flower2, Languages, LayoutDashboard, Library, Menu, Moon, Settings,
   Snowflake, Sparkles, Sun, X,
 } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
@@ -20,7 +20,7 @@ const { t } = useI18n()
 const sidebarOpen = ref(false)
 const sidebarCollapsed = ref(false)
 const currentNav = computed(() => route.name === 'document-review' ? 'documents'
-  : route.name === 'book-detail' ? 'library' : route.name)
+  : (route.name === 'book-detail' || route.name === 'book-merge') ? 'library' : route.name)
 const isNavActive = (name: string) => currentNav.value === name
 
 const navItems = [
@@ -42,8 +42,10 @@ const groups = [
 ].map((group) => ({ ...group, links: group.items.flatMap((name) => navItems.filter((item) => item.name === name)) }))
 
 const pageTitle = computed(() => {
+  if (route.name === 'document-review') return t('documents.reviewPages')
+  if (route.name === 'book-merge') return t('bookMerge.title')
   const item = navItems.find((entry) => entry.name === currentNav.value)
-  return t(route.name === 'document-review' ? 'documents.reviewPages' : item?.labelKey || 'shell.appTitle')
+  return t(item?.labelKey || 'shell.appTitle')
 })
 
 const task = useTaskStore()
@@ -77,6 +79,7 @@ const topProgressPct = computed(() => {
 
 const effectLabel = computed(() => {
   if (ui.effect === 'snow') return t('shell.effectSnow')
+  if (ui.effect === 'acg') return t('shell.effectAcg')
   if (ui.effect === 'off') return t('shell.effectOff')
   return t('shell.effectAntigravity')
 })
@@ -112,7 +115,7 @@ watch(
       :class="sidebarCollapsed ? 'w-16' : 'w-56'"
     >
       <div class="flex items-center gap-2.5 px-4 py-4" :class="sidebarCollapsed ? 'justify-center px-2' : ''">
-        <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-pine to-pine-soft text-paper shadow-xs">
+        <span class="acg-breathe flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-pine to-pine-soft text-paper shadow-xs">
           <BookOpen class="h-4 w-4" aria-hidden="true" />
         </span>
         <div v-if="!sidebarCollapsed" class="min-w-0">
@@ -236,6 +239,7 @@ watch(
           @click="ui.cycleEffect()"
         >
           <Snowflake v-if="ui.effect === 'snow'" class="size-4 text-pine" />
+          <Flower2 v-else-if="ui.effect === 'acg'" class="size-4 text-rose-400 dark:text-rose-300" />
           <CircleOff v-else-if="ui.effect === 'off'" class="size-4 text-ink-soft" />
           <Sparkles v-else class="size-4 text-pine" />
           <span class="hidden md:inline text-xs">{{ effectLabel }}</span>

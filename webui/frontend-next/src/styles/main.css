@@ -167,8 +167,57 @@ body {
   animation: aura-drift 22s ease-in-out infinite;
 }
 
+/* AcgUI 灵感二次元樱境特效层（保留暖纸白/墨绿主色板，仅叠加樱空光晕、流光边框与呼吸微光） */
+.ambient-aura-acg {
+  background:
+    radial-gradient(58% 50% at 14% 12%, rgba(246, 168, 194, 0.24) 0%, transparent 66%),
+    radial-gradient(50% 48% at 86% 18%, rgba(146, 208, 236, 0.22) 0%, transparent 66%),
+    radial-gradient(54% 46% at 64% 88%, rgba(250, 212, 168, 0.20) 0%, transparent 70%);
+}
+
+.dark .ambient-aura-acg {
+  background:
+    radial-gradient(58% 50% at 16% 14%, rgba(226, 134, 178, 0.20) 0%, transparent 66%),
+    radial-gradient(50% 48% at 86% 18%, rgba(102, 168, 224, 0.18) 0%, transparent 66%),
+    radial-gradient(54% 46% at 64% 88%, rgba(164, 132, 220, 0.16) 0%, transparent 70%);
+}
+
+@keyframes acg-halo-breathe {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(242, 152, 178, 0.22), 0 2px 10px -2px rgba(124, 194, 228, 0.25);
+  }
+  50% {
+    box-shadow: 0 0 0 5px rgba(242, 152, 178, 0.14), 0 4px 16px -2px rgba(124, 194, 228, 0.36);
+  }
+}
+
+@keyframes acg-border-shimmer {
+  0%, 100% {
+    border-color: rgba(242, 152, 178, 0.55);
+    box-shadow: 0 4px 20px -6px rgba(242, 152, 178, 0.26), 0 0 0 1px rgba(142, 206, 234, 0.18);
+  }
+  50% {
+    border-color: rgba(132, 198, 230, 0.62);
+    box-shadow: 0 6px 22px -6px rgba(132, 198, 230, 0.28), 0 0 0 1px rgba(242, 152, 178, 0.22);
+  }
+}
+
+html.effect-acg [data-slot="card"] {
+  transition: border-color 0.28s ease, box-shadow 0.28s ease;
+}
+
+html.effect-acg [data-slot="card"]:hover {
+  animation: acg-border-shimmer 3.2s ease-in-out infinite;
+}
+
+html.effect-acg .acg-breathe {
+  animation: acg-halo-breathe 3.4s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .ambient-aura-animated {
+  .ambient-aura-animated,
+  html.effect-acg [data-slot="card"]:hover,
+  html.effect-acg .acg-breathe {
     animation: none;
   }
 }
