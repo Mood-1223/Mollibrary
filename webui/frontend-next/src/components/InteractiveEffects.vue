@@ -70,7 +70,7 @@ function palette(): readonly string[] {
       : ['96, 154, 166', '128, 178, 196', '78, 128, 120']
   }
   return dark
-    ? ['138, 190, 162', '126, 196, 216', '202, 214, 246']
+    ? ['232, 234, 242', '184, 204, 232', '196, 198, 212']
     : ['62, 108, 82', '86, 148, 142', '184, 146, 82']
 }
 
@@ -83,7 +83,7 @@ function ringAccent(): string {
   const dark = ui.theme === 'dark'
   if (ui.effect === 'acg') return dark ? '248, 156, 198' : '216, 84, 138'
   if (ui.effect === 'snow') return dark ? '186, 228, 248' : '92, 148, 158'
-  return dark ? '138, 190, 162' : '62, 108, 82'
+  return dark ? '224, 228, 238' : '62, 108, 82'
 }
 
 function resizeCanvas(): void {

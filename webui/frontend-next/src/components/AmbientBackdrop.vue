@@ -49,7 +49,7 @@ function pickTint(mode: 'antigravity' | 'snow', dark: boolean): string {
     return dark ? '235, 245, 248' : '110, 146, 142'
   }
   const lightPalette = ['62, 98, 75', '88, 146, 140', '174, 142, 82']
-  const darkPalette = ['133, 176, 149', '126, 192, 212', '178, 194, 236']
+  const darkPalette = ['232, 234, 242', '176, 196, 224', '196, 198, 212']
   return pickFrom(dark ? darkPalette : lightPalette)
 }
 
