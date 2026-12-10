@@ -39,7 +39,9 @@ let width = 0
 let height = 0
 let pointerX = -9999
 let pointerY = -9999
-let reducedMotion = false
+// 运行时跟随系统"减少动态效果"：开启立即停，解除后可恢复。
+const reducedMotion = ref(false)
+let motionQuery: MediaQueryList | null = null
 
 function pickFrom<T>(items: readonly T[]): T {
   return items[Math.floor(Math.random() * items.length)]!
@@ -239,7 +241,7 @@ function drawSnowFlake(ctx: CanvasRenderingContext2D, f: CrispSnow): void {
 }
 
 function step(now: number): void {
-  if (ui.effect === 'off' || reducedMotion || document.hidden) {
+  if (ui.effect === 'off' || reducedMotion.value || document.hidden) {
     rafId = null
     lastFrameTime = 0
     return
@@ -320,7 +322,7 @@ function step(now: number): void {
 
 function startLoop(): void {
   stopLoop()
-  if (ui.effect === 'off' || reducedMotion || document.hidden) {
+  if (ui.effect === 'off' || reducedMotion.value || document.hidden) {
     clearCanvas()
     return
   }
@@ -346,9 +348,18 @@ function onVisibilityChange(): void {
   else startLoop()
 }
 
+function onMotionPreferenceChange(event: MediaQueryListEvent): void {
+  reducedMotion.value = event.matches
+  resetParticles()
+  startLoop()
+}
+
 onMounted(() => {
-  reducedMotion = typeof window.matchMedia === 'function'
-    && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  if (typeof window.matchMedia === 'function') {
+    motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)')
+    reducedMotion.value = motionQuery.matches
+    motionQuery.addEventListener('change', onMotionPreferenceChange)
+  }
   resizeCanvas()
   resetParticles()
   startLoop()
@@ -360,6 +371,8 @@ onMounted(() => {
 
 onUnmounted(() => {
   stopLoop()
+  motionQuery?.removeEventListener('change', onMotionPreferenceChange)
+  motionQuery = null
   window.removeEventListener('resize', resizeCanvas)
   window.removeEventListener('pointermove', onPointerMove)
   window.removeEventListener('pointerleave', onPointerLeave)
@@ -376,10 +389,10 @@ watch(() => [ui.effect, ui.theme] as const, () => {
   <div class="pointer-events-none fixed inset-0 z-0 overflow-hidden" aria-hidden="true">
     <div
       class="ambient-aura absolute -inset-12 transition-opacity duration-500"
-      :class="ui.effect === 'on' ? 'ambient-aura-animated opacity-100' : 'opacity-65'"
+      :class="ui.effect === 'on' && !reducedMotion ? 'ambient-aura-animated opacity-100' : 'opacity-65'"
     />
     <canvas
-      v-show="ui.effect === 'on'"
+      v-show="ui.effect === 'on' && !reducedMotion"
       ref="canvasRef"
       class="absolute inset-0 h-full w-full"
     />

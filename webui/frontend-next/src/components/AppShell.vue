@@ -8,6 +8,9 @@ import {
   Snowflake, Sparkles, Sun, X,
 } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
+import {
+  DialogContent, DialogOverlay, DialogPortal, DialogRoot, DialogTitle, DialogTrigger,
+} from 'reka-ui'
 import AmbientBackdrop from './AmbientBackdrop.vue'
 import InteractiveEffects from './InteractiveEffects.vue'
 import { useUiStore } from '../stores/ui'
@@ -55,6 +58,11 @@ const documentTask = useDocumentTaskStore()
 documentTask.useStreamLifetime()
 const localModel = useLocalModelStore()
 let statusTimer: ReturnType<typeof setInterval> | undefined
+let desktopViewport: MediaQueryList | undefined
+
+function closeDrawerOnDesktop(event: MediaQueryListEvent): void {
+  if (event.matches) sidebarOpen.value = false
+}
 
 async function refreshBackground(): Promise<void> {
   if (!task.connected) void task.refreshOnce()
@@ -84,8 +92,13 @@ watchEffect(() => { document.title = `${pageTitle.value} · ${t('shell.appTitle'
 onMounted(() => {
   void refreshBackground()
   statusTimer = setInterval(() => { if (!document.hidden) void refreshBackground() }, 5000)
+  desktopViewport = window.matchMedia('(min-width: 64rem)')
+  desktopViewport.addEventListener('change', closeDrawerOnDesktop)
 })
-onUnmounted(() => clearInterval(statusTimer))
+onUnmounted(() => {
+  clearInterval(statusTimer)
+  desktopViewport?.removeEventListener('change', closeDrawerOnDesktop)
+})
 
 watch(
   () => route.fullPath,
@@ -150,46 +163,6 @@ watch(
       </p>
     </aside>
 
-    <!-- 移动端抽屉 -->
-    <Teleport to="body">
-      <div v-if="sidebarOpen" class="fixed inset-0 z-50 lg:hidden">
-        <div
-          class="absolute inset-0 bg-ink/40 backdrop-blur-xs"
-          aria-hidden="true"
-          @click="sidebarOpen = false"
-        />
-        <nav
-          class="absolute inset-y-0 left-0 flex w-64 flex-col overflow-y-auto border-r border-line/80 bg-panel/95 backdrop-blur-md shadow-lg"
-          aria-label="Mobile"
-        >
-          <div class="flex items-center justify-between px-4 py-4">
-            <p class="font-display text-sm font-semibold text-ink">{{ t('shell.appTitle') }}</p>
-            <Button variant="ghost" size="icon-sm" :aria-label="t('common.close')" @click="sidebarOpen = false">
-              <X />
-            </Button>
-          </div>
-          <div v-for="group in groups" :key="group.label" class="mb-3 space-y-0.5 px-2">
-            <p class="px-3 pb-1 text-[10px] font-semibold tracking-wider uppercase text-ink-soft/80">{{ t(group.label) }}</p>
-            <RouterLink
-              v-for="item in group.links"
-              :key="item.name"
-              :to="item.to"
-              class="flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium"
-              :class="[
-                isNavActive(item.name)
-                  ? 'bg-accent-soft text-pine'
-                  : 'text-ink-soft hover:bg-panel-soft hover:text-ink',
-                item.secondary ? 'pl-6 text-[13px]' : '',
-              ]"
-            >
-              <component :is="item.icon" class="h-4 w-4 shrink-0 transition-transform duration-200 group-hover:scale-110 group-hover:-rotate-6" aria-hidden="true" />
-              {{ t(item.labelKey) }}
-            </RouterLink>
-          </div>
-        </nav>
-      </div>
-    </Teleport>
-
     <div class="flex min-w-0 flex-1 flex-col">
       <header
         class="relative sticky top-0 z-40 flex flex-wrap items-center gap-2 border-b border-line/70 bg-panel/72 px-4 py-2.5 backdrop-blur-xl transition-colors duration-300"
@@ -205,15 +178,55 @@ watch(
           <ChevronRight v-if="sidebarCollapsed" />
           <ChevronLeft v-else />
         </Button>
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          class="lg:hidden"
-          :aria-label="t('shell.openMenu')"
-          @click="sidebarOpen = true"
-        >
-          <Menu />
-        </Button>
+        <!-- 移动端抽屉 -->
+        <DialogRoot v-model:open="sidebarOpen">
+          <DialogTrigger as-child>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              class="lg:hidden"
+              :aria-label="t('shell.openMenu')"
+            >
+              <Menu />
+            </Button>
+          </DialogTrigger>
+          <DialogPortal>
+            <DialogOverlay class="fixed inset-0 z-50 bg-ink/40 backdrop-blur-xs lg:hidden" />
+            <DialogContent
+              class="fixed inset-y-0 left-0 z-50 flex w-64 flex-col overflow-y-auto border-r border-line/80 bg-panel/95 backdrop-blur-md shadow-lg outline-none lg:hidden"
+              :aria-describedby="undefined"
+            >
+              <div class="flex items-center justify-between px-4 py-4">
+                <DialogTitle class="font-display text-sm font-semibold text-ink">{{ t('shell.appTitle') }}</DialogTitle>
+                <Button variant="ghost" size="icon-sm" :aria-label="t('common.close')" @click="sidebarOpen = false">
+                  <X />
+                </Button>
+              </div>
+              <nav aria-label="Mobile">
+                <div v-for="group in groups" :key="group.label" class="mb-3 space-y-0.5 px-2">
+                  <p class="px-3 pb-1 text-[10px] font-semibold tracking-wider uppercase text-ink-soft/80">{{ t(group.label) }}</p>
+                  <RouterLink
+                    v-for="item in group.links"
+                    :key="item.name"
+                    :to="item.to"
+                    class="flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium"
+                    :class="[
+                      isNavActive(item.name)
+                        ? 'bg-accent-soft text-pine'
+                        : 'text-ink-soft hover:bg-panel-soft hover:text-ink',
+                      item.secondary ? 'pl-6 text-[13px]' : '',
+                    ]"
+                    :aria-current="isNavActive(item.name) ? 'page' : undefined"
+                    @click="sidebarOpen = false"
+                  >
+                    <component :is="item.icon" class="h-4 w-4 shrink-0 transition-transform duration-200 group-hover:scale-110 group-hover:-rotate-6" aria-hidden="true" />
+                    {{ t(item.labelKey) }}
+                  </RouterLink>
+                </div>
+              </nav>
+            </DialogContent>
+          </DialogPortal>
+        </DialogRoot>
         <p class="font-display min-w-0 flex-1 truncate text-sm font-semibold text-ink md:text-base">
           {{ pageTitle }}
         </p>

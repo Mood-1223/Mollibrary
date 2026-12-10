@@ -1,0 +1,1 @@
+import{d as t,c as r,aG as o,g as n,aH as c,X as l,m as p}from"./index-BAo325qR.js";const i=t({__name:"CardDescription",props:{class:{type:[Boolean,null,String,Object,Array]}},setup(e){const s=e;return(a,d)=>(p(),r("p",{"data-slot":"card-description",class:o(n(c)("text-muted-foreground text-sm",s.class))},[l(a.$slots,"default")],2))}});export{i as _};

@@ -5,10 +5,37 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light dark" />
     <title>莫莉的译书房 · Mollibrary</title>
-    <script type="module" crossorigin src="/next/assets/index-D4snqnyT.js"></script>
-    <link rel="stylesheet" crossorigin href="/next/assets/index-CDb8wN_l.css">
+    <script>
+      // 在模块加载前按本机记录预应用主题/特效/语言，避免首屏浅色闪烁与启动渐变。
+      // 与 stores/ui.ts 的读取逻辑保持一致；这里只读不写，主动切换仍由应用内完成。
+      (function () {
+        var theme = null
+        var effect = null
+        var locale = null
+        try {
+          var raw = localStorage.getItem('mollibrary.ui.v1')
+          if (raw) {
+            var data = JSON.parse(raw)
+            if (data && typeof data === 'object') {
+              if (data.theme === 'light' || data.theme === 'dark') theme = data.theme
+              if (data.locale === 'zh-CN' || data.locale === 'en') locale = data.locale
+              if (data.effect === 'off') effect = 'off'
+              else if (data.effect === 'on' || data.effect === 'antigravity' || data.effect === 'snow' || data.effect === 'acg') effect = 'on'
+            }
+          }
+        } catch (e) { /* 损坏的记录按默认值处理 */ }
+        var root = document.documentElement
+        root.classList.toggle('dark', theme === 'dark')
+        root.classList.toggle('effects-on', effect !== 'off')
+        root.dataset.effect = effect === 'off' ? 'off' : 'on'
+        if (!locale) locale = (navigator.language || '').toLowerCase().indexOf('zh') === 0 ? 'zh-CN' : 'en'
+        root.setAttribute('lang', locale)
+      })()
+    </script>
+    <script type="module" crossorigin src="/next/assets/index-BAo325qR.js"></script>
+    <link rel="stylesheet" crossorigin href="/next/assets/index-7KFv_ymu.css">
   </head>
   <body>
-    <div id="app"></div>
+    <div id="app"></div>
   </body>
 </html>

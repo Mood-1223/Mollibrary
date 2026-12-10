@@ -85,9 +85,12 @@ def _body_chapters(book: ZipFile, translated: bool, toc: dict) -> list[epub.Chap
 
 
 def _signature(chapter: epub.Chapter) -> list[str]:
-    rows = [p.words for p in chapter.paragraphs if p.kind not in {"note", "list"} and len(p.words) > 28]
-    if not rows:
-        rows = [p.words for p in chapter.paragraphs]
+    prose = [p.words for p in chapter.paragraphs if p.kind not in {"note", "list"}]
+    rows = [text for text in prose if len(text) > 28]
+    # A length filter can keep most of a short English chapter while dropping
+    # its Chinese sentences. Use the full prose sample when evidence is sparse.
+    if len(prose) <= 5 or len(rows) < 3:
+        rows = prose or [p.words for p in chapter.paragraphs]
     indexes = sorted({0, len(rows)//5, len(rows)//2, len(rows)*4//5, len(rows)-1})
     return [rows[index][:340] for index in indexes]
 

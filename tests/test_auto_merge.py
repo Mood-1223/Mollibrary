@@ -142,6 +142,28 @@ def test_all_unresolved_exports_a_valid_copy_without_model_as_fallback(tmp_path)
         assert [a.read(member) for member in a.namelist()] == [b.read(member) for member in b.namelist()]
 
 
+def test_short_chapters_sample_both_editions_without_matching_unrelated_text(tmp_path):
+    source, target = tmp_path / "short.en.epub", tmp_path / "short.zh.epub"
+    left = ("A quiet room.", "Rain tapped gently at the library window.", "The old map.")
+    right = ("安静的房间。", "雨点轻轻敲打图书馆的窗户。", "旧地图。")
+    make_book(source, ("".join(f"<p>{line}</p>" for line in left), f"<p>{ENGLISH[1]}</p>"))
+    make_book(target, ("".join(f"<p>{line}</p>" for line in right), f"<p>{CHINESE[2]}</p>"), "zh")
+
+    concepts = dict(zip(left + right + (ENGLISH[1], CHINESE[2]), [0, 1, 2, 0, 1, 2, 3, 4]))
+
+    def short_encoder(texts):
+        return np.eye(6)[[concepts.get(text, 5) for text in texts]]
+
+    with ZipFile(source) as original, ZipFile(target) as translated:
+        left_toc, right_toc = map(auto_merge._toc_titles, (original, translated))
+        originals = auto_merge._body_chapters(original, False, left_toc)
+        translations = auto_merge._body_chapters(translated, True, right_toc)
+        assert auto_merge._signature(originals[0]) == list(left)
+        assert auto_merge._signature(translations[0]) == list(right)
+        assert auto_merge.chapter_ranges(originals, translations, left_toc, right_toc,
+                                         short_encoder, "e5") == [(0, 0, 1, 1)]
+
+
 def test_web_job_state_persists_and_resumes_without_book_text_in_status(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
     from webui import server
@@ -155,13 +177,15 @@ def test_web_job_state_persists_and_resumes_without_book_text_in_status(tmp_path
     monkeypatch.setattr(server, "_auto_merge_model", lambda _: None)
     monkeypatch.setattr(reference_align, "vectors", lambda _, texts, **kw: encoder(texts))
     with TestClient(server.app) as client:
-        response = client.post("/api/book-merge/auto/start", json={
+        start = {
             "source": source.name, "translation": target.name,
             "source_revision": epub.revision(source), "translation_revision": epub.revision(target),
-            "mode": "fast", "chapter_limit": 1,
-        })
+            "mode": "fast", "chapter_limit": 1, "job_id": "a" * 32,
+        }
+        response = client.post("/api/book-merge/auto/start", json=start)
         assert response.status_code == 202
         job = response.json()["job_id"]
+        assert job == start["job_id"]
         status = client.get("/api/book-merge/auto/status", params={"job_id": job}).json()
         assert status["status"] == "completed"
         assert status["result"]["report"]["reused_blocks"] == 1
@@ -170,6 +194,12 @@ def test_web_job_state_persists_and_resumes_without_book_text_in_status(tmp_path
         }
         assert status["result"]["name"] in {row["name"] for row in client.get("/api/outputs").json()}
         assert "checkpoint" not in status and ENGLISH[0] not in str(status)
+        repeated = client.post("/api/book-merge/auto/start", json=start)
+        assert repeated.status_code == 202 and repeated.json() == status
+        conflict = client.post("/api/book-merge/auto/start", json={**start, "chapter_limit": 2})
+        assert conflict.status_code == 409
+        invalid = client.post("/api/book-merge/auto/start", json={**start, "job_id": "../wrong"})
+        assert invalid.status_code == 422
         file = server._auto_merge_file(job)
         state = server._auto_merge_state(file)
         state.update(status="running")
@@ -178,6 +208,27 @@ def test_web_job_state_persists_and_resumes_without_book_text_in_status(tmp_path
         assert client.get("/api/book-merge/auto/status", params={"job_id": job}).json()["status"] == "paused"
         assert client.post("/api/book-merge/auto/resume", json={"job_id": job}).status_code == 202
         assert client.get("/api/book-merge/auto/status", params={"job_id": job}).json()["status"] == "completed"
+
+
+def test_starting_same_job_while_queued_keeps_one_background_task(tmp_path, monkeypatch):
+    from fastapi import BackgroundTasks
+    from webui import server
+
+    monkeypatch.setattr(server, "BOOKS_DIR", tmp_path)
+    monkeypatch.setattr(server, "_AUTO_MERGE_RUNNING", set())
+    monkeypatch.setattr(server, "_merge_inputs", lambda _: (tmp_path / "a.epub", tmp_path / "b.epub"))
+    monkeypatch.setattr(server, "_auto_embedding_available", lambda _: True)
+    monkeypatch.setattr(server, "_auto_merge_model", lambda _: None)
+    payload = server.AutoMergeStartPayload(
+        source="a.epub", translation="b.epub", source_revision="a",
+        translation_revision="b", job_id="e" * 32,
+    )
+    first, again = BackgroundTasks(), BackgroundTasks()
+    started = server.start_auto_merge(payload, first)
+    assert started["status"] == "running"
+    assert server.auto_merge_status(payload.job_id) == started
+    assert server.start_auto_merge(payload, again) == started
+    assert len(first.tasks) == 1 and not again.tasks
 
 
 def test_only_selected_cloud_profile_is_resolved(monkeypatch):
