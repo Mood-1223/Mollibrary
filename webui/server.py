@@ -37,12 +37,12 @@ from logging.handlers import RotatingFileHandler
 from threading import Lock
 from urllib.parse import parse_qsl, unquote, urlsplit, urlunsplit
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Literal, Optional
 
 from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 # ---------------------------------------------------------------------------
 # 路径与常量
@@ -106,6 +106,7 @@ from book_maker.utils import (  # noqa: E402
 )
 from book_maker.bilingual_outputs import classify_bilingual_output  # noqa: E402
 from book_maker.layout_export import LayoutExportError, export_layout_epub  # noqa: E402
+from book_maker import epub_merge, reference_align, reference_merge  # noqa: E402
 from book_maker.epubcheck import probe as _epubcheck_probe_impl  # noqa: E402
 from book_maker.partial_export import (  # noqa: E402
     build_partial_kindle_input,
@@ -4091,6 +4092,422 @@ async def outputs_layout(p: LayoutExportPayload) -> JSONResponse:
         LOG.exception("layout export failed name=%s", src.name)
         return _export_fail(f"排版导出失败：{exc}", "layout_failed", 500)
     return JSONResponse(content={"ok": True, **result})
+
+
+# ---------------- EPUB 双语合并 ----------------
+
+class MergeBooksPayload(BaseModel):
+    source: str
+    translation: str
+    source_revision: str
+    translation_revision: str
+
+
+class MergePreviewPayload(MergeBooksPayload):
+    source_chapter: str
+    translation_chapter: str
+    source_offset: int = Field(default=0, ge=0)
+    translation_offset: int = Field(default=0, ge=0)
+    use_local_model: bool = False
+
+
+class MergePairPayload(BaseModel):
+    source_from: int = Field(ge=1)
+    source_to: int = Field(ge=1)
+    translation_from: int = Field(ge=1)
+    translation_to: int = Field(ge=1)
+
+
+class MergeChapterPayload(BaseModel):
+    source_chapter: str
+    translation_chapter: str
+    pairs: list[MergePairPayload] = Field(min_length=1, max_length=2000)
+
+
+class MergeExportPayload(MergeBooksPayload):
+    chapters: list[MergeChapterPayload] = Field(min_length=1, max_length=500)
+
+
+def _merge_epub(name: str) -> Path:
+    path = safe_book_path(name)
+    if path.suffix.lower() != ".epub" or not path.is_file():
+        raise HTTPException(404, "请选择书库中存在的 EPUB 文件 / Select an existing EPUB.")
+    return path
+
+
+def _merge_inputs(p: MergeBooksPayload) -> tuple[Path, Path]:
+    original, translation = _merge_epub(p.source), _merge_epub(p.translation)
+    if original == translation:
+        raise HTTPException(400, "原书和译本必须是不同的文件 / Choose two different files.")
+    if (epub_merge.revision(original) != p.source_revision
+            or epub_merge.revision(translation) != p.translation_revision):
+        raise HTTPException(409, "书籍已变化，请重新载入 / Reload these books before continuing.")
+    return original, translation
+
+
+@contextlib.contextmanager
+def _merge_errors():
+    from zipfile import BadZipFile
+    from lxml.etree import XMLSyntaxError
+
+    try:
+        yield
+    except epub_merge.MergeError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "书籍已不存在 / A selected book is missing.") from exc
+    except (BadZipFile, XMLSyntaxError, KeyError) as exc:
+        raise HTTPException(422, "无法读取这份 EPUB 的结构 / Could not read the EPUB structure.") from exc
+
+
+@app.get("/api/books/merge/chapters")
+def merge_book_chapters(name: str, translated: bool = False) -> dict:
+    with _merge_errors():
+        path = _merge_epub(name)
+        version = epub_merge.revision(path)
+        chapters = epub_merge.describe(path, translated)
+        if epub_merge.revision(path) != version:
+            raise HTTPException(409, "书籍已变化，请重新载入 / Reload this book.")
+        return {"revision": version, "chapters": chapters}
+
+
+def _ask_local_alignment(prompt: str) -> str:
+    import httpx
+
+    model = local_model_state()
+    base = model["api_base"]
+    if not base or not re.fullmatch(r"http://127\.0\.0\.1:[0-9]+/v1/?", base):
+        raise HTTPException(503, "请先在模型中心启动本地模型 / Start a local model in Model Center.")
+    try:
+        with httpx.Client(trust_env=False, follow_redirects=False, timeout=httpx.Timeout(90, connect=3)) as client:
+            result = client.post(base.rstrip("/") + "/chat/completions", json={
+                "model": model["model_name"],
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": 450,
+                "temperature": 0,
+                "chat_template_kwargs": {"enable_thinking": False},
+            })
+            result.raise_for_status()
+            return str(result.json()["choices"][0]["message"]["content"] or "")
+    except (httpx.HTTPError, KeyError, TypeError, IndexError, ValueError) as exc:
+        raise HTTPException(503, "本地模型未返回可用配对，请重试或手动配对 / Try again or align manually.") from exc
+
+
+@app.post("/api/books/merge/preview")
+def preview_book_merge(p: MergePreviewPayload) -> dict:
+    with _merge_errors():
+        original, translation = _merge_inputs(p)
+        sc, tc, data = epub_merge.preview(original, translation, p.source_chapter, p.translation_chapter,
+                                          p.source_offset, p.translation_offset)
+        data["method"] = "anchors"
+        if p.use_local_model and data["source"] and data["translation"]:
+            raw = _ask_local_alignment(epub_merge.model_prompt(data["source"], data["translation"]))
+            data["pairs"], data["rejected"] = epub_merge.model_pairs(raw, sc, tc, data["source"], data["translation"])
+            data["method"] = "local_model"
+        for row in data["source"] + data["translation"]:
+            row.pop("anchor", None)
+            if len(row["text"]) > 2400:
+                row["text"] = row["text"][:2400] + "…"
+        _merge_inputs(p)
+        return data
+
+
+@app.post("/api/books/merge/export")
+def export_book_merge(p: MergeExportPayload) -> dict:
+    with _merge_errors():
+        original, translation = _merge_inputs(p)
+        chapters = [(c.source_chapter, c.translation_chapter,
+                     [epub_merge.Pair(**pair.model_dump()) for pair in c.pairs]) for c in p.chapters]
+        return epub_merge.export_merged(original, translation, p.source_revision, p.translation_revision, chapters)
+
+
+class ReferencePlanPayload(MergeBooksPayload):
+    source_chapter: str
+    translation_chapter: str
+
+
+class ReferenceDecisionPayload(BaseModel):
+    source_from: int = Field(ge=1)
+    source_to: int = Field(ge=1)
+    translation_from: int | None = Field(default=None, ge=1)
+    translation_to: int | None = Field(default=None, ge=1)
+    action: Literal["reuse", "reference", "translate"]
+
+
+class ReferenceChapterPayload(BaseModel):
+    source_chapter: str
+    translation_chapter: str
+    rows: list[ReferenceDecisionPayload] = Field(min_length=1, max_length=600)
+
+
+class ReferenceJobPayload(MergeBooksPayload):
+    target_language: str
+    chapters: list[ReferenceChapterPayload] = Field(min_length=1, max_length=50)
+
+
+_REFERENCE_JOBS: dict[str, dict] = {}
+_REFERENCE_JOB_LOCK = Lock()
+
+
+def _reference_model_dir() -> Path:
+    from webui.local_llm.store import cache_dir
+    return cache_dir(PROJECT_ROOT) / "merge-alignment"
+
+
+@app.post("/api/books/merge/reference/chapters")
+def reference_chapters(p: MergeBooksPayload) -> dict:
+    with _merge_errors():
+        original, translation = _merge_inputs(p)
+        started = time.perf_counter()
+        matches = reference_align.chapter_matches(_reference_model_dir(),
+                                                   epub_merge.describe(original, False),
+                                                   epub_merge.describe(translation, True))
+        _merge_inputs(p)
+        return {"matches": matches, "seconds": round(time.perf_counter() - started, 3)}
+
+
+@app.post("/api/books/merge/reference/plan")
+def reference_plan(p: ReferencePlanPayload) -> dict:
+    with _merge_errors():
+        original, translation = _merge_inputs(p)
+        plan = reference_align.analyze(_reference_model_dir(), original, translation,
+                                       p.source_chapter, p.translation_chapter)
+        _merge_inputs(p)
+        return plan
+
+
+def _run_reference_job(job_id: str, original: Path, translation: Path, payload: ReferenceJobPayload) -> None:
+    def update(stage: str, done: int, total: int) -> None:
+        with _REFERENCE_JOB_LOCK:
+            _REFERENCE_JOBS[job_id].update(stage=stage, done=done, total=total)
+
+    try:
+        raw_label = LANGUAGES[payload.target_language]
+        label = "简体中文" if payload.target_language == "zh-hans" else str(raw_label)
+        plans = [reference_merge.ChapterDecisions(c.source_chapter, c.translation_chapter,
+                 [reference_merge.Decision(**row.model_dump()) for row in c.rows]) for c in payload.chapters]
+        result = reference_merge.assisted_export(original, translation, payload.source_revision,
+                    payload.translation_revision, plans, payload.target_language, label, local_model_state(), update)
+        with _REFERENCE_JOB_LOCK:
+            _REFERENCE_JOBS[job_id].update(stage="completed", output=result)
+    except (epub_merge.MergeError, FileNotFoundError) as exc:
+        with _REFERENCE_JOB_LOCK:
+            _REFERENCE_JOBS[job_id].update(stage="failed", error=str(exc))
+    except Exception:
+        LOG.exception("Reference EPUB export failed")
+        with _REFERENCE_JOB_LOCK:
+            _REFERENCE_JOBS[job_id].update(stage="failed", error="译本辅助导出失败，请查看服务器日志。")
+
+
+@app.post("/api/books/merge/reference/jobs", status_code=202)
+def start_reference_job(payload: ReferenceJobPayload, background: BackgroundTasks) -> dict:
+    from uuid import uuid4
+
+    if payload.target_language not in LANGUAGES:
+        raise HTTPException(422, "请选择目标语言。")
+    with _merge_errors():
+        original, translation = _merge_inputs(payload)
+    with _REFERENCE_JOB_LOCK:
+        if any(job["stage"] not in {"completed", "failed"} for job in _REFERENCE_JOBS.values()):
+            raise HTTPException(409, "已有译本辅助任务在运行，请等它完成。")
+        if len(_REFERENCE_JOBS) >= 10:
+            del _REFERENCE_JOBS[next(iter(_REFERENCE_JOBS))]
+        job = {"id": uuid4().hex, "stage": "queued", "done": 0, "total": 0}
+        _REFERENCE_JOBS[job["id"]] = job
+    background.add_task(_run_reference_job, job["id"], original, translation, payload)
+    return dict(job)
+
+
+@app.get("/api/books/merge/reference/jobs/{job_id}")
+def reference_job_status(job_id: str) -> dict:
+    with _REFERENCE_JOB_LOCK:
+        job = _REFERENCE_JOBS.get(job_id)
+        if not job:
+            raise HTTPException(404, "该任务已不存在，请重新开始。")
+        return dict(job)
+
+
+class AutoMergePayload(MergeBooksPayload):
+    embedding: Literal["e5", "labse"] = "e5"
+    mode: Literal["fast", "quality"] = "quality"
+    granularity: Literal["paragraph", "block"] = "paragraph"
+    chapter_limit: int = Field(default=0, ge=0, le=20)
+    cloud_profile: Optional[str] = None
+
+
+class AutoMergeResumePayload(BaseModel):
+    job_id: str
+
+
+_AUTO_MERGE_LOCK = Lock()
+_AUTO_MERGE_RUNNING: set[str] = set()
+
+
+def _auto_merge_file(job_id: str) -> Path:
+    if not re.fullmatch(r"[a-f0-9]{32}", job_id):
+        raise HTTPException(404, "合并任务不存在 / Merge task not found.")
+    return BOOKS_DIR / ".mollibrary-auto-merge" / f"{job_id}.json"
+
+
+def _auto_merge_state(file: Path) -> dict:
+    if not file.is_file():
+        raise HTTPException(404, "合并任务不存在 / Merge task not found.")
+    with file.open(encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def _save_auto_merge(file: Path, state: dict) -> None:
+    from book_maker.checkpoint import atomic_write_text
+    file.parent.mkdir(exist_ok=True)
+    atomic_write_text(file, json.dumps(state, ensure_ascii=False))
+
+
+def _auto_merge_public(state: dict) -> dict:
+    keys = ("job_id", "status", "stage", "done", "total", "error", "result")
+    status = {key: state[key] for key in keys if key in state}
+    if status["status"] == "running" and status["job_id"] not in _AUTO_MERGE_RUNNING:
+        status.update(status="paused")
+    return status
+
+
+def _auto_embedding_dir(model: str) -> Path:
+    root = _reference_model_dir()
+    return root / "labse" if model == "labse" else root
+
+
+def _auto_embedding_available(model: str) -> bool:
+    from importlib.util import find_spec
+    modules = ["numpy", "onnxruntime", "tokenizers"]
+    files = ["model_quantized.onnx", "tokenizer.json"]
+    if model == "labse":
+        files.append("model.safetensors")
+        modules.append("safetensors")
+    return all(find_spec(name) for name in modules) and all(
+        (_auto_embedding_dir(model) / name).is_file() for name in files)
+
+
+def _auto_merge_ollama() -> dict | None:
+    name = os.environ.get("BBM_MERGE_REVIEW_MODEL", "").strip()
+    if name:
+        return {"api_style": "ollama", "api_base": "http://127.0.0.1:11434", "model_name": name}
+    return None
+
+
+def _auto_merge_model(payload: AutoMergePayload):
+    if payload.cloud_profile:
+        profile = _find_profile(_load_cloud_profiles(), _validated_profile_id(payload.cloud_profile))
+        base = profile["api_base"]
+        if not base or not profile["api_key"] or not profile["model_name"]:
+            raise HTTPException(422, "此云端配置缺少地址、密钥或模型 / Cloud profile is incomplete.")
+        return {**profile, "api_style": derive_api_style(base, profile["api_style"]), "cloud": True}
+    model = local_model_state(probe=True)
+    if model["healthy"] and re.fullmatch(r"http://127\.0\.0\.1:[0-9]+/v1/?", model["api_base"]):
+        return {**model, "api_style": "openai"}
+    return _auto_merge_ollama()
+
+
+@app.get("/api/book-merge/auto/capabilities")
+def auto_merge_capabilities() -> dict:
+    model = local_model_state(probe=True)
+    ollama = _auto_merge_ollama()
+    return {"embeddings": {key: _auto_embedding_available(key) for key in ("e5", "labse")},
+            "local_model": model["model_name"] if model["healthy"] else ollama["model_name"] if ollama else None}
+
+
+def _run_auto_merge(file: Path, state: dict, original: Path, translation: Path, model: dict | None) -> None:
+    from functools import partial
+    from book_maker import auto_merge
+    from book_maker.auto_merge_models import MergeModel
+
+    def update(stage: str, done: int, total: int) -> None:
+        state.update(stage=stage, done=done, total=total)
+        _save_auto_merge(file, state)
+
+    try:
+        request = state["request"]
+        embedding = request["embedding"]
+        verifier = model
+        if not request.get("cloud_profile"):
+            verifier = _auto_merge_ollama() or model
+        engine = MergeModel(model) if model else None
+        review = MergeModel(verifier) if verifier and request["mode"] == "quality" else None
+        encode = partial(reference_align.vectors, _auto_embedding_dir(embedding), model_name=embedding)
+        result = auto_merge.merge_books(original, translation, request, encode, state["checkpoint"], update,
+                                        reviewer=review, translator=engine.translate if engine else None,
+                                        run_id=state["job_id"])
+        result["report"]["review_requests"] = review.calls if review else 0
+        result["report"]["translation_requests"] = engine.calls if engine else 0
+        result["report"]["model_source"] = "cloud" if request.get("cloud_profile") else "local"
+        result["report"]["review_model"] = verifier["model_name"] if review else None
+        result["report"]["translation_model"] = model["model_name"] if engine else None
+        state.update(status="completed", stage="completed", result=result)
+    except (epub_merge.MergeError, FileNotFoundError) as exc:
+        state.update(status="failed", stage="failed", error=str(exc))
+    except Exception:
+        LOG.exception("Automatic bilingual EPUB export failed")
+        state.update(status="failed", stage="failed", error="自动合并失败，请查看服务器日志 / See server log.")
+    finally:
+        with _AUTO_MERGE_LOCK:
+            try:
+                _save_auto_merge(file, state)
+            finally:
+                _AUTO_MERGE_RUNNING.discard(state["job_id"])
+
+
+def _queue_auto_merge(file, state, payload, background):
+    with _merge_errors():
+        original, translation = _merge_inputs(payload)
+    if not _auto_embedding_available(payload.embedding):
+        raise HTTPException(422, "请先安装所选向量模型 / Install the selected embedding model first.")
+    model = _auto_merge_model(payload)
+    with _AUTO_MERGE_LOCK:
+        if file.is_file():
+            state = _auto_merge_state(file)
+        if state.get("status") == "completed":
+            return _auto_merge_public(state)
+        if _AUTO_MERGE_RUNNING:
+            raise HTTPException(409, "已有自动合并任务在运行 / An automatic merge is running.")
+        state.update(status="running", stage="queued")
+        state.pop("error", None)
+        _save_auto_merge(file, state)
+        _AUTO_MERGE_RUNNING.add(state["job_id"])
+        public = _auto_merge_public(state)
+    background.add_task(_run_auto_merge, file, state, original, translation, model)
+    return public
+
+
+@app.post("/api/book-merge/auto/start", status_code=202)
+def start_auto_merge(payload: AutoMergePayload, background: BackgroundTasks) -> dict:
+    from uuid import uuid4
+    job_id = uuid4().hex
+    return _queue_auto_merge(_auto_merge_file(job_id), {
+        "job_id": job_id, "done": 0, "total": 0, "request": payload.model_dump(), "checkpoint": {},
+    }, payload, background)
+
+
+@app.get("/api/book-merge/auto/status")
+def auto_merge_status(job_id: str) -> dict:
+    return _auto_merge_public(_auto_merge_state(_auto_merge_file(job_id)))
+
+
+@app.get("/api/book-merge/auto/report")
+def auto_merge_report(job_id: str) -> JSONResponse:
+    state = _auto_merge_state(_auto_merge_file(job_id))
+    if state["status"] != "completed":
+        raise HTTPException(409, "质量报告尚未生成 / Quality report is still pending.")
+    return JSONResponse({
+        "report": state["result"]["report"],
+        "ranges": [block for chapter in state["checkpoint"]["completed"] for block in chapter["audit"]],
+    }, headers={"Content-Disposition": f'attachment; filename="merge-report-{job_id}.json"'})
+
+
+@app.post("/api/book-merge/auto/resume", status_code=202)
+def resume_auto_merge(payload: AutoMergeResumePayload, background: BackgroundTasks) -> dict:
+    file = _auto_merge_file(payload.job_id)
+    state = _auto_merge_state(file)
+    if state["status"] == "completed":
+        return _auto_merge_public(state)
+    return _queue_auto_merge(file, state, AutoMergePayload(**state["request"]), background)
 
 
 # ---------------- 版本快照 ----------------

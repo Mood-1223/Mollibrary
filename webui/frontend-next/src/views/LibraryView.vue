@@ -184,6 +184,9 @@ async function confirmDelete(): Promise<void> {
         <Button v-if="localOpen" variant="outline" @click="void openBooksDir()">
           <FolderOpen />{{ t('library.openBooksDir') }}
         </Button>
+        <Button variant="outline" as-child>
+          <RouterLink to="/library/merge">{{ t('bookMerge.title') }}</RouterLink>
+        </Button>
         <Button @click="fileInput?.click()">
           <Upload />{{ t('library.upload') }}
         </Button>

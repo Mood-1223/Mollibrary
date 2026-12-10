@@ -70,6 +70,20 @@ bash webui/start_webui.sh
 
 翻译支持术语表、长段落切分，以及原文在前、译文在前或仅保留译文。概览页显示正在运行的任务，翻译工作台可查看进度、日志和运行历史。
 
+### 合并英文原版和中文出版译本
+
+进入「我的书库 → 合并双语书 → 自动合并」，上传或选择两本 EPUB，设置质量和阅读粒度，再试合并前两章或合并整书。程序匹配章节和文本，优先复用可信的出版译文。有可用模型时补译可确认的缺口，其余内容保留英文原文。完成后可以下载 EPUB 和带译文来源的质量报告，也可以在排版工作台预览。中断后从最近完成的章节继续。
+
+在项目根目录使用 WebUI 的 Python 环境安装向量模型。
+
+```sh
+python -m pip install -r requirements-alignment.txt
+python -m webui.local_llm.reference_setup                   # 默认 E5，约 135 MB
+python -m webui.local_llm.reference_setup --model labse     # 可选 LaBSE，约 488 MB
+```
+
+高质量模式会结合段落边界做句级搜索，并有限次调用模型检查疑难配对。可在模型中心启动本地翻译模型。已安装 Ollama 指令模型时，可在启动 WebUI 前设置 `BBM_MERGE_REVIEW_MODEL` 供语义校验使用。选择「仅用本地模型」可以离线运行。主动选择已配置的云端接口时，待校验或补译的片段会发送给该服务商，向量计算仍在本机完成。参考辅助和手动配对模式也可继续使用。
+
 排版工作台会在导出前检查 EPUB 结构。系统能运行 `epubcheck` 命令，或通过 `BBM_EPUBCHECK_JAR` 指定 JAR 且 Java 可用时，还可运行 [EPUBCheck](https://github.com/w3c/epubcheck)。导出 AZW3 或 MOBI 时，运行 WebUI 的电脑需要安装 Calibre 并能调用 `ebook-convert`。EPUB 导出可以单独使用。
 
 ### 从 Tailscale 内的其他设备访问

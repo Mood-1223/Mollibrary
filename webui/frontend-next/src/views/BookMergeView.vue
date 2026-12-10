@@ -1,0 +1,698 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { onBeforeRouteLeave } from 'vue-router'
+import { ArrowLeft, Download, LoaderCircle, Play } from 'lucide-vue-next'
+import { Button } from '@/components/ui/button'
+import BookReferencePanel from '../components/BookReferencePanel.vue'
+import { Badge } from '@/components/ui/badge'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Progress } from '@/components/ui/progress'
+import { ApiError, api, downloadUrl, type CloudProfile } from '../api'
+import {
+  autoMergeApi, bookMergeApi,
+  type AutoCapabilities, type AutoEmbedding, type AutoGranularity, type AutoJob, type AutoMode,
+  type ChapterPairs, type MergeBook, type MergeOutput, type MergePair, type MergePreview, type ReferenceChapterMatch,
+} from '../api/book-merge'
+import { errorMessage } from '../stores/library'
+
+const { t, te } = useI18n()
+const books = ref<string[]>([])
+const editions = ref<string[]>([])
+const source = ref('')
+const translation = ref('')
+const originalBook = ref<MergeBook | null>(null)
+const translationBook = ref<MergeBook | null>(null)
+const sourceChapter = ref('')
+const translationChapter = ref('')
+const sourceStart = ref(1)
+const translationStart = ref(1)
+const preview = ref<MergePreview | null>(null)
+const chapters = ref<ChapterPairs[]>([])
+const manual = reactive<MergePair>({ source_from: 1, source_to: 1, translation_from: 1, translation_to: 1 })
+const output = ref<MergeOutput | null>(null)
+const loading = ref(true)
+const busy = ref<'books' | 'preview' | 'model' | 'export' | null>(null)
+const mode = ref<'auto' | 'reference' | 'manual'>('auto')
+const referenceBusy = ref(false)
+const referenceDrafts = ref(false)
+const chapterMatches = ref<ReferenceChapterMatch[]>([])
+const error = ref('')
+const notice = ref('')
+
+const autoJobKey = 'mollibrary.auto-merge.job'
+const capabilities = ref<AutoCapabilities | null>(null)
+const capabilityError = ref('')
+const embedding = ref<AutoEmbedding>('e5')
+const autoMode = ref<AutoMode>('quality')
+const cloudProfiles = ref<CloudProfile[]>([])
+const cloudProfile = ref('')
+const uploading = ref<'source' | 'translation' | null>(null)
+const uploadProgress = ref(0)
+const granularity = ref<AutoGranularity>('paragraph')
+const chapterLimit = ref(1)
+const autoJob = ref<AutoJob | null>(null)
+const autoBusy = ref<'start' | 'resume' | null>(null)
+const autoError = ref('')
+const autoPolling = ref(false)
+
+const inputs = computed(() => originalBook.value && translationBook.value ? {
+  source: source.value, translation: translation.value,
+  source_revision: originalBook.value.revision, translation_revision: translationBook.value.revision,
+} : null)
+const currentSource = computed(() => originalBook.value?.chapters.find((item) => item.id === sourceChapter.value))
+const currentTranslation = computed(() => translationBook.value?.chapters.find((item) => item.id === translationChapter.value))
+const canPreview = computed(() => !!currentSource.value && !!currentTranslation.value
+  && Number.isInteger(sourceStart.value) && sourceStart.value > 0 && sourceStart.value <= currentSource.value.count
+  && Number.isInteger(translationStart.value) && translationStart.value > 0 && translationStart.value <= currentTranslation.value.count)
+const saved = computed(() => chapters.value.find((item) => item.source_chapter === sourceChapter.value))
+const count = computed(() => chapters.value.reduce((total, chapter) => total + chapter.pairs.length, 0))
+
+const autoActive = computed(() => autoJob.value?.status === 'running')
+const autoResumable = computed(() => autoJob.value?.status === 'paused' || autoJob.value?.status === 'failed')
+const autoFinished = computed(() => autoJob.value?.status === 'completed' || autoJob.value?.status === 'failed')
+const autoPct = computed(() => {
+  const job = autoJob.value
+  return job && job.total > 0 ? Math.min(100, Math.round((job.done / job.total) * 100)) : 0
+})
+const autoEmbeddingReady = computed(() => !capabilities.value || capabilities.value.embeddings[embedding.value])
+const canStartAuto = computed(() => !!inputs.value && !autoBusy.value && !autoActive.value && autoEmbeddingReady.value)
+const autoStageLabel = computed(() => stageText(autoJob.value?.stage ?? ''))
+const autoProgressLabel = computed(() => autoJob.value
+  ? t('bookMerge.autoProgress', { done: autoJob.value.done, total: autoJob.value.total }) : '')
+const autoOutputName = computed(() => autoJob.value?.result?.path.split(/[\\/]/).pop() ?? '')
+const capabilityRows = computed(() => {
+  const caps = capabilities.value
+  return [
+    { key: 'e5', name: 'E5', ready: caps ? caps.embeddings.e5 : null },
+    { key: 'labse', name: 'LaBSE', ready: caps ? caps.embeddings.labse : null },
+  ].map(row => ({
+    ...row,
+    label: caps
+      ? t(row.ready ? 'bookMerge.autoReady' : 'bookMerge.autoMissing', { name: row.name })
+      : row.name,
+  }))
+})
+const autoStats = computed(() => {
+  const report = autoJob.value?.result?.report
+  if (!report) return []
+  return [
+    { key: 'source_blocks', value: report.source_blocks, label: t('bookMerge.autoStatSource') },
+    { key: 'reused_blocks', value: report.reused_blocks, label: t('bookMerge.autoStatReused') },
+    { key: 'fully_reused_blocks', value: report.fully_reused_blocks ?? 0, label: t('bookMerge.autoStatFullReuse') },
+    { key: 'translated_blocks', value: report.translated_blocks, label: t('bookMerge.autoStatTranslated') },
+    { key: 'original_only_blocks', value: report.original_only_blocks, label: t('bookMerge.autoStatOriginal') },
+    { key: 'verified_blocks', value: report.verified_blocks, label: t('bookMerge.autoStatVerified') },
+    { key: 'repaired_blocks', value: report.repaired_blocks, label: t('bookMerge.autoStatRepaired') },
+  ]
+})
+const autoGeneratedShare = computed(() => {
+  const report = autoJob.value?.result?.report
+  return report?.source_units ? Math.round(1000 * (report.unit_origins?.translation ?? 0) / report.source_units) / 10 : 0
+})
+const autoIssues = computed(() => Object.entries(autoJob.value?.result?.report.issues ?? {}))
+
+function stageText(stage: string): string {
+  const key = `bookMerge.autoStage.${stage}`
+  return stage && te(key) ? t(key) : stage
+}
+
+function issueText(key: string): string {
+  const full = `bookMerge.autoIssue.${key}`
+  return te(full) ? t(full) : key
+}
+
+let autoTimer: ReturnType<typeof setTimeout> | undefined
+let pageMounted = true
+
+async function loadCapabilities(): Promise<void> {
+  capabilityError.value = ''
+  try {
+    const [caps, cloud] = await Promise.all([
+      autoMergeApi.capabilities(), api.cloudProfiles().catch(() => null),
+    ])
+    cloudProfiles.value = (cloud?.profiles ?? []).filter(p => p.api_key_set && p.model_name && p.api_base)
+    capabilities.value = caps
+    if (!caps.embeddings[embedding.value]) {
+      if (caps.embeddings.e5) embedding.value = 'e5'
+      else if (caps.embeddings.labse) embedding.value = 'labse'
+    }
+  } catch (cause) { capabilityError.value = errorMessage(cause) }
+}
+
+function pollAuto(id: string): void {
+  clearTimeout(autoTimer)
+  const tick = async (): Promise<void> => {
+    try {
+      const state = await autoMergeApi.status(id)
+      if (!pageMounted) return
+      autoPolling.value = false
+      autoJob.value = state
+      if (state.status === 'running') autoTimer = setTimeout(() => void tick(), 1000)
+    } catch (cause) {
+      if (!pageMounted) return
+      if (cause instanceof ApiError && cause.status === 404) {
+        localStorage.removeItem(autoJobKey)
+        autoJob.value = null
+        autoPolling.value = false
+        autoError.value = errorMessage(cause)
+      } else {
+        autoPolling.value = true
+        autoTimer = setTimeout(() => void tick(), 3000)
+      }
+    }
+  }
+  void tick()
+}
+
+async function uploadEdition(event: Event, slot: 'source' | 'translation'): Promise<void> {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file || uploading.value) return
+  uploading.value = slot
+  uploadProgress.value = 0
+  error.value = ''
+  try {
+    const result = await api.uploadBook(file, pct => { uploadProgress.value = pct })
+    await loadLibrary()
+    if (slot === 'source') source.value = result.name
+    else translation.value = result.name
+  } catch (cause) { error.value = errorMessage(cause) }
+  finally { uploading.value = null }
+}
+
+function discardAutoStatus(): void {
+  if (autoActive.value || autoBusy.value) return
+  clearTimeout(autoTimer)
+  localStorage.removeItem(autoJobKey)
+  autoJob.value = null
+  autoError.value = ''
+}
+
+async function startAuto(): Promise<void> {
+  if (!inputs.value || autoBusy.value || autoActive.value || !autoEmbeddingReady.value) return
+  autoBusy.value = 'start'
+  autoError.value = ''
+  try {
+    const job = await autoMergeApi.start({
+      ...inputs.value, embedding: embedding.value, mode: autoMode.value,
+      granularity: granularity.value, chapter_limit: chapterLimit.value,
+      ...cloudProfile.value ? { cloud_profile: cloudProfile.value } : {},
+    })
+    autoJob.value = job
+    localStorage.setItem(autoJobKey, job.job_id)
+    pollAuto(job.job_id)
+  } catch (cause) { autoError.value = errorMessage(cause) }
+  finally { autoBusy.value = null }
+}
+
+async function resumeAuto(): Promise<void> {
+  const id = autoJob.value?.job_id
+  if (!id || autoBusy.value || autoActive.value) return
+  autoBusy.value = 'resume'
+  autoError.value = ''
+  try {
+    const job = await autoMergeApi.resume(id)
+    autoJob.value = job
+    localStorage.setItem(autoJobKey, id)
+    if (job.status === 'running') pollAuto(id)
+  } catch (cause) { autoError.value = errorMessage(cause) }
+  finally { autoBusy.value = null }
+}
+
+onBeforeRouteLeave(() =>
+  ((!count.value || !!output.value) && !referenceDrafts.value) || window.confirm(t('bookMerge.discard')))
+
+function setReferenceState(working: boolean, drafts: boolean): void {
+  referenceBusy.value = working
+  referenceDrafts.value = drafts
+}
+
+function setChapterMatches(matches: ReferenceChapterMatch[]): void {
+  chapterMatches.value = matches
+  const current = matches.find(row => row.source_chapter === sourceChapter.value)
+  if (current) translationChapter.value = current.translation_chapter
+}
+
+async function loadLibrary(): Promise<void> {
+  loading.value = true
+  error.value = ''
+  try {
+    const [sources, outputs] = await Promise.all([
+      api.listBooks(),
+      api.outputs().catch(() => []),
+    ])
+    books.value = sources.filter((row) => row.type === 'epub').map((row) => row.name)
+    editions.value = [...new Set([...books.value, ...outputs.filter((row) => row.format === 'epub').map((row) => row.name)])]
+  } catch (cause) { error.value = errorMessage(cause) }
+  finally { loading.value = false }
+}
+
+onMounted(() => {
+  void loadLibrary()
+  void loadCapabilities()
+  const pending = localStorage.getItem(autoJobKey)
+  if (pending) pollAuto(pending)
+})
+onBeforeUnmount(() => {
+  pageMounted = false
+  clearTimeout(autoTimer)
+})
+watch([source, translation], () => {
+  originalBook.value = null
+  translationBook.value = null
+  chapters.value = []
+  chapterMatches.value = []
+  output.value = null
+  notice.value = ''
+  error.value = ''
+  preview.value = null
+})
+watch([source, translation, mode], () => {
+  if (mode.value === 'auto' && source.value && translation.value && source.value !== translation.value
+      && !originalBook.value && !busy.value && !loading.value) {
+    void loadBooks()
+  }
+})
+watch([sourceChapter, translationChapter], () => {
+  sourceStart.value = 1
+  translationStart.value = 1
+  preview.value = null
+})
+watch([sourceStart, translationStart], () => { preview.value = null })
+watch(sourceChapter, (id) => {
+  const existing = chapters.value.find((chapter) => chapter.source_chapter === id)
+  if (existing) {
+    translationChapter.value = existing.translation_chapter
+    return
+  }
+  const chosen = originalBook.value?.chapters.find((chapter) => chapter.id === id)
+  const candidates = translationBook.value?.chapters ?? []
+  const titleMatches = candidates.filter((chapter) => chapter.title.trim().toLowerCase() === chosen?.title.trim().toLowerCase())
+  translationChapter.value = chapterMatches.value.find(match => match.source_chapter === id)?.translation_chapter
+    ?? candidates.find((chapter) => chapter.id === id)?.id
+    ?? (titleMatches.length === 1 ? titleMatches[0]?.id ?? '' : '')
+})
+
+async function loadBooks(): Promise<void> {
+  if (busy.value || !source.value || !translation.value || source.value === translation.value) return
+  busy.value = 'books'
+  error.value = ''
+  notice.value = ''
+  try {
+    const [a, b] = await Promise.all([bookMergeApi.chapters(source.value, false), bookMergeApi.chapters(translation.value, true)])
+    if (originalBook.value?.revision !== a.revision || translationBook.value?.revision !== b.revision) {
+      chapters.value = []
+      output.value = null
+    }
+    originalBook.value = a
+    translationBook.value = b
+    sourceChapter.value = a.chapters[0]?.id ?? ''
+    preview.value = null
+  } catch (cause) { error.value = errorMessage(cause) }
+  finally { busy.value = null }
+}
+
+async function loadPreview(model = false): Promise<void> {
+  if (busy.value || !inputs.value || !canPreview.value) return
+  busy.value = model ? 'model' : 'preview'
+  error.value = ''
+  notice.value = ''
+  try {
+    preview.value = await bookMergeApi.preview({
+      ...inputs.value, source_chapter: sourceChapter.value, translation_chapter: translationChapter.value,
+      source_offset: sourceStart.value - 1, translation_offset: translationStart.value - 1, use_local_model: model,
+    })
+    Object.assign(manual, {
+      source_from: sourceStart.value, source_to: sourceStart.value,
+      translation_from: translationStart.value, translation_to: translationStart.value,
+    })
+  } catch (cause) { error.value = errorMessage(cause) }
+  finally { busy.value = null }
+}
+
+function range(first: number, last: number): string {
+  return first === last ? String(first) : `${first}–${last}`
+}
+
+function pairLabel(pair: MergePair): string {
+  return `${range(pair.source_from, pair.source_to)} → ${range(pair.translation_from, pair.translation_to)}`
+}
+
+function samePair(a: MergePair, b: MergePair): boolean {
+  return a.source_from === b.source_from && a.source_to === b.source_to
+    && a.translation_from === b.translation_from && a.translation_to === b.translation_to
+}
+
+function addPairs(incoming: MergePair[]): void {
+  if (!currentSource.value || !currentTranslation.value) return
+  error.value = ''
+  notice.value = ''
+  if ((saved.value && saved.value.translation_chapter !== translationChapter.value)
+      || chapters.value.some((chapter) => chapter.source_chapter !== sourceChapter.value && chapter.translation_chapter === translationChapter.value)) {
+    error.value = t('bookMerge.chapterConflict')
+    return
+  }
+  const pairs = [...(saved.value?.pairs ?? [])]
+  for (const pair of incoming) {
+    if (!pairs.some((other) => samePair(pair, other))) pairs.push({ ...pair })
+  }
+  pairs.sort((a, b) => a.source_from - b.source_from)
+  let lastSource = 0
+  let lastTranslation = 0
+  for (const pair of pairs) {
+    const valid = Object.values(pair).every(Number.isInteger)
+      && lastSource < pair.source_from && pair.source_from <= pair.source_to && pair.source_to <= currentSource.value.count
+      && lastTranslation < pair.translation_from && pair.translation_from <= pair.translation_to && pair.translation_to <= currentTranslation.value.count
+    if (!valid) {
+      error.value = t('bookMerge.badPair')
+      return
+    }
+    lastSource = pair.source_to
+    lastTranslation = pair.translation_to
+  }
+  if (saved.value) saved.value.pairs = pairs
+  else chapters.value.push({ source_chapter: sourceChapter.value, translation_chapter: translationChapter.value, pairs })
+  output.value = null
+  notice.value = t('bookMerge.saved', { count: pairs.length })
+}
+
+function removePair(chapter: ChapterPairs, index: number): void {
+  chapter.pairs.splice(index, 1)
+  if (!chapter.pairs.length) chapters.value = chapters.value.filter((row) => row !== chapter)
+  output.value = null
+  notice.value = ''
+  error.value = ''
+}
+
+function resetBooks(): void {
+  if (((!output.value && count.value) || referenceDrafts.value) && !window.confirm(t('bookMerge.discard'))) return
+  source.value = ''
+  translation.value = ''
+}
+
+function chapterTitle(book: MergeBook | null, id: string): string {
+  return book?.chapters.find((chapter) => chapter.id === id)?.title ?? id
+}
+
+async function exportBook(): Promise<void> {
+  if (busy.value || !inputs.value || !count.value) return
+  busy.value = 'export'
+  error.value = ''
+  notice.value = ''
+  output.value = null
+  try { output.value = await bookMergeApi.export({ ...inputs.value, chapters: chapters.value }) }
+  catch (cause) { error.value = errorMessage(cause) }
+  finally { busy.value = null }
+}
+</script>
+
+<template>
+  <div class="mx-auto max-w-6xl space-y-5">
+    <header class="flex flex-wrap items-center gap-3">
+      <Button variant="outline" size="icon" as-child>
+        <RouterLink to="/library" :aria-label="t('bookMerge.back')"><ArrowLeft class="size-4" /></RouterLink>
+      </Button>
+      <div>
+        <h2 class="font-display text-xl font-semibold text-ink">{{ t('bookMerge.title') }}</h2>
+        <p class="text-sm text-ink-soft">{{ t('bookMerge.intro') }}</p>
+      </div>
+    </header>
+    <p v-if="error" role="alert" class="rounded-md border border-danger/40 bg-danger/10 p-3 text-sm text-danger">{{ error }}</p>
+    <p v-if="notice" role="status" class="rounded-md border border-pine/30 bg-accent-soft p-3 text-sm text-ink">{{ notice }}</p>
+    <Card>
+      <CardHeader><CardTitle>{{ t('bookMerge.selectBooks') }}</CardTitle></CardHeader>
+      <CardContent class="space-y-3">
+        <fieldset class="grid gap-3 sm:grid-cols-2" :disabled="loading || !!uploading || !!busy || referenceBusy || !!count || referenceDrafts || autoActive">
+          <label class="grid gap-1 text-sm">
+            {{ t('bookMerge.original') }}
+            <select v-model="source" class="min-w-0 rounded-md border border-line bg-panel p-2 text-sm">
+              <option value="">{{ t('bookMerge.choose') }}</option>
+              <option v-for="name in books" :key="name" :value="name">{{ name }}</option>
+            </select>
+            <input type="file" accept=".epub,application/epub+zip" :aria-label="t('bookMerge.autoUploadSource')" class="text-xs text-ink-soft" @change="uploadEdition($event, 'source')" />
+          </label>
+          <label class="grid gap-1 text-sm">
+            {{ t('bookMerge.translation') }}
+            <select v-model="translation" class="min-w-0 rounded-md border border-line bg-panel p-2 text-sm">
+              <option value="">{{ t('bookMerge.choose') }}</option>
+              <option v-for="name in editions" :key="name" :value="name" :disabled="name === source">{{ name }}</option>
+            </select>
+            <input type="file" accept=".epub,application/epub+zip" :aria-label="t('bookMerge.autoUploadTranslation')" class="text-xs text-ink-soft" @change="uploadEdition($event, 'translation')" />
+          </label>
+        </fieldset>
+        <div class="flex flex-wrap gap-2">
+          <Button :disabled="loading || !!busy || referenceBusy || !source || !translation || source === translation" @click="loadBooks">
+            <LoaderCircle v-if="busy === 'books'" class="size-4 animate-spin" />{{ t('bookMerge.loadBooks') }}
+          </Button>
+          <Button v-if="count || referenceDrafts" variant="outline" :disabled="!!busy || referenceBusy" @click="resetBooks">{{ t('bookMerge.resetBooks') }}</Button>
+        </div>
+        <p v-if="count || referenceDrafts" class="text-xs text-ink-soft">{{ t('bookMerge.booksLocked') }}</p>
+        <p v-if="uploading" role="status" class="text-xs text-ink-soft">{{ t('bookMerge.autoUploading', { progress: uploadProgress }) }}</p>
+        <p v-if="loading" role="status" class="text-xs text-ink-soft">{{ t('common.loading') }}</p>
+        <p v-else-if="editions.length < 2 || !books.length" class="text-xs text-ink-soft">{{ t('bookMerge.needBooks') }}</p>
+        <p v-else-if="!source || !translation || source === translation" class="text-xs text-ink-soft">{{ t('bookMerge.chooseTwo') }}</p>
+      </CardContent>
+    </Card>
+
+    <div v-if="inputs" class="flex flex-wrap gap-2">
+      <Button :variant="mode === 'auto' ? 'default' : 'outline'" :disabled="referenceBusy || !!busy" @click="mode = 'auto'">{{ t('bookMerge.autoMode') }}</Button>
+      <Button :variant="mode === 'reference' ? 'default' : 'outline'" :disabled="referenceBusy || !!busy" @click="mode = 'reference'">{{ t('bookRef.mode') }}</Button>
+      <Button :variant="mode === 'manual' ? 'default' : 'outline'" :disabled="referenceBusy || !!busy" @click="mode = 'manual'">{{ t('bookMerge.manual') }}</Button>
+    </div>
+
+    <Card v-if="mode === 'auto' && (inputs || autoJob)">
+      <CardHeader><CardTitle>{{ t('bookMerge.autoTitle') }}</CardTitle></CardHeader>
+      <CardContent class="space-y-4">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="text-sm text-ink-soft">{{ t('bookMerge.autoEmbeddings') }}</span>
+          <Badge v-for="row in capabilityRows" :key="row.key" :variant="row.ready ? 'default' : 'outline'">{{ row.label }}</Badge>
+          <span v-if="capabilities?.local_model" class="text-xs text-ink-soft">{{ t('bookMerge.autoLocalModel', { model: capabilities.local_model }) }}</span>
+          <Button v-if="capabilityError" variant="ghost" size="sm" @click="loadCapabilities">{{ t('common.retry') }}</Button>
+        </div>
+        <p v-if="capabilityError" role="alert" class="text-xs text-danger">{{ capabilityError }}</p>
+        <fieldset v-if="inputs" class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3" :disabled="autoActive || !!autoBusy">
+          <label class="grid gap-1 text-sm">
+            {{ t('bookMerge.autoEmbedding') }}
+            <select v-model="embedding" class="min-w-0 rounded-md border border-line bg-panel p-2 text-sm">
+              <option value="e5" :disabled="!!capabilities && !capabilities.embeddings.e5">E5</option>
+              <option value="labse" :disabled="!!capabilities && !capabilities.embeddings.labse">LaBSE</option>
+            </select>
+          </label>
+          <label class="grid gap-1 text-sm">
+            {{ t('bookMerge.autoModel') }}
+            <select v-model="cloudProfile" class="min-w-0 rounded-md border border-line bg-panel p-2 text-sm">
+              <option value="">{{ t('bookMerge.autoOnlyLocal') }}</option>
+              <option v-for="profile in cloudProfiles" :key="profile.id" :value="profile.id">{{ profile.name }} · {{ profile.model_name }}</option>
+            </select>
+          </label>
+          <label class="grid gap-1 text-sm">
+            {{ t('bookMerge.autoQuality') }}
+            <select v-model="autoMode" class="min-w-0 rounded-md border border-line bg-panel p-2 text-sm">
+              <option value="fast">{{ t('bookMerge.autoQualityFast') }}</option>
+              <option value="quality">{{ t('bookMerge.autoQualityHigh') }}</option>
+            </select>
+          </label>
+          <label class="grid gap-1 text-sm">
+            {{ t('bookMerge.autoGranularity') }}
+            <select v-model="granularity" class="min-w-0 rounded-md border border-line bg-panel p-2 text-sm">
+              <option value="paragraph">{{ t('bookMerge.autoGranularityParagraph') }}</option>
+              <option value="block">{{ t('bookMerge.autoGranularityBlock') }}</option>
+            </select>
+          </label>
+          <label class="grid gap-1 text-sm">
+            {{ t('bookMerge.autoScope') }}
+            <select v-model.number="chapterLimit" class="min-w-0 rounded-md border border-line bg-panel p-2 text-sm">
+              <option :value="1">{{ t('bookMerge.autoTrial', { count: 1 }) }}</option>
+              <option :value="2">{{ t('bookMerge.autoTrial', { count: 2 }) }}</option>
+              <option :value="3">{{ t('bookMerge.autoTrial', { count: 3 }) }}</option>
+              <option :value="0">{{ t('bookMerge.autoTrialAll') }}</option>
+            </select>
+          </label>
+        </fieldset>
+        <div class="flex flex-wrap items-center gap-2">
+          <Button v-if="autoActive" variant="outline" disabled>
+            <LoaderCircle class="size-4 animate-spin" />{{ t('bookMerge.autoRunning') }}
+          </Button>
+          <Button v-else-if="autoResumable" variant="outline" :disabled="!!autoBusy" @click="resumeAuto">
+            <LoaderCircle v-if="autoBusy === 'resume'" class="size-4 animate-spin" />
+            <Play v-else class="size-4" />{{ t('bookMerge.autoResume') }}
+          </Button>
+          <Button v-if="autoResumable" variant="ghost" :disabled="!!autoBusy" @click="discardAutoStatus">{{ t('bookMerge.autoNewTask') }}</Button>
+          <Button v-if="!autoActive && !autoResumable && inputs" :disabled="!canStartAuto" @click="startAuto">
+            <LoaderCircle v-if="autoBusy === 'start'" class="size-4 animate-spin" />
+            <Play v-else class="size-4" />{{ autoFinished ? t('bookMerge.autoRestart') : t('bookMerge.autoStart') }}
+          </Button>
+          <span v-if="capabilities && !capabilities.embeddings.e5 && !capabilities.embeddings.labse" class="text-xs text-warn">
+            {{ t('bookMerge.autoNoEmbedding') }}
+          </span>
+        </div>
+        <p v-if="cloudProfile" class="text-xs text-ink-soft">{{ t('bookMerge.autoCloudHint') }}</p>
+        <p v-else-if="capabilities && !capabilities.local_model" class="text-xs text-ink-soft">
+          {{ t('bookMerge.autoNoLocal') }} <RouterLink to="/models" class="underline">{{ t('shell.navModels') }}</RouterLink>
+        </p>
+        <p v-if="inputs" class="text-xs text-ink-soft">{{ t('bookMerge.autoHint') }}</p>
+        <p v-if="autoError" role="alert" class="text-sm text-danger">{{ autoError }}</p>
+        <div v-if="autoJob && autoJob.status !== 'completed'" class="space-y-2 rounded-md border border-line p-3" role="status">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-sm">
+            <span class="font-medium">{{ autoStageLabel }}</span>
+            <span class="text-xs text-ink-soft">{{ autoProgressLabel }}</span>
+          </div>
+          <Progress :model-value="autoPct" :aria-label="t('bookMerge.autoProgressTitle')" />
+          <p v-if="autoPolling" class="text-xs text-warn">{{ t('bookMerge.autoPolling') }}</p>
+          <p v-if="autoJob.status === 'paused'" class="text-xs text-warn">{{ t('bookMerge.autoPaused') }}</p>
+          <p v-if="autoJob.error" role="alert" class="text-sm text-danger">{{ autoJob.error }}</p>
+        </div>
+        <div v-if="autoJob?.result" role="status" class="space-y-3 rounded-md bg-accent-soft p-3">
+          <p class="break-all text-sm font-medium">{{ autoOutputName }}</p>
+          <p class="text-sm">{{ t('bookMerge.autoResult', { seconds: autoJob.result.report.seconds }) }}</p>
+          <div class="grid grid-cols-2 gap-2 sm:grid-cols-3">
+            <div v-for="stat in autoStats" :key="stat.key" class="rounded-md border border-line bg-panel p-2">
+              <p class="text-lg font-semibold text-ink">{{ stat.value }}</p>
+              <p class="text-xs text-ink-soft">{{ stat.label }}</p>
+            </div>
+          </div>
+          <div v-if="autoIssues.length" class="space-y-1">
+            <p class="text-xs font-medium text-ink-soft">{{ t('bookMerge.autoIssues') }}</p>
+            <ul class="flex flex-wrap gap-2 text-xs">
+              <li v-for="[key, num] in autoIssues" :key="key" class="rounded-full border border-line bg-panel px-2 py-0.5">
+                {{ issueText(key) }} × {{ num }}
+              </li>
+            </ul>
+          </div>
+          <p class="text-xs text-ink-soft">
+            {{ t('bookMerge.autoInterventions', { count: autoJob.result.report.manual_interventions }) }}
+            · {{ t('bookMerge.autoGeneratedShare', { share: autoGeneratedShare }) }}
+          </p>
+          <div class="flex flex-wrap gap-2">
+            <Button as-child size="sm">
+              <a :href="downloadUrl('/api/download', { name: autoOutputName })"><Download class="size-4" />{{ t('common.download') }}</a>
+            </Button>
+            <Button as-child size="sm" variant="outline">
+              <a :href="downloadUrl('/api/book-merge/auto/report', { job_id: autoJob.job_id })">{{ t('bookMerge.autoDownloadReport') }}</a>
+            </Button>
+            <Button as-child size="sm" variant="outline">
+              <RouterLink :to="{ path: '/layout', query: { source: autoOutputName } }">{{ t('shell.navLayout') }}</RouterLink>
+            </Button>
+          </div>
+        </div>
+      </CardContent>
+    </Card>
+    <div v-else-if="autoActive" class="flex flex-wrap items-center gap-3 rounded-md border border-line p-3" role="status">
+      <span class="text-sm font-medium">{{ autoStageLabel }}</span>
+      <Progress :model-value="autoPct" class="min-w-40 flex-1" :aria-label="t('bookMerge.autoProgressTitle')" />
+      <span class="text-xs text-ink-soft">{{ autoProgressLabel }}</span>
+      <Button size="sm" variant="outline" @click="mode = 'auto'">{{ t('bookMerge.autoOpen') }}</Button>
+    </div>
+
+    <Card v-if="inputs" v-show="mode !== 'auto'">
+      <CardHeader><CardTitle>{{ t('bookMerge.chapterPair') }}</CardTitle></CardHeader>
+      <CardContent class="space-y-3">
+        <fieldset class="grid gap-3 sm:grid-cols-2" :disabled="!!busy || referenceBusy">
+          <label class="grid gap-1 text-sm">
+            {{ t('bookMerge.originalChapter') }}
+            <select v-model="sourceChapter" class="min-w-0 rounded-md border border-line bg-panel p-2 text-sm">
+              <option value="">{{ t('bookMerge.choose') }}</option>
+              <option v-for="(item, i) in originalBook?.chapters" :key="item.id" :value="item.id">{{ i + 1 }} · {{ item.title }}</option>
+            </select>
+          </label>
+          <label class="grid gap-1 text-sm">
+            {{ t('bookMerge.translationChapter') }}
+            <select v-model="translationChapter" class="min-w-0 rounded-md border border-line bg-panel p-2 text-sm">
+              <option value="">{{ t(mode === 'reference' ? 'bookRef.noChapter' : 'bookMerge.choose') }}</option>
+              <option v-for="(item, i) in translationBook?.chapters" :key="item.id" :value="item.id">{{ i + 1 }} · {{ item.title }}</option>
+            </select>
+          </label>
+          <label v-if="mode === 'manual'" class="grid gap-1 text-sm">
+            {{ t('bookMerge.originalStart') }} <span class="text-xs text-ink-soft">1–{{ currentSource?.count ?? '—' }}</span>
+            <input v-model.number="sourceStart" type="number" min="1" :max="currentSource?.count" class="w-full rounded-md border border-line bg-panel p-2">
+          </label>
+          <label v-if="mode === 'manual'" class="grid gap-1 text-sm">
+            {{ t('bookMerge.translationStart') }} <span class="text-xs text-ink-soft">1–{{ currentTranslation?.count ?? '—' }}</span>
+            <input v-model.number="translationStart" type="number" min="1" :max="currentTranslation?.count" class="w-full rounded-md border border-line bg-panel p-2">
+          </label>
+        </fieldset>
+        <BookReferencePanel v-show="mode === 'reference'" :key="`${inputs.source_revision}:${inputs.translation_revision}`"
+          :inputs="inputs" :source-chapter="sourceChapter" :translation-chapter="translationChapter"
+          @matches="setChapterMatches" @editing="setReferenceState" />
+        <template v-if="mode === 'manual'">
+        <div class="flex flex-wrap gap-2">
+          <Button variant="outline" :disabled="!!busy || !canPreview" @click="loadPreview()">{{ t('bookMerge.preview') }}</Button>
+          <Button variant="outline" :disabled="!!busy || !canPreview" @click="loadPreview(true)">
+            <LoaderCircle v-if="busy === 'model'" class="size-4 animate-spin" />{{ t('bookMerge.model') }}
+          </Button>
+        </div>
+        <p class="text-xs text-ink-soft">{{ t('bookMerge.modelHint') }} <RouterLink class="text-pine underline" to="/models">{{ t('shell.navModels') }}</RouterLink></p>
+        <p v-if="busy === 'model'" role="status" class="text-xs text-ink-soft">{{ t('bookMerge.modelBusy') }}</p>
+        <p v-else-if="!canPreview" class="text-xs text-ink-soft">{{ t('bookMerge.chooseChapters') }}</p>
+        <template v-if="preview">
+          <div class="grid gap-3 md:grid-cols-2">
+            <section v-for="side in (['source', 'translation'] as const)" :key="side" class="min-w-0 rounded-md border border-line p-3">
+              <h3 class="mb-2 text-sm font-medium">{{ t(side === 'source' ? 'bookMerge.original' : 'bookMerge.translation') }}</h3>
+              <ol class="max-h-96 space-y-2 overflow-y-auto text-sm leading-relaxed">
+                <li v-for="item in preview[side]" :key="item.index" class="border-b border-line pb-2">
+                  <span class="mr-2 text-xs font-medium text-pine">#{{ item.index }}</span>{{ item.text }}
+                </li>
+              </ol>
+            </section>
+          </div>
+          <p class="text-sm text-ink-soft">{{ t(preview.method === 'anchors' ? 'bookMerge.anchors' : 'bookMerge.aiSuggestions') }}</p>
+          <p v-if="preview.rejected" class="text-xs text-warn" role="status">{{ t('bookMerge.rejected', { count: preview.rejected }) }}</p>
+          <p v-if="!preview.pairs.length" class="text-xs text-ink-soft">{{ t('bookMerge.noSuggestions') }}</p>
+          <div v-else class="flex flex-wrap gap-2">
+            <Button v-for="pair in preview.pairs" :key="pairLabel(pair)" size="sm" variant="outline" :disabled="!!busy" @click="addPairs([pair])">
+              {{ t('bookMerge.addSuggestion', { pair: pairLabel(pair) }) }}
+            </Button>
+            <Button v-if="preview.method === 'anchors'" size="sm" :disabled="!!busy" @click="addPairs(preview.pairs)">{{ t('bookMerge.addAnchors') }}</Button>
+          </div>
+        </template>
+        <fieldset v-if="currentSource && currentTranslation" class="space-y-2 rounded-md border border-line p-3" :disabled="!!busy">
+          <legend class="px-1 text-sm font-medium">{{ t('bookMerge.manual') }}</legend>
+          <p class="text-xs text-ink-soft">{{ t('bookMerge.manualHint') }}</p>
+          <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <label v-for="key in (['source_from', 'source_to', 'translation_from', 'translation_to'] as const)" :key="key" class="grid gap-1 text-xs">
+              {{ t(`bookMerge.${key}`) }}
+              <input v-model.number="manual[key]" type="number" min="1" class="w-full rounded-md border border-line bg-panel p-2 text-sm">
+            </label>
+          </div>
+          <Button size="sm" variant="outline" @click="addPairs([manual])">{{ t('bookMerge.confirmPair') }}</Button>
+        </fieldset>
+        </template>
+      </CardContent>
+    </Card>
+
+    <Card v-if="inputs && mode === 'manual'">
+      <CardHeader><CardTitle>{{ t('bookMerge.review', { count }) }}</CardTitle></CardHeader>
+      <CardContent class="space-y-3">
+        <p class="text-sm text-ink-soft">{{ t('bookMerge.unpairedHint') }}</p>
+        <p v-if="!count" class="text-xs text-ink-soft">{{ t('bookMerge.needPair') }}</p>
+        <section v-for="chapter in chapters" :key="chapter.source_chapter" class="space-y-2 rounded-md border border-line p-3">
+          <h3 class="text-sm font-medium">{{ chapterTitle(originalBook, chapter.source_chapter) }} → {{ chapterTitle(translationBook, chapter.translation_chapter) }}</h3>
+          <div class="flex flex-wrap gap-2">
+            <Button v-for="(pair, i) in chapter.pairs" :key="pairLabel(pair)" variant="ghost" size="sm" :disabled="!!busy" @click="removePair(chapter, i)">{{ t('bookMerge.removePair', { pair: pairLabel(pair) }) }}</Button>
+          </div>
+        </section>
+        <Button :disabled="!!busy || !count" @click="exportBook">
+          <LoaderCircle v-if="busy === 'export'" class="size-4 animate-spin" />{{ t('bookMerge.export') }}
+        </Button>
+        <div v-if="output" role="status" class="space-y-2 rounded-md bg-accent-soft p-3">
+          <p class="break-all text-sm font-medium">{{ output.name }}</p>
+          <p class="text-sm">{{ t('bookMerge.result', { paired: output.paired, unpaired: output.unpaired }) }}</p>
+          <details v-if="output.unpaired_chapters.length" class="text-sm">
+            <summary class="cursor-pointer text-pine">{{ t('bookMerge.unpairedReport') }}</summary>
+            <ul class="mt-2 max-h-64 overflow-auto">
+              <li v-for="chapter in output.unpaired_chapters" :key="chapter.chapter">
+                {{ chapter.title }} · {{ chapter.ranges.map(([start, end]) => range(start, end)).join(', ') }}
+              </li>
+            </ul>
+          </details>
+          <div class="flex flex-wrap gap-2">
+            <Button as-child size="sm"><a :href="downloadUrl('/api/download', { name: output.name })"><Download class="size-4" />{{ t('common.download') }}</a></Button>
+            <Button as-child size="sm" variant="outline"><RouterLink :to="{ path: '/layout', query: { source: output.name } }">{{ t('shell.navLayout') }}</RouterLink></Button>
+          </div>
+        </div>
+      </CardContent>
+    </Card>
+  </div>
+</template>

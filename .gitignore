@@ -170,6 +170,7 @@ doc_library/
 *.db-shm
 # 例外：子系统可选依赖清单需要入库（避开上方 *.txt 通配）
 !requirements-pdf.txt
+!requirements-alignment.txt
 
 /webui/local_model.json
 /webui/tailscale-enabled
