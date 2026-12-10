@@ -286,123 +286,119 @@ body {
   box-shadow: inset 0 1px 0 var(--specular-top), var(--card-shadow);
 }
 
+/* 卡片与 Hero 鼠标追踪聚光灯（由 InteractiveEffects 注入 --mx / --my） */
+[data-slot="card"]::after,
+.studio-hero::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.25s ease;
+  background: radial-gradient(
+    280px circle at var(--mx, 50%) var(--my, 50%),
+    color-mix(in srgb, var(--pine) 11%, transparent),
+    transparent 68%
+  );
+}
+
+html.effect-acg [data-slot="card"]::after,
+html.effect-acg .studio-hero::after {
+  background: radial-gradient(
+    300px circle at var(--mx, 50%) var(--my, 50%),
+    rgba(244, 140, 186, 0.16),
+    rgba(130, 198, 248, 0.08) 42%,
+    transparent 70%
+  );
+}
+
+[data-slot="card"][data-spotlight="1"]::after,
+.studio-hero[data-spotlight="1"]::after {
+  opacity: 1;
+}
+
+/* 按钮点击内部径向水波纹 & 悬停斜向镜面扫光 */
+.fx-ripple {
+  position: absolute;
+  border-radius: 9999px;
+  pointer-events: none;
+  background: radial-gradient(
+    circle,
+    rgba(255, 255, 255, 0.52) 0%,
+    color-mix(in srgb, var(--pine) 28%, transparent) 55%,
+    transparent 72%
+  );
+  transform: scale(0);
+  opacity: 0.9;
+  animation: fx-ripple-expand 0.54s cubic-bezier(0.2, 0.8, 0.2, 1) forwards;
+}
+
+html.effect-acg .fx-ripple {
+  background: radial-gradient(
+    circle,
+    rgba(255, 240, 248, 0.65) 0%,
+    rgba(244, 134, 182, 0.34) 48%,
+    rgba(132, 198, 248, 0.18) 72%,
+    transparent 82%
+  );
+}
+
+.fx-btn-sheen::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    112deg,
+    transparent 26%,
+    rgba(255, 255, 255, 0.32) 48%,
+    transparent 68%
+  );
+  transform: translateX(-135%);
+  transition: transform 0.62s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.fx-btn-sheen:hover::after {
+  transform: translateX(135%);
+}
+
+/* 输入框与下拉框聚焦柔光 */
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--pine) 22%, transparent);
+}
+
 /* ============================================================================
-   氛围背景层：弥散极光、漂浮光球、纸纹噪点与 AcgUI 窗光
+   简洁背景氛围层（单一粒子由 AmbientBackdrop Canvas 负责）
    ============================================================================ */
 .ambient-aura {
   background:
-    radial-gradient(58% 50% at 12% 8%, rgba(95, 134, 116, 0.20) 0%, transparent 66%),
-    radial-gradient(48% 48% at 88% 14%, rgba(118, 178, 184, 0.20) 0%, transparent 64%),
-    radial-gradient(56% 48% at 72% 90%, rgba(224, 194, 140, 0.22) 0%, transparent 68%),
-    radial-gradient(40% 40% at 32% 68%, rgba(146, 178, 152, 0.12) 0%, transparent 65%);
+    radial-gradient(60% 50% at 14% 10%, rgba(95, 134, 116, 0.16) 0%, transparent 66%),
+    radial-gradient(48% 48% at 86% 16%, rgba(118, 178, 184, 0.16) 0%, transparent 64%),
+    radial-gradient(54% 46% at 70% 88%, rgba(224, 194, 140, 0.16) 0%, transparent 68%);
 }
 
 .dark .ambient-aura {
   background:
-    radial-gradient(58% 50% at 12% 10%, rgba(68, 148, 114, 0.24) 0%, transparent 66%),
-    radial-gradient(48% 48% at 86% 16%, rgba(56, 136, 172, 0.20) 0%, transparent 65%),
-    radial-gradient(56% 48% at 68% 92%, rgba(118, 132, 206, 0.16) 0%, transparent 68%);
+    radial-gradient(60% 50% at 14% 10%, rgba(68, 148, 114, 0.20) 0%, transparent 66%),
+    radial-gradient(48% 48% at 86% 16%, rgba(56, 136, 172, 0.16) 0%, transparent 65%),
+    radial-gradient(54% 46% at 68% 90%, rgba(118, 132, 206, 0.14) 0%, transparent 68%);
 }
 
 .ambient-aura-acg {
   background:
-    radial-gradient(56% 52% at 10% 8%, rgba(248, 152, 188, 0.34) 0%, transparent 64%),
-    radial-gradient(52% 48% at 88% 14%, rgba(132, 198, 244, 0.32) 0%, transparent 64%),
-    radial-gradient(58% 50% at 62% 92%, rgba(254, 206, 172, 0.28) 0%, transparent 68%),
-    radial-gradient(42% 42% at 34% 62%, rgba(226, 176, 242, 0.20) 0%, transparent 64%);
+    radial-gradient(56% 50% at 12% 10%, rgba(248, 152, 188, 0.26) 0%, transparent 65%),
+    radial-gradient(50% 48% at 86% 16%, rgba(132, 198, 244, 0.24) 0%, transparent 65%),
+    radial-gradient(56% 48% at 64% 90%, rgba(254, 206, 172, 0.20) 0%, transparent 68%);
 }
 
 .dark .ambient-aura-acg {
   background:
-    radial-gradient(58% 52% at 14% 12%, rgba(232, 114, 174, 0.28) 0%, transparent 64%),
-    radial-gradient(52% 48% at 86% 16%, rgba(92, 166, 240, 0.26) 0%, transparent 64%),
-    radial-gradient(58% 50% at 64% 92%, rgba(154, 118, 232, 0.24) 0%, transparent 68%),
-    radial-gradient(38% 38% at 38% 48%, rgba(244, 162, 208, 0.12) 0%, transparent 64%);
-}
-
-/* 慢漂浮体积光球 */
-.ambient-orb {
-  position: absolute;
-  border-radius: 9999px;
-  filter: blur(72px);
-  opacity: 0.45;
-  will-change: transform;
-}
-
-.ambient-orb-1 {
-  top: -8%;
-  left: 6%;
-  width: 34rem;
-  height: 34rem;
-  background: radial-gradient(circle, rgba(95, 148, 122, 0.42), transparent 70%);
-  animation: orb-float-a 26s ease-in-out infinite;
-}
-
-.ambient-orb-2 {
-  top: 22%;
-  right: -6%;
-  width: 30rem;
-  height: 30rem;
-  background: radial-gradient(circle, rgba(114, 182, 192, 0.36), transparent 70%);
-  animation: orb-float-b 31s ease-in-out infinite;
-}
-
-.ambient-orb-3 {
-  bottom: -12%;
-  left: 34%;
-  width: 32rem;
-  height: 28rem;
-  background: radial-gradient(circle, rgba(222, 188, 134, 0.34), transparent 70%);
-  animation: orb-float-c 28s ease-in-out infinite;
-}
-
-.dark .ambient-orb {
-  opacity: 0.32;
-}
-
-html.effect-acg .ambient-orb-1 {
-  background: radial-gradient(circle, rgba(248, 138, 182, 0.56), transparent 68%);
-  opacity: 0.52;
-}
-
-html.effect-acg .ambient-orb-2 {
-  background: radial-gradient(circle, rgba(120, 194, 248, 0.52), transparent 68%);
-  opacity: 0.48;
-}
-
-html.effect-acg .ambient-orb-3 {
-  background: radial-gradient(circle, rgba(212, 162, 246, 0.44), transparent 68%);
-  opacity: 0.45;
-}
-
-/* AcgUI 动漫斜射窗光 */
-.acg-sunbeams {
-  position: absolute;
-  inset: -15%;
-  background:
-    linear-gradient(122deg, transparent 18%, rgba(255, 244, 250, 0.34) 26%, transparent 34%),
-    linear-gradient(122deg, transparent 44%, rgba(255, 224, 238, 0.24) 51%, transparent 59%),
-    linear-gradient(122deg, transparent 68%, rgba(208, 238, 255, 0.22) 74%, transparent 82%);
-  filter: blur(18px);
-  animation: acg-beam-sway 18s ease-in-out infinite;
-}
-
-.dark .acg-sunbeams {
-  background:
-    linear-gradient(122deg, transparent 18%, rgba(244, 174, 214, 0.10) 26%, transparent 34%),
-    linear-gradient(122deg, transparent 48%, rgba(144, 202, 252, 0.10) 55%, transparent 63%);
-}
-
-/* 细腻纸面/星尘颗粒纹理 */
-.ambient-grain {
-  opacity: 0.032;
-  background-image: radial-gradient(rgba(38, 49, 43, 0.7) 0.55px, transparent 0.55px);
-  background-size: 18px 18px;
-}
-
-.dark .ambient-grain {
-  opacity: 0.045;
-  background-image: radial-gradient(rgba(235, 242, 238, 0.65) 0.55px, transparent 0.55px);
+    radial-gradient(56% 50% at 14% 12%, rgba(232, 114, 174, 0.24) 0%, transparent 65%),
+    radial-gradient(50% 48% at 86% 16%, rgba(92, 166, 240, 0.22) 0%, transparent 65%),
+    radial-gradient(56% 48% at 64% 90%, rgba(154, 118, 232, 0.20) 0%, transparent 68%);
 }
 
 /* ============================================================================
@@ -474,6 +470,13 @@ html.dark.effect-acg .acg-btn-glow {
   transform: translateY(-4px);
 }
 
+@keyframes fx-ripple-expand {
+  to {
+    transform: scale(1);
+    opacity: 0;
+  }
+}
+
 @keyframes aura-drift {
   0%, 100% {
     transform: translate3d(0, 0, 0) scale(1);
@@ -481,26 +484,6 @@ html.dark.effect-acg .acg-btn-glow {
   50% {
     transform: translate3d(1.4%, -1.4%, 0) scale(1.035);
   }
-}
-
-@keyframes orb-float-a {
-  0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
-  50% { transform: translate3d(4%, 6%, 0) scale(1.08); }
-}
-
-@keyframes orb-float-b {
-  0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
-  50% { transform: translate3d(-5%, -4%, 0) scale(1.06); }
-}
-
-@keyframes orb-float-c {
-  0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
-  50% { transform: translate3d(3%, -5%, 0) scale(1.09); }
-}
-
-@keyframes acg-beam-sway {
-  0%, 100% { transform: translate3d(0, 0, 0); opacity: 0.72; }
-  50% { transform: translate3d(2.5%, 1%, 0); opacity: 0.96; }
 }
 
 @keyframes acg-border-spin {
@@ -541,11 +524,13 @@ html.dark.effect-acg .acg-btn-glow {
 
 @media (prefers-reduced-motion: reduce) {
   .ambient-aura-animated,
-  .ambient-orb,
-  .acg-sunbeams,
+  .fx-ripple,
   html.effect-acg [data-slot="card"]::before,
   html.effect-acg .acg-breathe {
     animation: none;
+  }
+  .fx-btn-sheen::after {
+    display: none;
   }
   .page-fade-enter-active,
   .page-fade-leave-active {

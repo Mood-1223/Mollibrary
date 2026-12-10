@@ -9,6 +9,7 @@ import {
 } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import AmbientBackdrop from './AmbientBackdrop.vue'
+import InteractiveEffects from './InteractiveEffects.vue'
 import { useUiStore } from '../stores/ui'
 import { useTaskStore } from '../stores/task'
 import { useDocumentTaskStore } from '../stores/document-task'
@@ -101,6 +102,7 @@ watch(
 
 <template>
   <AmbientBackdrop />
+  <InteractiveEffects />
   <div class="relative z-10 flex min-h-dvh">
     <a
       href="#main"
@@ -132,7 +134,7 @@ watch(
             v-for="item in group.links"
             :key="item.name"
             :to="item.to"
-            class="flex items-center rounded-lg py-2 text-sm font-medium transition-all"
+            class="nav-link-fx group flex items-center rounded-lg py-2 text-sm font-medium transition-all duration-150 active:scale-[0.97]"
             :class="[
               isNavActive(item.name)
                 ? 'bg-gradient-to-r from-accent-soft via-accent-soft/85 to-accent-soft/35 text-pine shadow-[inset_3px_0_0_0_var(--pine),0_1px_8px_-4px_color-mix(in_srgb,var(--pine)_35%,transparent)]'
@@ -143,7 +145,7 @@ watch(
             :aria-label="sidebarCollapsed ? t(item.labelKey) : undefined"
             :title="sidebarCollapsed ? t(item.labelKey) : undefined"
           >
-            <component :is="item.icon" class="h-4 w-4 shrink-0" aria-hidden="true" />
+            <component :is="item.icon" class="h-4 w-4 shrink-0 transition-transform duration-200 group-hover:scale-110 group-hover:-rotate-6" aria-hidden="true" />
             <span v-if="!sidebarCollapsed" class="truncate">{{ t(item.labelKey) }}</span>
           </RouterLink>
         </div>
@@ -185,7 +187,7 @@ watch(
                 item.secondary ? 'pl-6 text-[13px]' : '',
               ]"
             >
-              <component :is="item.icon" class="h-4 w-4 shrink-0" aria-hidden="true" />
+              <component :is="item.icon" class="h-4 w-4 shrink-0 transition-transform duration-200 group-hover:scale-110 group-hover:-rotate-6" aria-hidden="true" />
               {{ t(item.labelKey) }}
             </RouterLink>
           </div>
