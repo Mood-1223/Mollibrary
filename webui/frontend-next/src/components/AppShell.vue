@@ -4,7 +4,7 @@ import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import {
   Activity, BookOpen, CalendarClock, ChevronLeft, ChevronRight, CircleOff,
-  Cpu, FileText, Flower2, Languages, LayoutDashboard, Library, Menu, Moon, Settings,
+  Cpu, FileText, Languages, LayoutDashboard, Library, Menu, Moon, Settings,
   Snowflake, Sparkles, Sun, X,
 } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
@@ -78,12 +78,7 @@ const topProgressPct = computed(() => {
   return first.pct != null ? Math.max(8, Math.min(100, Math.round(first.pct))) : 35
 })
 
-const effectLabel = computed(() => {
-  if (ui.effect === 'snow') return t('shell.effectSnow')
-  if (ui.effect === 'acg') return t('shell.effectAcg')
-  if (ui.effect === 'off') return t('shell.effectOff')
-  return t('shell.effectAntigravity')
-})
+const effectLabel = computed(() => (ui.effect === 'on' ? t('shell.effectOn') : t('shell.effectOff')))
 
 watchEffect(() => { document.title = `${pageTitle.value} · ${t('shell.appTitle')}` })
 onMounted(() => {
@@ -117,7 +112,7 @@ watch(
       :class="sidebarCollapsed ? 'w-16' : 'w-58'"
     >
       <div class="flex items-center gap-2.5 px-4 py-4" :class="sidebarCollapsed ? 'justify-center px-2' : ''">
-        <span class="acg-breathe flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-pine via-pine to-pine-soft text-paper shadow-sm ring-1 ring-white/25">
+        <span class="fx-breathe flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-pine via-pine to-pine-soft text-paper shadow-sm ring-1 ring-white/25">
           <BookOpen class="h-4 w-4" aria-hidden="true" />
         </span>
         <div v-if="!sidebarCollapsed" class="min-w-0">
@@ -237,14 +232,14 @@ watch(
           variant="outline"
           size="sm"
           class="rounded-full px-3"
-          :class="ui.effect === 'acg' ? 'border-pine/45 bg-accent-soft/80 text-pine shadow-xs' : ''"
+          :class="ui.effect === 'on' ? 'border-pine/40 bg-accent-soft/80 text-pine shadow-xs' : 'text-ink-soft'"
+          :aria-pressed="ui.effect === 'on'"
           :aria-label="t('shell.effectToggle', { mode: effectLabel })"
           :title="t('shell.effectToggle', { mode: effectLabel })"
-          @click="ui.cycleEffect()"
+          @click="ui.toggleEffect()"
         >
-          <Snowflake v-if="ui.effect === 'snow'" class="size-3.5 text-pine" />
-          <Flower2 v-else-if="ui.effect === 'acg'" class="size-3.5 text-pine" />
-          <CircleOff v-else-if="ui.effect === 'off'" class="size-3.5 text-ink-soft" />
+          <CircleOff v-if="ui.effect === 'off'" class="size-3.5 text-ink-soft" />
+          <Snowflake v-else-if="ui.theme === 'dark'" class="size-3.5 text-pine" />
           <Sparkles v-else class="size-3.5 text-pine" />
           <span class="hidden md:inline text-xs font-medium">{{ effectLabel }}</span>
         </Button>

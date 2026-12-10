@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { useUiStore } from '../src/stores/ui'
 
-describe('ui store ambient effects', () => {
+describe('ui store visual effects', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     localStorage.clear()
@@ -10,41 +10,37 @@ describe('ui store ambient effects', () => {
     delete document.documentElement.dataset.effect
   })
 
-  it('cycles through antigravity, snow, acg, and off while syncing html classes', () => {
+  it('toggles effects on and off while syncing html classes', () => {
     const ui = useUiStore()
     ui.init()
-    expect(ui.effect).toBe('antigravity')
-    expect(document.documentElement.classList.contains('effect-acg')).toBe(false)
-    expect(document.documentElement.dataset.effect).toBe('antigravity')
+    expect(ui.effect).toBe('on')
+    expect(document.documentElement.classList.contains('effects-on')).toBe(true)
+    expect(document.documentElement.dataset.effect).toBe('on')
 
-    ui.cycleEffect()
-    expect(ui.effect).toBe('snow')
-    expect(document.documentElement.classList.contains('effect-acg')).toBe(false)
-
-    ui.cycleEffect()
-    expect(ui.effect).toBe('acg')
-    expect(document.documentElement.classList.contains('effect-acg')).toBe(true)
-    expect(document.documentElement.dataset.effect).toBe('acg')
-
-    ui.cycleEffect()
+    ui.toggleEffect()
     expect(ui.effect).toBe('off')
-    expect(document.documentElement.classList.contains('effect-acg')).toBe(false)
+    expect(document.documentElement.classList.contains('effects-on')).toBe(false)
+    expect(document.documentElement.dataset.effect).toBe('off')
 
-    ui.cycleEffect()
-    expect(ui.effect).toBe('antigravity')
+    ui.toggleEffect()
+    expect(ui.effect).toBe('on')
+    expect(document.documentElement.classList.contains('effects-on')).toBe(true)
   })
 
-  it('persists and restores the acg effect across reloads', () => {
+  it('migrates legacy named effect settings to on and preserves off', () => {
+    localStorage.setItem('mollibrary.ui.v1', JSON.stringify({ effect: 'acg', theme: 'dark' }))
     const first = useUiStore()
     first.init()
-    first.setEffect('acg')
+    expect(first.effect).toBe('on')
+    expect(first.theme).toBe('dark')
+    expect(document.documentElement.classList.contains('effects-on')).toBe(true)
 
+    first.setEffect('off')
     setActivePinia(createPinia())
     document.documentElement.className = ''
     const restored = useUiStore()
     restored.init()
-    expect(restored.effect).toBe('acg')
-    expect(document.documentElement.classList.contains('effect-acg')).toBe(true)
-    expect(document.documentElement.dataset.effect).toBe('acg')
+    expect(restored.effect).toBe('off')
+    expect(document.documentElement.classList.contains('effects-on')).toBe(false)
   })
 })

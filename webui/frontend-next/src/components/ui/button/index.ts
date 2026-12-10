@@ -9,7 +9,7 @@ export const buttonVariants = cva(
     variants: {
       variant: {
         default:
-          "fx-btn-sheen acg-btn-glow bg-gradient-to-b from-primary to-primary/90 text-primary-foreground shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_2px_8px_-2px_color-mix(in_srgb,var(--primary)_45%,transparent)] hover:-translate-y-[1px] hover:brightness-105 hover:shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_6px_16px_-4px_color-mix(in_srgb,var(--primary)_55%,transparent)] active:shadow-[inset_0_2px_6px_rgba(0,0,0,0.22)]",
+          "fx-btn-sheen bg-gradient-to-b from-primary to-primary/90 text-primary-foreground shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_2px_8px_-2px_color-mix(in_srgb,var(--primary)_45%,transparent)] hover:-translate-y-[1px] hover:brightness-105 hover:shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_6px_16px_-4px_color-mix(in_srgb,var(--primary)_55%,transparent)] active:shadow-[inset_0_2px_6px_rgba(0,0,0,0.22)]",
         destructive:
           "fx-btn-sheen bg-destructive text-white shadow-xs hover:-translate-y-[1px] hover:bg-destructive/90 focus-visible:ring-destructive/20 dark:focus-visible:ring-destructive/40 dark:bg-destructive/75",
         outline:

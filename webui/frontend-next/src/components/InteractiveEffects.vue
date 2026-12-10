@@ -12,7 +12,7 @@ interface TrailSpark {
   spin: number
   life: number
   maxLife: number
-  kind: 'petal' | 'star' | 'dot'
+  kind: 'bubble' | 'snow' | 'star'
   tint: string
 }
 
@@ -45,8 +45,8 @@ let pointerX = -200
 let pointerY = -200
 let ringX = -200
 let ringY = -200
-let ringRadius = 14
-let targetRadius = 14
+let ringRadius = 13
+let targetRadius = 13
 let ringRotation = 0
 let hoveringInteractive = false
 let pointerDown = false
@@ -58,20 +58,11 @@ let sparks: TrailSpark[] = []
 let rings: ClickRing[] = []
 
 function palette(): readonly string[] {
-  const dark = ui.theme === 'dark'
-  if (ui.effect === 'acg') {
-    return dark
-      ? ['250, 158, 198', '136, 206, 252', '255, 224, 154']
-      : ['228, 92, 146', '104, 174, 232', '242, 168, 92']
+  if (ui.theme === 'dark') {
+    return ['248, 252, 255', '208, 232, 255', '228, 234, 246']
   }
-  if (ui.effect === 'snow') {
-    return dark
-      ? ['218, 240, 252', '156, 210, 238', '255, 255, 255']
-      : ['96, 154, 166', '128, 178, 196', '78, 128, 120']
-  }
-  return dark
-    ? ['232, 234, 242', '184, 204, 232', '196, 198, 212']
-    : ['62, 108, 82', '86, 148, 142', '184, 146, 82']
+  // 白天模式：反重力星尘的墨绿/青绿/暖金书房色系
+  return ['62, 98, 75', '88, 146, 140', '174, 142, 82']
 }
 
 function pickTint(): string {
@@ -80,10 +71,7 @@ function pickTint(): string {
 }
 
 function ringAccent(): string {
-  const dark = ui.theme === 'dark'
-  if (ui.effect === 'acg') return dark ? '248, 156, 198' : '216, 84, 138'
-  if (ui.effect === 'snow') return dark ? '186, 228, 248' : '92, 148, 158'
-  return dark ? '224, 228, 238' : '62, 108, 82'
+  return ui.theme === 'dark' ? '234, 242, 255' : '62, 108, 82'
 }
 
 function resizeCanvas(): void {
@@ -120,7 +108,7 @@ function ensureLoop(): void {
 }
 
 function drawFourPointStar(ctx: CanvasRenderingContext2D, r: number): void {
-  const inner = r * 0.24
+  const inner = r * 0.22
   ctx.beginPath()
   ctx.moveTo(0, -r)
   ctx.quadraticCurveTo(inner, -inner, r, 0)
@@ -130,84 +118,84 @@ function drawFourPointStar(ctx: CanvasRenderingContext2D, r: number): void {
   ctx.closePath()
 }
 
-function drawMiniPetal(ctx: CanvasRenderingContext2D, s: number): void {
-  ctx.beginPath()
-  ctx.moveTo(0, -s * 0.6)
-  ctx.bezierCurveTo(s * 0.4, -s, s * 0.95, -s * 0.35, s * 0.65, s * 0.38)
-  ctx.bezierCurveTo(s * 0.35, s * 0.85, 0, s, 0, s)
-  ctx.bezierCurveTo(0, s, -s * 0.35, s * 0.85, -s * 0.65, s * 0.38)
-  ctx.bezierCurveTo(-s * 0.95, -s * 0.35, -s * 0.4, -s, 0, -s * 0.6)
-  ctx.closePath()
+function drawMiniSnow(ctx: CanvasRenderingContext2D, r: number): void {
+  for (let i = 0; i < 3; i += 1) {
+    ctx.rotate(Math.PI / 3)
+    ctx.beginPath()
+    ctx.moveTo(0, -r)
+    ctx.lineTo(0, r)
+    ctx.stroke()
+  }
 }
 
 function spawnTrail(x: number, y: number): void {
-  const kind: TrailSpark['kind'] =
-    ui.effect === 'acg' ? (Math.random() < 0.55 ? 'star' : 'petal')
-      : ui.effect === 'snow' ? 'star' : 'dot'
+  const dark = ui.theme === 'dark'
+  const kind: TrailSpark['kind'] = dark
+    ? (Math.random() < 0.55 ? 'star' : 'snow')
+    : (Math.random() < 0.65 ? 'bubble' : 'star')
   sparks.push({
-    x: x + (Math.random() - 0.5) * 6,
-    y: y + (Math.random() - 0.5) * 6,
-    vx: (Math.random() - 0.5) * 0.7,
-    vy: (ui.effect === 'antigravity' ? -0.6 : 0.45) + (Math.random() - 0.5) * 0.5,
-    size: kind === 'petal' ? 4 + Math.random() * 2.5 : 2.6 + Math.random() * 2.4,
+    x: x + (Math.random() - 0.5) * 8,
+    y: y + (Math.random() - 0.5) * 8,
+    vx: (Math.random() - 0.5) * 0.75,
+    vy: (dark ? 0.55 : -0.7) + (Math.random() - 0.5) * 0.45,
+    size: kind === 'bubble' ? 2.8 + Math.random() * 3.4 : 2.8 + Math.random() * 2.6,
     angle: Math.random() * Math.PI * 2,
     spin: (Math.random() - 0.5) * 0.14,
     life: 0,
-    maxLife: 0.42 + Math.random() * 0.25,
+    maxLife: 0.48 + Math.random() * 0.28,
     kind,
     tint: pickTint(),
   })
-  if (sparks.length > 64) sparks.splice(0, sparks.length - 64)
+  if (sparks.length > 78) sparks.splice(0, sparks.length - 78)
 }
 
 function spawnClickBurst(x: number, y: number, onInteractive: boolean): void {
   const tint = ringAccent()
-  // 双层点击波纹环（外环柔扩 + 内环锐闪）
+  // 双层点击波纹环
   rings.push({
     x,
     y,
     r: 5,
-    maxR: onInteractive ? 46 : 36,
-    lineWidth: 1.8,
+    maxR: onInteractive ? 50 : 38,
+    lineWidth: 1.9,
     life: 0,
-    maxLife: 0.42,
+    maxLife: 0.44,
     tint,
   })
-  if (ui.effect === 'acg' || onInteractive) {
-    rings.push({
-      x,
-      y,
-      r: 2,
-      maxR: onInteractive ? 28 : 22,
-      lineWidth: 1.1,
-      life: 0,
-      maxLife: 0.32,
-      tint: pickTint(),
-    })
-  }
+  rings.push({
+    x,
+    y,
+    r: 2,
+    maxR: onInteractive ? 30 : 22,
+    lineWidth: 1.15,
+    life: 0,
+    maxLife: 0.34,
+    tint: pickTint(),
+  })
 
-  const count = ui.effect === 'acg' ? 10 : 7
+  const dark = ui.theme === 'dark'
+  const count = onInteractive ? 12 : 9
   for (let i = 0; i < count; i += 1) {
-    const theta = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.35
-    const speed = (onInteractive ? 2.1 : 1.5) + Math.random() * 2.0
-    const kind: TrailSpark['kind'] =
-      ui.effect === 'acg' ? (i % 2 === 0 ? 'petal' : 'star')
-        : ui.effect === 'snow' ? 'star' : 'dot'
+    const theta = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.32
+    const speed = (onInteractive ? 2.2 : 1.6) + Math.random() * 2.1
+    const kind: TrailSpark['kind'] = dark
+      ? (i % 2 === 0 ? 'snow' : 'star')
+      : (i % 3 === 0 ? 'star' : 'bubble')
     sparks.push({
       x,
       y,
       vx: Math.cos(theta) * speed,
-      vy: Math.sin(theta) * speed - 0.4,
-      size: kind === 'petal' ? 4.5 + Math.random() * 3 : 3.2 + Math.random() * 2.8,
+      vy: Math.sin(theta) * speed + (dark ? 0.25 : -0.45),
+      size: kind === 'bubble' ? 3.2 + Math.random() * 3.8 : 3.2 + Math.random() * 3.0,
       angle: theta,
       spin: (Math.random() - 0.5) * 0.18,
       life: 0,
-      maxLife: 0.48 + Math.random() * 0.28,
+      maxLife: 0.52 + Math.random() * 0.3,
       kind,
       tint: pickTint(),
     })
   }
-  if (sparks.length > 84) sparks.splice(0, sparks.length - 84)
+  if (sparks.length > 96) sparks.splice(0, sparks.length - 96)
 }
 
 function triggerButtonRipple(target: HTMLElement, clientX: number, clientY: number): void {
@@ -216,7 +204,7 @@ function triggerButtonRipple(target: HTMLElement, clientX: number, clientY: numb
   const rect = button.getBoundingClientRect()
   if (rect.width <= 0 || rect.height <= 0) return
 
-  const size = Math.max(rect.width, rect.height) * 1.9
+  const size = Math.max(rect.width, rect.height) * 2.0
   const wave = document.createElement('span')
   wave.className = 'fx-ripple'
   wave.style.width = `${size}px`
@@ -224,7 +212,7 @@ function triggerButtonRipple(target: HTMLElement, clientX: number, clientY: numb
   wave.style.left = `${clientX - rect.left - size / 2}px`
   wave.style.top = `${clientY - rect.top - size / 2}px`
   button.appendChild(wave)
-  window.setTimeout(() => wave.remove(), 560)
+  window.setTimeout(() => wave.remove(), 580)
 }
 
 function updateSpotlight(target: HTMLElement | null, clientX: number, clientY: number): void {
@@ -266,56 +254,62 @@ function step(now: number): void {
 
   ctx.clearRect(0, 0, width, height)
 
-  // 1. 弹簧跟随光标环（按压蓄力收缩 + 悬停按钮吸附放大 + AcgUI 旋转星角）
+  // 1. 弹簧光标环（按压收缩蓄力 + 悬停按钮吸附放大与旋转双星/双泡）
   if (hasMouse) {
-    const follow = 1 - Math.pow(0.76, scale)
+    const follow = 1 - Math.pow(0.75, scale)
     ringX += (pointerX - ringX) * follow
     ringY += (pointerY - ringY) * follow
-    targetRadius = pointerDown ? 8.5 : hoveringInteractive ? 20 : 12.5
+    targetRadius = pointerDown ? 8.5 : hoveringInteractive ? 21 : 13
     ringRadius += (targetRadius - ringRadius) * (1 - Math.pow(0.72, scale))
     ringRotation += (hoveringInteractive ? 0.036 : 0.014) * scale
 
     const accent = ringAccent()
+    const dark = ui.theme === 'dark'
     ctx.save()
     ctx.translate(ringX, ringY)
 
-    // 柔和外光晕
-    const glow = ctx.createRadialGradient(0, 0, ringRadius * 0.3, 0, 0, ringRadius * 1.45)
-    glow.addColorStop(0, `rgba(${accent}, ${pointerDown ? 0.24 : hoveringInteractive ? 0.16 : 0.08})`)
+    const glow = ctx.createRadialGradient(0, 0, ringRadius * 0.25, 0, 0, ringRadius * 1.5)
+    glow.addColorStop(0, `rgba(${accent}, ${pointerDown ? 0.26 : hoveringInteractive ? 0.16 : 0.08})`)
     glow.addColorStop(1, `rgba(${accent}, 0)`)
     ctx.fillStyle = glow
     ctx.beginPath()
-    ctx.arc(0, 0, ringRadius * 1.45, 0, Math.PI * 2)
+    ctx.arc(0, 0, ringRadius * 1.5, 0, Math.PI * 2)
     ctx.fill()
 
-    // 光环主体
     ctx.rotate(ringRotation)
     ctx.beginPath()
     ctx.arc(0, 0, ringRadius, 0, Math.PI * 2)
-    ctx.lineWidth = pointerDown ? 2 : hoveringInteractive ? 1.5 : 1.15
-    ctx.strokeStyle = `rgba(${accent}, ${pointerDown ? 0.82 : hoveringInteractive ? 0.65 : 0.42})`
-    if (hoveringInteractive && ui.effect === 'acg') {
-      ctx.setLineDash([5, 4])
-    }
+    ctx.lineWidth = pointerDown ? 2.1 : hoveringInteractive ? 1.55 : 1.2
+    ctx.strokeStyle = `rgba(${accent}, ${pointerDown ? 0.88 : hoveringInteractive ? 0.72 : 0.45})`
+    if (hoveringInteractive) ctx.setLineDash([6, 4])
     ctx.stroke()
     ctx.setLineDash([])
 
-    // AcgUI 悬停交互元素时，环缘出现两颗旋转微星
-    if (ui.effect === 'acg' && (hoveringInteractive || pointerDown)) {
+    if (hoveringInteractive || pointerDown) {
       for (let k = 0; k < 2; k += 1) {
         ctx.save()
         ctx.rotate(k * Math.PI)
         ctx.translate(ringRadius, 0)
-        drawFourPointStar(ctx, pointerDown ? 3.8 : 3.2)
-        ctx.fillStyle = `rgba(${accent}, 0.9)`
-        ctx.fill()
+        if (dark) {
+          drawFourPointStar(ctx, pointerDown ? 4.0 : 3.4)
+          ctx.fillStyle = `rgba(${accent}, 0.94)`
+          ctx.fill()
+        } else {
+          ctx.beginPath()
+          ctx.arc(0, 0, pointerDown ? 3.2 : 2.7, 0, Math.PI * 2)
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.85)'
+          ctx.fill()
+          ctx.lineWidth = 1.15
+          ctx.strokeStyle = `rgba(${accent}, 0.92)`
+          ctx.stroke()
+        }
         ctx.restore()
       }
     }
     ctx.restore()
   }
 
-  // 2. 点击扩散波纹环
+  // 2. 点击扩散双波纹环
   for (let i = rings.length - 1; i >= 0; i -= 1) {
     const rp = rings[i]!
     rp.life += dt
@@ -326,17 +320,17 @@ function step(now: number): void {
     const p = rp.life / rp.maxLife
     const ease = 1 - Math.pow(1 - p, 3)
     const r = rp.r + (rp.maxR - rp.r) * ease
-    const alpha = (1 - p) * 0.72
+    const alpha = (1 - p) * 0.78
     ctx.save()
     ctx.beginPath()
     ctx.arc(rp.x, rp.y, r, 0, Math.PI * 2)
-    ctx.lineWidth = rp.lineWidth * (1 - p * 0.5)
+    ctx.lineWidth = rp.lineWidth * (1 - p * 0.48)
     ctx.strokeStyle = `rgba(${rp.tint}, ${alpha})`
     ctx.stroke()
     ctx.restore()
   }
 
-  // 3. 鼠标拖尾星屑 & 点击绽放粒子
+  // 3. 鼠标拖尾与点击绽放粒子（白天：清透泡沫+微星；黑夜：清晰雪晶+冰星）
   for (let i = sparks.length - 1; i >= 0; i -= 1) {
     const sp = sparks[i]!
     sp.life += dt
@@ -347,32 +341,41 @@ function step(now: number): void {
     sp.x += sp.vx * scale
     sp.y += sp.vy * scale
     sp.vx *= Math.pow(0.95, scale)
-    sp.vy = sp.vy * Math.pow(0.96, scale) + 0.04 * scale
+    sp.vy = sp.vy * Math.pow(0.96, scale) + (sp.kind === 'bubble' ? -0.025 : 0.04) * scale
     sp.angle += sp.spin * scale
 
     const p = sp.life / sp.maxLife
-    const alpha = (1 - p) * 0.85
-    const s = sp.size * (1 - p * 0.35)
+    const alpha = (1 - p) * 0.9
+    const s = sp.size * (sp.kind === 'bubble' ? (1 + p * 0.15) : (1 - p * 0.3))
 
     ctx.save()
     ctx.translate(sp.x, sp.y)
     ctx.rotate(sp.angle)
-    ctx.fillStyle = `rgba(${sp.tint}, ${alpha})`
-    if (sp.kind === 'petal') {
-      drawMiniPetal(ctx, s)
-      ctx.fill()
-    } else if (sp.kind === 'star') {
-      drawFourPointStar(ctx, s)
-      ctx.fill()
-    } else {
+    if (sp.kind === 'bubble') {
       ctx.beginPath()
-      ctx.arc(0, 0, s * 0.65, 0, Math.PI * 2)
+      ctx.arc(0, 0, s, 0, Math.PI * 2)
+      ctx.fillStyle = `rgba(${sp.tint}, ${alpha * 0.18})`
+      ctx.fill()
+      ctx.lineWidth = 1.15
+      ctx.strokeStyle = `rgba(${sp.tint}, ${alpha})`
+      ctx.stroke()
+      ctx.beginPath()
+      ctx.arc(-s * 0.32, -s * 0.32, Math.max(0.8, s * 0.22), 0, Math.PI * 2)
+      ctx.fillStyle = `rgba(255, 255, 255, ${alpha})`
+      ctx.fill()
+    } else if (sp.kind === 'snow') {
+      ctx.strokeStyle = `rgba(${sp.tint}, ${alpha})`
+      ctx.lineWidth = 1.15
+      ctx.lineCap = 'round'
+      drawMiniSnow(ctx, s)
+    } else {
+      drawFourPointStar(ctx, s)
+      ctx.fillStyle = `rgba(${sp.tint}, ${alpha})`
       ctx.fill()
     }
     ctx.restore()
   }
 
-  // 空闲时自动休眠以省电，一旦有移动/粒子立即唤醒
   const ringSettled =
     !hasMouse || (Math.hypot(pointerX - ringX, pointerY - ringY) < 0.35 && Math.abs(targetRadius - ringRadius) < 0.15 && !hoveringInteractive)
   if (sparks.length === 0 && rings.length === 0 && ringSettled) {
@@ -399,8 +402,7 @@ function onPointerMove(ev: PointerEvent): void {
     updateSpotlight(target, ev.clientX, ev.clientY)
 
     const dist = Math.hypot(ev.clientX - lastTrailX, ev.clientY - lastTrailY)
-    const threshold = ui.effect === 'acg' ? 18 : 28
-    if (dist >= threshold) {
+    if (dist >= 16) {
       lastTrailX = ev.clientX
       lastTrailY = ev.clientY
       spawnTrail(ev.clientX, ev.clientY)
@@ -425,7 +427,7 @@ function onPointerDown(ev: PointerEvent): void {
 
 function onPointerUp(): void {
   pointerDown = false
-  if (hasMouse && ui.effect !== 'off' && !reducedMotion) ensureLoop()
+  if (hasMouse && ui.effect === 'on' && !reducedMotion) ensureLoop()
 }
 
 function onPointerLeave(): void {
@@ -479,7 +481,7 @@ watch(() => ui.effect, (next) => {
 
 <template>
   <canvas
-    v-show="ui.effect !== 'off'"
+    v-show="ui.effect === 'on'"
     ref="canvasRef"
     class="pointer-events-none fixed inset-0 z-50 h-full w-full"
     aria-hidden="true"

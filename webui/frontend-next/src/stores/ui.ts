@@ -3,14 +3,14 @@ import { ref } from 'vue'
 import { setLocale, type Locale } from '../i18n'
 
 export type Theme = 'light' | 'dark'
-export type AmbientEffect = 'antigravity' | 'snow' | 'acg' | 'off'
+export type AmbientEffect = 'on' | 'off'
 
 const STORAGE_KEY = 'mollibrary.ui.v1'
 
 interface PersistedUi {
   theme?: Theme
   locale?: Locale
-  effect?: AmbientEffect
+  effect?: AmbientEffect | 'antigravity' | 'snow' | 'acg'
 }
 
 function detectLocale(): Locale {
@@ -20,12 +20,12 @@ function detectLocale(): Locale {
 export const useUiStore = defineStore('ui', () => {
   const theme = ref<Theme>('light')
   const locale = ref<Locale>(detectLocale())
-  const effect = ref<AmbientEffect>('antigravity')
+  const effect = ref<AmbientEffect>('on')
   const mobileNavOpen = ref(false)
 
   function apply(): void {
     document.documentElement.classList.toggle('dark', theme.value === 'dark')
-    document.documentElement.classList.toggle('effect-acg', effect.value === 'acg')
+    document.documentElement.classList.toggle('effects-on', effect.value === 'on')
     document.documentElement.dataset.effect = effect.value
     document.documentElement.setAttribute('lang', locale.value)
     setLocale(locale.value)
@@ -51,8 +51,15 @@ export const useUiStore = defineStore('ui', () => {
         const data = JSON.parse(raw) as PersistedUi
         if (data.theme === 'light' || data.theme === 'dark') theme.value = data.theme
         if (data.locale === 'zh-CN' || data.locale === 'en') locale.value = data.locale
-        if (data.effect === 'antigravity' || data.effect === 'snow' || data.effect === 'acg' || data.effect === 'off') {
-          effect.value = data.effect
+        if (data.effect === 'off') {
+          effect.value = 'off'
+        } else if (
+          data.effect === 'on'
+          || data.effect === 'antigravity'
+          || data.effect === 'snow'
+          || data.effect === 'acg'
+        ) {
+          effect.value = 'on'
         }
       }
     } catch {
@@ -83,10 +90,8 @@ export const useUiStore = defineStore('ui', () => {
     persist()
   }
 
-  function cycleEffect(): void {
-    const order: AmbientEffect[] = ['antigravity', 'snow', 'acg', 'off']
-    const next = order[(order.indexOf(effect.value) + 1) % order.length]!
-    setEffect(next)
+  function toggleEffect(): void {
+    setEffect(effect.value === 'on' ? 'off' : 'on')
   }
 
   return {
@@ -99,6 +104,6 @@ export const useUiStore = defineStore('ui', () => {
     toggleLocale,
     setLocalePersisted,
     setEffect,
-    cycleEffect,
+    toggleEffect,
   }
 })
