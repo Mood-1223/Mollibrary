@@ -4335,6 +4335,10 @@ class AutoMergePayload(MergeBooksPayload):
     cloud_profile: Optional[str] = None
 
 
+class AutoMergeStartPayload(AutoMergePayload):
+    job_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+
+
 class AutoMergeResumePayload(BaseModel):
     job_id: str
 
@@ -4454,34 +4458,44 @@ def _run_auto_merge(file: Path, state: dict, original: Path, translation: Path, 
                 _AUTO_MERGE_RUNNING.discard(state["job_id"])
 
 
-def _queue_auto_merge(file, state, payload, background):
-    with _merge_errors():
-        original, translation = _merge_inputs(payload)
-    if not _auto_embedding_available(payload.embedding):
-        raise HTTPException(422, "请先安装所选向量模型 / Install the selected embedding model first.")
-    model = _auto_merge_model(payload)
+def _queue_auto_merge(file, state, payload, background, *, resume=False):
     with _AUTO_MERGE_LOCK:
         if file.is_file():
-            state = _auto_merge_state(file)
-        if state.get("status") == "completed":
-            return _auto_merge_public(state)
+            existing = _auto_merge_state(file)
+            if not resume:
+                if existing["request"] != state["request"]:
+                    raise HTTPException(409, "任务编号已用于其他合并设置 / This job ID is already in use.")
+                return _auto_merge_public(existing)
+            state = existing
+            if state["status"] == "completed":
+                return _auto_merge_public(state)
         if _AUTO_MERGE_RUNNING:
             raise HTTPException(409, "已有自动合并任务在运行 / An automatic merge is running.")
+        with _merge_errors():
+            original, translation = _merge_inputs(payload)
+        if not _auto_embedding_available(payload.embedding):
+            raise HTTPException(422, "请先安装所选向量模型 / Install the selected embedding model first.")
+        model = _auto_merge_model(payload)
         state.update(status="running", stage="queued")
         state.pop("error", None)
-        _save_auto_merge(file, state)
         _AUTO_MERGE_RUNNING.add(state["job_id"])
+        try:
+            _save_auto_merge(file, state)
+        except Exception:
+            _AUTO_MERGE_RUNNING.discard(state["job_id"])
+            raise
         public = _auto_merge_public(state)
     background.add_task(_run_auto_merge, file, state, original, translation, model)
     return public
 
 
 @app.post("/api/book-merge/auto/start", status_code=202)
-def start_auto_merge(payload: AutoMergePayload, background: BackgroundTasks) -> dict:
+def start_auto_merge(payload: AutoMergeStartPayload, background: BackgroundTasks) -> dict:
     from uuid import uuid4
-    job_id = uuid4().hex
+    job_id = payload.job_id or uuid4().hex
     return _queue_auto_merge(_auto_merge_file(job_id), {
-        "job_id": job_id, "done": 0, "total": 0, "request": payload.model_dump(), "checkpoint": {},
+        "job_id": job_id, "done": 0, "total": 0,
+        "request": payload.model_dump(exclude={"job_id"}), "checkpoint": {},
     }, payload, background)
 
 
@@ -4507,7 +4521,7 @@ def resume_auto_merge(payload: AutoMergeResumePayload, background: BackgroundTas
     state = _auto_merge_state(file)
     if state["status"] == "completed":
         return _auto_merge_public(state)
-    return _queue_auto_merge(file, state, AutoMergePayload(**state["request"]), background)
+    return _queue_auto_merge(file, state, AutoMergePayload(**state["request"]), background, resume=True)
 
 
 # ---------------- 版本快照 ----------------

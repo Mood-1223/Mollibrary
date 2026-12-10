@@ -37,7 +37,9 @@ let rafId: number | null = null
 let lastTime = 0
 let width = 0
 let height = 0
-let reducedMotion = false
+// 运行时跟随系统"减少动态效果"：开启立即停，解除后可恢复。
+const reducedMotion = ref(false)
+let motionQuery: MediaQueryList | null = null
 
 // 弹簧光标环状态（仅桌面鼠标生效）
 let hasMouse = false
@@ -103,7 +105,7 @@ function clearCanvas(): void {
 }
 
 function ensureLoop(): void {
-  if (rafId !== null || ui.effect === 'off' || reducedMotion || document.hidden) return
+  if (rafId !== null || ui.effect === 'off' || reducedMotion.value || document.hidden) return
   rafId = requestAnimationFrame(step)
 }
 
@@ -237,7 +239,7 @@ function clearSpotlight(): void {
 }
 
 function step(now: number): void {
-  if (ui.effect === 'off' || reducedMotion || document.hidden) {
+  if (ui.effect === 'off' || reducedMotion.value || document.hidden) {
     stopLoop()
     clearCanvas()
     return
@@ -388,7 +390,7 @@ function step(now: number): void {
 }
 
 function onPointerMove(ev: PointerEvent): void {
-  if (ui.effect === 'off' || reducedMotion) return
+  if (ui.effect === 'off' || reducedMotion.value) return
   const target = ev.target as HTMLElement | null
   if (ev.pointerType !== 'touch') {
     if (!hasMouse) {
@@ -412,7 +414,7 @@ function onPointerMove(ev: PointerEvent): void {
 }
 
 function onPointerDown(ev: PointerEvent): void {
-  if (ui.effect === 'off' || reducedMotion) return
+  if (ui.effect === 'off' || reducedMotion.value) return
   const target = ev.target as HTMLElement | null
   const onInteractive = Boolean(target?.closest(INTERACTIVE_SELECTOR))
   if (ev.pointerType !== 'touch') {
@@ -427,7 +429,7 @@ function onPointerDown(ev: PointerEvent): void {
 
 function onPointerUp(): void {
   pointerDown = false
-  if (hasMouse && ui.effect === 'on' && !reducedMotion) ensureLoop()
+  if (hasMouse && ui.effect === 'on' && !reducedMotion.value) ensureLoop()
 }
 
 function onPointerLeave(): void {
@@ -443,9 +445,25 @@ function onVisibilityChange(): void {
   else if (hasMouse || sparks.length || rings.length) ensureLoop()
 }
 
+function onMotionPreferenceChange(event: MediaQueryListEvent): void {
+  reducedMotion.value = event.matches
+  if (reducedMotion.value) {
+    sparks = []
+    rings = []
+    clearSpotlight()
+    stopLoop()
+    clearCanvas()
+  } else {
+    ensureLoop()
+  }
+}
+
 onMounted(() => {
-  reducedMotion = typeof window.matchMedia === 'function'
-    && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  if (typeof window.matchMedia === 'function') {
+    motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)')
+    reducedMotion.value = motionQuery.matches
+    motionQuery.addEventListener('change', onMotionPreferenceChange)
+  }
   resizeCanvas()
   window.addEventListener('resize', resizeCanvas)
   window.addEventListener('pointermove', onPointerMove, { passive: true })
@@ -459,6 +477,8 @@ onMounted(() => {
 onUnmounted(() => {
   stopLoop()
   clearSpotlight()
+  motionQuery?.removeEventListener('change', onMotionPreferenceChange)
+  motionQuery = null
   window.removeEventListener('resize', resizeCanvas)
   window.removeEventListener('pointermove', onPointerMove)
   window.removeEventListener('pointerdown', onPointerDown)
@@ -481,7 +501,7 @@ watch(() => ui.effect, (next) => {
 
 <template>
   <canvas
-    v-show="ui.effect === 'on'"
+    v-show="ui.effect === 'on' && !reducedMotion"
     ref="canvasRef"
     class="pointer-events-none fixed inset-0 z-50 h-full w-full"
     aria-hidden="true"

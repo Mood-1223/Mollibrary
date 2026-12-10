@@ -341,10 +341,10 @@ test('dashboard mounts without horizontal overflow across viewports, locales, an
   )
 
   const dashboardCombos = [
-    { locale: 'en', theme: 'light', title: 'Overview', quickActions: ['Upload book', 'Open library', 'Start translating'] },
-    { locale: 'en', theme: 'dark', title: 'Overview', quickActions: ['Upload book', 'Open library', 'Start translating'] },
-    { locale: 'zh-CN', theme: 'light', title: '概览', quickActions: ['上传书籍', '进入书库', '开始翻译'] },
-    { locale: 'zh-CN', theme: 'dark', title: '概览', quickActions: ['上传书籍', '进入书库', '开始翻译'] },
+    { locale: 'en', theme: 'light', title: 'Overview', quickActions: ['Upload book', 'Merge bilingual book', 'Start translating'] },
+    { locale: 'en', theme: 'dark', title: 'Overview', quickActions: ['Upload book', 'Merge bilingual book', 'Start translating'] },
+    { locale: 'zh-CN', theme: 'light', title: '概览', quickActions: ['上传书籍', '合并双语书', '开始翻译'] },
+    { locale: 'zh-CN', theme: 'dark', title: '概览', quickActions: ['上传书籍', '合并双语书', '开始翻译'] },
   ] as const
 
   for (const combo of dashboardCombos) {

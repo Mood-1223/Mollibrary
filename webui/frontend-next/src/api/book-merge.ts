@@ -150,6 +150,8 @@ export const autoMergeApi = {
     granularity: AutoGranularity
     chapter_limit: number
     cloud_profile?: string
+    /** 客户端预生成的任务号；后端按同一 ID 幂等，响应丢失后可按它续查。 */
+    job_id?: string
   }) => post<AutoJob>('/api/book-merge/auto/start', input),
   status: (jobId: string) => get<AutoJob>('/api/book-merge/auto/status', { job_id: jobId }),
   resume: (jobId: string) => post<AutoJob>('/api/book-merge/auto/resume', { job_id: jobId }),
