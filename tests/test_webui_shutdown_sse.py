@@ -1,10 +1,7 @@
 """真实集成回归：浏览器挂着 /api/task/stream SSE 时 Ctrl-C 必须能退出服务。
 
-隔离实测发现的缺陷：task_stream() 在无事件时每 15s 无限发 keepalive，
-uvicorn 默认 graceful shutdown 会无限等待长驻 SSE 连接关闭——SIGINT 后
-server 进程永不退出（当时只能 SIGKILL）。修复：uvicorn.run 配置
-timeout_graceful_shutdown 上限，到点取消请求任务后仍执行 lifespan
-shutdown（TASK.stop 的子进程 SIGINT→检查点流程不变）。
+服务在 Uvicorn 等待 HTTP 请求排空前关闭 SSE，然后完成 lifespan 清理。
+检查正常退出码和日志，避免依赖强制取消连接的超时路径。
 
 纪律：
 * 子进程 = 真实 ``python webui/server.py``，但全部 BBM_WEBUI_* 状态路径
@@ -105,7 +102,6 @@ def test_sigint_exits_while_task_stream_sse_held(tmp_path):
     try:
         _wait_ready(port, proc)
         sse = _hold_sse(port)  # 无任务事件的长驻 SSE，正是阻塞退出的连接
-        t0 = time.monotonic()
         proc.send_signal(signal.SIGINT)  # 等价终端 Ctrl-C
         try:
             proc.wait(timeout=EXIT_TIMEOUT)
@@ -115,6 +111,9 @@ def test_sigint_exits_while_task_stream_sse_held(tmp_path):
             raise AssertionError(
                 f"挂 SSE 时 SIGINT 后 {EXIT_TIMEOUT}s 内未退出（修复失效）")
         assert proc.returncode == 0, proc.returncode
+        log = (tmp_path / "state" / "logs" / "server.log").read_text(encoding="utf-8")
+        assert "server shutdown" in log
+        assert "timeout graceful shutdown exceeded" not in log
     finally:
         if sse is not None:
             sse.close()
