@@ -95,6 +95,7 @@ interface UploadJob {
   file: string
   pct: number
   kindle: boolean
+  layoutOutput?: string
   state: 'uploading' | 'done' | 'failed'
   error?: string
 }
@@ -118,9 +119,10 @@ async function uploadFiles(files: FileList | File[] | null): Promise<void> {
         uploadedPdf.value = { docId: res.doc_id, name: file.name }
         job.state = 'done'
       } else {
-        await lib.uploadWithProgress(file, (pct) => {
+        const row = await lib.uploadWithProgress(file, (pct) => {
           job.pct = pct
         })
+        if (row.layout_output) job.layoutOutput = row.name
         job.state = 'done'
       }
     } catch (err) {
@@ -130,7 +132,7 @@ async function uploadFiles(files: FileList | File[] | null): Promise<void> {
   }
   // 清理成功的条目，保留错误以便用户阅读。
   window.setTimeout(() => {
-    uploads.value = uploads.value.filter((u) => u.state !== 'done')
+    uploads.value = uploads.value.filter((u) => u.state !== 'done' || u.layoutOutput)
   }, 5000)
 }
 
@@ -232,6 +234,15 @@ async function confirmDelete(): Promise<void> {
           </span>
         </p>
         <Progress v-if="u.state === 'uploading'" :model-value="u.pct" class="h-1.5" />
+        <div v-if="u.layoutOutput" class="flex flex-wrap items-center gap-2 text-xs" role="status">
+          <span>{{ t('library.bilingualImported') }}</span>
+          <Button as-child size="sm" variant="outline">
+            <RouterLink :to="{ path: '/layout', query: { source: u.layoutOutput } }">
+              {{ t('library.openImportedLayout') }}
+            </RouterLink>
+          </Button>
+          <Button variant="ghost" size="xs" @click="uploads = uploads.filter((job) => job.id !== u.id)">{{ t('common.close') }}</Button>
+        </div>
         <div v-if="u.error" class="flex items-center justify-between gap-2" role="alert">
           <p class="text-xs text-danger">{{ u.error }}</p>
           <Button variant="ghost" size="xs" @click="uploads = uploads.filter((job) => job.id !== u.id)">{{ t('common.close') }}</Button>

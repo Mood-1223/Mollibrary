@@ -780,6 +780,8 @@ const en = {
     emptyLibraryHint: 'Click "Upload book" to add your first EPUB / TXT / SRT.',
     emptyFiltered: 'No books match the current filters',
     uploadsTitle: 'Uploads',
+    bilingualImported: 'Imported as a bilingual edition based on its filename. To translate it as a source, remove the bilingual suffix and upload it again.',
+    openImportedLayout: 'Open imported EPUB in Layout Studio',
     uploadDone: 'Uploaded',
     uploadFailed: 'Upload failed',
     deleteTitle: 'Delete book',

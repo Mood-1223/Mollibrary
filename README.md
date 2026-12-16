@@ -70,6 +70,8 @@ If port `8723` is in use, set `BBM_WEBUI_PORT` to another port before launching.
 
 Translation options include a glossary, segmentation for long paragraphs, and source-first, translation-first, or translation-only output. The dashboard shows active jobs, and the translation workspace provides progress, logs, and run history.
 
+**Import an existing translation.** Uploading `A_bilingual.epub` shows a link to Layout Studio. The library treats this filename as a bilingual edition and keeps it out of the source list. Remove the `_bilingual` suffix before uploading if you want to translate it as a source.
+
 **Books with the same title.** Cache cleanup and deletion apply to the selected format. For example, `A.epub` and `A.txt` have separate progress and glossaries. New files use the full name, such as `.A.epub.progress.bin` and `.A.epub.glossary.json`. With a single matching source, Mollibrary continues using legacy files such as `.A.temp.bin` and `.A.terms.json`. When you upload a second format through the WebUI, the first book keeps its progress under the new names.
 
 If an older library already contains multiple matching sources, shared legacy files are left unused. Deleting one source or importing another matching book moves those files to a hidden `.legacy-recovery-*` folder in the library for manual review. A failed export preserves the previous successful file.

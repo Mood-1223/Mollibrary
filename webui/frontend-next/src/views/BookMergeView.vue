@@ -247,7 +247,7 @@ async function uploadEdition(event: Event, slot: 'source' | 'translation'): Prom
   uploadProgress.value = 0
   error.value = ''
   try {
-    const result = await api.uploadBook(file, pct => { uploadProgress.value = pct })
+    const result = await api.uploadBook(file, pct => { uploadProgress.value = pct }, { sourceOnly: true })
     await loadLibrary()
     if (slot === 'source') source.value = result.name
     else translation.value = result.name
