@@ -2326,7 +2326,7 @@ def _publish_book(tmp: Path, dest: Path) -> dict:
 
 
 @app.post("/api/books/upload")
-async def upload_book(file: UploadFile = File(...)) -> dict:
+async def upload_book(file: UploadFile = File(...), source_only: bool = False) -> dict:
     ext = Path(file.filename or "").suffix.lower().lstrip(".")
     if ext not in SUPPORTED_EXT | CONVERTIBLE_IMPORT_EXT:
         raise HTTPException(400, f"仅支持 {', '.join(sorted(SUPPORTED_EXT | CONVERTIBLE_IMPORT_EXT))}")
@@ -2334,6 +2334,10 @@ async def upload_book(file: UploadFile = File(...)) -> dict:
     if ext in CONVERTIBLE_IMPORT_EXT:
         name = Path(name).with_suffix(".epub").name
     dest = safe_book_path(name)
+    edition = classify_bilingual_output(dest.name)
+    if edition and (source_only or dest.suffix.lower() != ".epub" or edition["edition"] == "temp"):
+        raise HTTPException(400, "文件名使用了双语成品后缀，请改名后作为源书上传。"
+                            " / Rename this file to remove the bilingual output suffix before uploading it as a source.")
     if _task_targets(dest):
         raise HTTPException(409, "该书正在翻译中")
     if dest.exists():
@@ -2357,7 +2361,10 @@ async def upload_book(file: UploadFile = File(...)) -> dict:
             if result.returncode or not converted.is_file() or not converted.stat().st_size:
                 raise HTTPException(422, "无法转换为 EPUB。请确认文件完整、格式正确且无 DRM。")
             tmp = converted
-        return _publish_book(tmp, dest)
+        row = _publish_book(tmp, dest)
+        if edition:
+            row["layout_output"] = True
+        return row
 
 
 @app.delete("/api/books")

@@ -1063,3 +1063,22 @@ test('manages layout studio presets in browser storage without any model call', 
   expect(modelRequests).toEqual([])
   expect(externalRequests).toEqual([])
 })
+
+test('a bilingual upload opens in Layout Studio and stays out of source books', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('mollibrary.ui.v1', JSON.stringify({ theme: 'light', locale: 'en' }))
+  })
+  const name = 'external-edition_bilingual.epub'
+  await page.goto('/next/library')
+  await page.locator('input[type="file"]').setInputFiles({
+    name, mimeType: 'application/epub+zip',
+    buffer: readFileSync(join(testRoot, 'books', 'browser-flow_bilingual.epub')),
+  })
+  await expect(page.getByText(/Imported as a bilingual edition/)).toBeVisible()
+  await page.getByRole('link', { name: 'Open imported EPUB in Layout Studio' }).click()
+  await expect(page.getByLabel('Bilingual EPUB source')).toHaveValue(name)
+  await page.reload()
+  await expect(page.getByLabel('Bilingual EPUB source')).toHaveValue(name)
+  const books = await (await page.request.get('/api/books')).json() as {name: string}[]
+  expect(books.map(book => book.name)).not.toContain(name)
+})

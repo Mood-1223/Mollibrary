@@ -60,10 +60,12 @@ export const useLibraryStore = defineStore('library', () => {
     await Promise.all(Array.from({ length: META_CONCURRENCY }, worker))
   }
 
-  async function uploadWithProgress(file: File, onProgress: (pct: number) => void): Promise<void> {
+  async function uploadWithProgress(file: File, onProgress: (pct: number) => void) {
     const row = await api.uploadBook(file, onProgress)
+    if (row.layout_output) return row
     books.value = [row, ...books.value.filter((b) => b.name !== row.name)]
     if (row.type === 'epub') void loadMeta(row.name)
+    return row
   }
 
   async function deleteBook(name: string): Promise<void> {

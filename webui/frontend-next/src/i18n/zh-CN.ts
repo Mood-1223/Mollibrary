@@ -780,6 +780,8 @@ const zhCN = {
     emptyLibraryHint: '点击右上角「上传书籍」添加第一本 EPUB / TXT / SRT。',
     emptyFiltered: '没有符合筛选条件的书',
     uploadsTitle: '上传任务',
+    bilingualImported: '已按文件名识别为双语成品，可在排版工作台查看。若要作为源书翻译，请去掉双语后缀再上传。',
+    openImportedLayout: '打开排版工作台',
     uploadDone: '上传完成',
     uploadFailed: '上传失败',
     deleteTitle: '删除书籍',

@@ -61,8 +61,10 @@ export const api = {
   languages: () => get<LanguageRow[]>('/api/languages'),
 
   listBooks: () => get<BookRow[]>('/api/books'),
-  uploadBook: (file: File, onProgress: (pct: number) => void) =>
-    uploadFile<BookRow>('/api/books/upload', file, onProgress),
+  uploadBook: (file: File, onProgress: (pct: number) => void, options?: { sourceOnly: boolean }) =>
+    uploadFile<BookRow & { layout_output?: boolean }>(
+      options?.sourceOnly ? '/api/books/upload?source_only=true' : '/api/books/upload', file, onProgress,
+    ),
   deleteBook: (name: string) => del<DeleteBookResult>('/api/books', { name }),
   bookMeta: (name: string) => get<BookMeta>('/api/books/toc', { name }),
 

@@ -351,3 +351,23 @@ def test_book_toc_runs_off_the_event_loop(isolated_server_env, monkeypatch):
     (isolated_server_env / "A.epub").touch()
     monkeypatch.setattr(server, "parse_epub", lambda p: get_ident())
     assert asyncio.run(server.book_toc("A.epub")) != get_ident()
+
+
+def test_bilingual_upload_reports_layout_destination(books_api):
+    books, client = books_api
+    _, row = upload_fixture_epub(client, books, name="Alice_bilingual.epub")
+    assert row["layout_output"] is True
+    assert client.get("/api/books").json() == []
+    assert (books / "Alice_bilingual.epub").is_file()
+
+
+@pytest.mark.parametrize("query,name", [
+    ("?source_only=true", "Alice_bilingual.epub"),
+    ("", "Alice_bilingual_temp.epub"),
+    ("", "Alice_bilingual.txt"),
+])
+def test_upload_rejects_hidden_sources_before_writing(books_api, query, name):
+    books, client = books_api
+    r = client.post("/api/books/upload" + query, files={"file": (name, b"test")})
+    assert r.status_code == 400 and "改名" in r.json()["detail"]
+    assert not (books / name).exists()
