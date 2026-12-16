@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import logging
 import os
@@ -53,6 +54,10 @@ def books_api(isolated_server_env):
     app = FastAPI()
     app.add_api_route("/api/books/upload", server.upload_book, methods=["POST"])
     app.add_api_route("/api/books", server.list_books, methods=["GET"])
+    app.add_api_route("/api/books", server.delete_book, methods=["DELETE"])
+    app.add_api_route("/api/books/terms", server.put_book_terms, methods=["PUT"])
+    app.add_api_route("/api/books/terms", server.get_book_terms, methods=["GET"])
+    app.add_api_route("/api/cache", server.clear_cache, methods=["DELETE"])
     app.add_api_route("/api/books/toc", server.book_toc, methods=["GET"])
     app.add_api_route("/api/books/cover", server.book_cover, methods=["GET"])
     app.add_api_route("/api/download", server.download, methods=["GET"])
@@ -285,3 +290,64 @@ def test_download_rejects_symlink_escape_outside_books(books_api, tmp_path):
 
     assert response.status_code == 400
     assert sentinel not in response.content
+
+
+def test_same_stem_books_keep_independent_state(books_api):
+    books, client = books_api
+    upload_fixture_epub(client, books, name="A.epub")
+    for ext in ("txt", "srt"):
+        assert client.post("/api/books/upload", files={"file": (f"A.{ext}", b"text")}).is_success
+    for ext in ("epub", "txt", "srt"):
+        name = f"A.{ext}"
+        assert client.put("/api/books/terms", json={
+            "name": name, "terms": [{"src": "Test", "dst": ext}]}).is_success
+        server.bin_path_for(books / name).write_bytes(ext.encode())
+        (books / f"A_bilingual_temp.{ext}").write_bytes(ext.encode())
+        (books / f"A_bilingual.{ext}").write_bytes(ext.encode())
+    for ext in ("epub", "txt", "srt"):
+        assert client.get("/api/books/terms", params={"name": f"A.{ext}"}).json()[
+            "terms"][0]["dst"] == ext
+    cleared = client.delete("/api/cache?name=A.srt")
+    assert {row["name"] for row in cleared.json()["books"]} == {"A.epub", "A.txt"}
+    assert not (books / "A_bilingual_temp.srt").exists()
+    assert client.delete("/api/books?name=A.txt").is_success
+    assert (books / "A_bilingual_temp.epub").read_bytes() == b"epub"
+    assert server.bin_path_for(books / "A.epub").read_bytes() == b"epub"
+    assert client.get("/api/books/terms?name=A.epub").json()["terms"][0]["dst"] == "epub"
+    assert not (books / "A_bilingual.txt").exists()
+    assert (books / "A_bilingual.epub").exists() and (books / "A_bilingual.srt").exists()
+
+
+def test_second_import_preserves_existing_legacy_owner(books_api):
+    books, client = books_api
+    source = books / "A.txt"
+    source.write_bytes(b"text")
+    (books / ".A.temp.bin").write_bytes(b"previous progress")
+    (books / ".A.temp.bin.bak").write_bytes(b"backup")
+    server.save_terms(books / ".A.terms.json", source.name, "en", [{"src": "x", "dst": "y"}])
+    assert server.bin_path_for(source).name == ".A.temp.bin"
+    upload_fixture_epub(client, books, name="A.epub")
+    assert client.get("/api/books/terms?name=A.epub").json()["count"] == 0
+    assert client.delete("/api/books?name=A.epub").is_success
+    assert server.bin_path_for(source).read_bytes() == b"previous progress"
+    assert (books / ".A.txt.progress.bin.bak").read_bytes() == b"backup"
+    assert client.get("/api/books/terms?name=A.txt").json()["count"] == 1
+
+
+def test_ambiguous_old_progress_not_reassigned_on_delete(books_api):
+    books, client = books_api
+    for name in ("A.txt", "A.srt"):
+        (books / name).write_bytes(b"text")
+    (books / ".A.temp.bin").write_bytes(b"unknown")
+    assert not server.bin_path_for(books / "A.srt").exists()
+    assert client.delete("/api/books?name=A.txt").is_success
+    assert not server.bin_path_for(books / "A.srt").exists()
+    assert next(books.glob(".legacy-recovery-*/.A.temp.bin")).read_bytes() == b"unknown"
+
+
+def test_book_toc_runs_off_the_event_loop(isolated_server_env, monkeypatch):
+    from threading import get_ident
+
+    (isolated_server_env / "A.epub").touch()
+    monkeypatch.setattr(server, "parse_epub", lambda p: get_ident())
+    assert asyncio.run(server.book_toc("A.epub")) != get_ident()

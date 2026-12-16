@@ -75,7 +75,12 @@ TAILSCALE_SETTING = HERE / "tailscale-enabled"
 TAILSCALE_RANGE = ipaddress.IPv4Network("100.64.0.0/10")
 tailscale_listener_ip: str | None = None
 
-SUPPORTED_EXT = {"epub", "txt", "srt"}
+from book_maker.book_paths import (  # noqa: E402
+    SOURCE_EXTENSIONS as SUPPORTED_EXT,
+    bin_path_for,
+    same_stem_sources,
+    separate_legacy_files,
+)
 CONVERTIBLE_IMPORT_EXT = {"mobi", "azw3"}
 # /api/outputs/export 支持的转换目标格式（ebook-convert 旁支导出，同名.<fmt>）。
 # 定义在模块头：TRANSLATION_OUTPUT_EXT 要在模块初始化时由它派生。
@@ -241,8 +246,8 @@ def strip_markup(s: str) -> str:
     return RICH_TAG.sub("", s)
 
 
-def bin_path_for(book: Path) -> Path:
-    return book.parent / f".{book.stem}.temp.bin"
+def _temp_output(book: Path) -> Path:
+    return book.with_name(f"{book.stem}_bilingual_temp{book.suffix.lower()}")
 
 
 def inspect_bin(book: Path) -> dict[str, Any]:
@@ -760,7 +765,7 @@ def snapshot_version(book: Path, run_id: Optional[str], status: str = "completed
     }
     rows = [r for r in load_versions_index() if r.get("version_id") != dest_name]
     rows.insert(0, entry)
-    per_book = [r for r in rows if r.get("book_key") == key]
+    per_book = [r for r in rows if r.get("book_key") == key and r.get("book") == book.name]
     if len(per_book) > VERSIONS_PER_BOOK:
         drop_ids = {r["version_id"] for r in per_book[VERSIONS_PER_BOOK:]}
         for old in per_book[VERSIONS_PER_BOOK:]:
@@ -1331,8 +1336,7 @@ class TaskManager:
                                 if snap else "")
             except OSError as exc:
                 restart_note = f"[webui] 正本快照失败（继续从头重译）：{exc}"
-            for stale in (bin_path_for(book),
-                          *book.parent.glob(book.stem + "_bilingual_temp.*")):
+            for stale in (bin_path_for(book), _temp_output(book)):
                 with contextlib.suppress(OSError):
                     stale.unlink()
 
@@ -1510,8 +1514,9 @@ class TaskManager:
             return []
         book = Path(self.book)
         rows = []
-        for p in sorted(book.parent.glob(book.stem + "_bilingual*")):
-            if not p.is_file() or p.stem.endswith("_bilingual_temp"):
+        for edition in ("_bilingual", "_bilingual_preview"):
+            p = book.with_name(f"{book.stem}{edition}{book.suffix.lower()}")
+            if not p.is_file():
                 continue
             rows.append({"file": p.name, "format": p.suffix.lower().lstrip("."),
                          "size": p.stat().st_size})
@@ -2270,7 +2275,7 @@ def _book_has_cover(p: Path) -> bool:
 
 def book_row(p: Path) -> dict:
     out = p.parent / f"{p.stem}_bilingual{p.suffix.lower()}"
-    tmp = p.parent / f"{p.stem}_bilingual_temp{p.suffix.lower()}"
+    tmp = _temp_output(p)
     bin_info = inspect_bin(p)
     bin_done = bin_info["count"] if bin_info["status"] == "ok" else None
     return {
@@ -2295,6 +2300,26 @@ async def list_books() -> list[dict]:
     return rows
 
 
+def _publish_book(tmp: Path, dest: Path) -> dict:
+    """Publish on the event loop, after any slow conversion has completed."""
+    if dest.exists():
+        raise HTTPException(409, "同名书籍已存在")
+    siblings = same_stem_sources(dest)
+    if siblings:
+        if any(p.suffix.lower() == dest.suffix.lower() for p in siblings):
+            raise HTTPException(409, "同名书籍已存在")
+        if any(_task_targets(p) for p in siblings):
+            raise HTTPException(409, "同名书籍正在翻译中，请在任务结束后导入")
+        if dest.with_name(f"{dest.stem}_bilingual{dest.suffix.lower()}").exists():
+            raise HTTPException(409, "该书名已有关联的导出文件，请改名后导入")
+        separate_legacy_files(dest, owner=siblings[0] if len(siblings) == 1 else None)
+    try:
+        os.link(tmp, dest)
+    except FileExistsError:
+        raise HTTPException(409, "同名书籍已存在") from None
+    return book_row(dest)
+
+
 @app.post("/api/books/upload")
 async def upload_book(file: UploadFile = File(...)) -> dict:
     ext = Path(file.filename or "").suffix.lower().lstrip(".")
@@ -2308,48 +2333,26 @@ async def upload_book(file: UploadFile = File(...)) -> dict:
         raise HTTPException(409, "该书正在翻译中")
     if dest.exists():
         raise HTTPException(409, "同名书籍已存在")
-    if ext in CONVERTIBLE_IMPORT_EXT:
-        exe = shutil.which("ebook-convert")
-        if not exe:
-            raise HTTPException(503, "导入 MOBI 或 AZW3 需要 Calibre。请在 WebUI 服务器安装 ebook-convert。")
-        return await asyncio.to_thread(_import_kindle_book, file.file, dest, ext, exe)
-    fd, tmp_name = tempfile.mkstemp(dir=BOOKS_DIR, prefix=f".{dest.name}.", suffix=".part")
-    tmp = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as f:
-            shutil.copyfileobj(file.file, f)
-        try:
-            # 硬链接发布是原子的：若并发写入者已抢先创建 dest，会抛 FileExistsError
-            os.link(tmp, dest)
-        except FileExistsError:
-            raise HTTPException(409, "同名书籍已存在")
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
-    tmp.unlink(missing_ok=True)
-    return book_row(dest)
-
-
-def _import_kindle_book(source, dest: Path, ext: str, exe: str) -> dict:
-    with tempfile.TemporaryDirectory(dir=BOOKS_DIR, prefix=".kindle-import-") as work:
-        input_path = Path(work) / f"source.{ext}"
-        output_path = Path(work) / "converted.epub"
-        with input_path.open("wb") as target:
-            shutil.copyfileobj(source, target)
-        try:
-            result = subprocess.run([exe, str(input_path), str(output_path)],
-                                    capture_output=True, timeout=180)
-        except subprocess.TimeoutExpired:
-            raise HTTPException(504, "电子书转换超时，请检查原文件后重试。") from None
-        except OSError:
-            raise HTTPException(503, "无法启动 Calibre ebook-convert，请检查服务器安装。") from None
-        if result.returncode or not output_path.is_file() or not output_path.stat().st_size:
-            raise HTTPException(422, "无法转换为 EPUB。请确认文件完整、格式正确且无 DRM。")
-        try:
-            os.link(output_path, dest)
-        except FileExistsError:
-            raise HTTPException(409, "同名书籍已存在") from None
-    return book_row(dest)
+    with tempfile.TemporaryDirectory(dir=BOOKS_DIR, prefix=".import-") as work:
+        tmp = Path(work) / f"source.{ext}"
+        with tmp.open("wb") as target:
+            await asyncio.to_thread(shutil.copyfileobj, file.file, target)
+        if ext in CONVERTIBLE_IMPORT_EXT:
+            exe = shutil.which("ebook-convert")
+            if not exe:
+                raise HTTPException(503, "导入 MOBI 或 AZW3 需要 Calibre。请在 WebUI 服务器安装 ebook-convert。")
+            converted = Path(work) / "converted.epub"
+            try:
+                result = await asyncio.to_thread(subprocess.run, [exe, str(tmp), str(converted)],
+                                                 capture_output=True, timeout=180)
+            except subprocess.TimeoutExpired:
+                raise HTTPException(504, "电子书转换超时，请检查原文件后重试。") from None
+            except OSError:
+                raise HTTPException(503, "无法启动 Calibre ebook-convert，请检查服务器安装。") from None
+            if result.returncode or not converted.is_file() or not converted.stat().st_size:
+                raise HTTPException(422, "无法转换为 EPUB。请确认文件完整、格式正确且无 DRM。")
+            tmp = converted
+        return _publish_book(tmp, dest)
 
 
 @app.delete("/api/books")
@@ -2359,12 +2362,14 @@ async def delete_book(name: str) -> dict:
         raise HTTPException(404, "文件不存在")
     if _task_targets(p):
         raise HTTPException(409, "该书正在翻译中")
+    if len(same_stem_sources(p)) > 1:
+        separate_legacy_files(p, owner=None)
+    # Resolve old sidecars while their original book is still present.
+    sides = (bin_path_for(p), terms_path_for(p), _temp_output(p),
+             p.with_name(f"{p.stem}_bilingual{p.suffix.lower()}"),
+             p.with_name(f"{p.stem}_bilingual_preview{p.suffix.lower()}"))
     p.unlink()
-    for side in (bin_path_for(p),
-                 terms_path_for(p),
-                 p.parent / f"{p.stem}_bilingual{p.suffix.lower()}",
-                 p.parent / f"{p.stem}_bilingual_temp{p.suffix.lower()}",
-                 p.parent / f"{p.stem}_bilingual_preview{p.suffix.lower()}"):
+    for side in sides:
         if side.exists():
             side.unlink()
     return {"ok": True}
@@ -2379,7 +2384,7 @@ async def book_toc(name: str) -> dict:
         return {"title": p.stem, "toc": [], "chapters": [], "paragraphs": None,
                 "note": "txt/srt 无目录结构"}
     try:
-        return parse_epub(p)
+        return await asyncio.to_thread(parse_epub, p)
     except Exception as exc:
         raise HTTPException(500, f"解析 epub 失败: {exc}")
 
@@ -3879,13 +3884,32 @@ def _runs_output_map() -> dict[str, str]:
     return mapping
 
 
+def _export_origin_path(target: Path) -> Path:
+    return RUNS_DIR / "exports" / f"{target.name}.origin.json"
+
+
+def _output_owner(path: Path, candidates: list[Path]) -> Path | None:
+    """Prefer a matching source format, then the recorded conversion source."""
+    for book in candidates:
+        if book.suffix.lower() == path.suffix.lower():
+            return book
+    origin = load_json(_export_origin_path(path), {})
+    if isinstance(origin, dict) and origin.get("book"):
+        return next((book for book in candidates if book.name == origin["book"]), None)
+    # No reliable way to assign an old conversion to one of several books.
+    return candidates[0] if candidates else None
+
+
 @app.get("/api/outputs")
 async def outputs() -> list[dict]:
     run_map = _runs_output_map()
     rows = []
-    for p in BOOKS_DIR.iterdir():
-        if not p.is_file():
-            continue
+    sources: dict[str, list[Path]] = {}
+    files = [p for p in BOOKS_DIR.iterdir() if p.is_file()]
+    for p in files:
+        if p.suffix.lower()[1:] in SUPPORTED_EXT and classify_bilingual_output(p.name) is None:
+            sources.setdefault(p.stem, []).append(p)
+    for p in files:
         classified = classify_bilingual_output(p.name)
         if classified is None:
             continue
@@ -3895,18 +3919,11 @@ async def outputs() -> list[dict]:
         temp = edition == "temp"
         preview = edition == "preview"
         src_stem = str(classified["src_stem"])
-        # 源书显示名：书库里存在的同 stem 源文件优先（epub/txt/srt 任一）；
-        # 源书已删除时按输出扩展名回落。转换产物（如 *_bilingual.pdf）据此归到 epub 源书。
-        src_name, src_ext = None, p.suffix.lower()
-        for ext in SUPPORTED_EXT:
-            cand = BOOKS_DIR / f"{src_stem}.{ext}"
-            if cand.is_file():
-                src_name, src_ext = cand.name, f".{ext}"
-                break
-        if src_name is None:
-            src_name = f"{src_stem}{src_ext}"
+        owner = _output_owner(p, sources.get(src_stem, []))
+        src_name = owner.name if owner else f"{src_stem}{p.suffix.lower()}"
         canonical = (not layout and not temp and not preview and locale is None
-                     and p.suffix.lower() == src_ext)
+                     and (owner is None or p.suffix.lower() == owner.suffix.lower())
+                     and p.suffix.lower()[1:] in SUPPORTED_EXT)
         rows.append({"name": p.name, "size": p.stat().st_size,
                      "mtime": p.stat().st_mtime,
                      "temp": temp,
@@ -3971,13 +3988,19 @@ async def outputs_export(p: ExportPayload) -> JSONResponse:
     target = src.with_suffix("." + fmt)
     # 不能把另一本同名书的正本当做旁支导出。例如 A.epub → TXT 时，
     # A_bilingual.txt 可能已经是 A.txt 的翻译，或将被调度器识别为已完成。
-    def reserved_target() -> bool:
-        return (fmt in SUPPORTED_EXT and classified["locale"] is None
-                and not classified["layout"] and any(
-                    f.stem == classified["src_stem"] and f.suffix.lower() == "." + fmt
-                    and f.is_file() for f in src.parent.iterdir()))
+    source = src.with_name(f"{classified['src_stem']}.{src_fmt}")
+    owner = _output_owner(src, same_stem_sources(source))
 
-    conflict = "目标格式与同名源书冲突，请先为书籍改名或使用排版版本导出"
+    def reserved_target() -> bool:
+        books = same_stem_sources(source)
+        if not classified["layout"] and not classified["locale"] and any(
+                book.suffix.lower() == "." + fmt for book in books):
+            return True
+        if target.exists() and books:
+            return owner is None or _output_owner(target, books) != owner
+        return False
+
+    conflict = "目标与同名书籍或已有导出冲突，请改名或从独立排版版本导出"
     if reserved_target():
         return _export_fail(conflict, "unsupported_conversion", 409)
     log_path = RUNS_DIR / "exports" / f"{src.stem}.{fmt}.log"
@@ -4032,6 +4055,11 @@ async def outputs_export(p: ExportPayload) -> JSONResponse:
                 return _export_fail(conflict, "unsupported_conversion", 409)
             size = staged.stat().st_size
             staged.replace(target)
+            if owner:
+                try:
+                    save_json(_export_origin_path(target), {"book": owner.name})
+                except OSError:
+                    LOG.warning("Cannot record export owner for %s", target.name, exc_info=True)
     except OSError as exc:
         return failed(f"保存导出文件失败：{exc}")
     return JSONResponse(status_code=200, content={
@@ -4631,9 +4659,8 @@ def _cache_inventory() -> dict:
             continue  # 与 list_books 相同的扩展名与成品过滤（含语言变体/排版版本）
         bin_e = _cache_file_entry(bin_path_for(p))
         terms_e = _cache_file_entry(terms_path_for(p))
-        temp = [e for e in (_cache_file_entry(f) for f in
-                            p.parent.glob(p.stem + "_bilingual_temp.*") if f.is_file())
-                if e]
+        temp_entry = _cache_file_entry(_temp_output(p))
+        temp = [temp_entry] if temp_entry else []
         total = ((bin_e["size"] if bin_e else 0)
                  + (terms_e["size"] if terms_e else 0)
                  + sum(t["size"] for t in temp))
@@ -4670,8 +4697,7 @@ async def clear_cache(name: Optional[str] = None, all: Optional[int] = None) -> 
     if any(_task_targets(p) for p in targets):
         raise HTTPException(409, "该书正在翻译中，请先停止任务再清理缓存")
     for p in targets:
-        for f in (bin_path_for(p), terms_path_for(p),
-                  *p.parent.glob(p.stem + "_bilingual_temp.*")):
+        for f in (bin_path_for(p), terms_path_for(p), _temp_output(p)):
             if f.is_file():
                 try:
                     f.unlink()

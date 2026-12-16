@@ -29,6 +29,8 @@ log/
 *.txt
 *.srt
 *.bin
+.*.glossary.json
+.legacy-recovery-*/
 !requirements.txt
 !requirements-pdf.txt
 !webui/requirements-webui.txt

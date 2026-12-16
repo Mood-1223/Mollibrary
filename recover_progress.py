@@ -6,8 +6,8 @@ Recover translation progress from a legacy (pre-wrapper, unsplit) bilingual_temp
 
 Note: Modern Mollibrary uses ``div.bilingual-source`` / ``div.bilingual-translation``
 wrappers, V2 segmented checkpoints with ``source_hash``/``config_fingerprint``, and
-automatic ``.temp.bin.bak`` / timestamped ``.bak`` backups managed by
-``book_maker/checkpoint.py``. Prefer restoring from ``.temp.bin.bak`` instead of
+automatic ``.progress.bin.bak`` / timestamped ``.bak`` backups managed by
+``book_maker/checkpoint.py``. Prefer restoring from ``.progress.bin.bak`` instead of
 running this legacy script on modern bilingual outputs.
 """
 
@@ -19,6 +19,7 @@ from pathlib import Path
 from bs4 import BeautifulSoup as bs
 from ebooklib import ITEM_DOCUMENT, epub
 
+from book_maker.book_paths import bin_path_for
 from book_maker.checkpoint import atomic_write_bytes, create_timestamped_backup
 
 
@@ -76,7 +77,7 @@ def main():
         print(
             "Error: 检测到新版 bilingual-source/bilingual-translation 容器布局。"
             "该离线脚本仅适用于旧版非分段裸 <p> 输出，强行提取会导致原文与译文混提错位。"
-            "请直接使用同目录下的 .temp.bin.bak 或带时间戳的 .bak 检查点备份恢复。"
+            "请直接使用同目录下的 .progress.bin.bak 或带时间戳的 .bak 检查点备份恢复。"
         )
         sys.exit(2)
 
@@ -106,7 +107,7 @@ def main():
         if args.output_bin:
             bin_path = Path(args.output_bin)
         else:
-            bin_path = Path(orig_path.parent) / f".{orig_path.stem}.temp.bin"
+            bin_path = bin_path_for(orig_path)
 
         # Save only the translated portion
         to_save = translations[:translated_count]
@@ -131,7 +132,7 @@ def main():
         if args.output_bin:
             bin_path = Path(args.output_bin)
         else:
-            bin_path = Path(bilingual_path.parent) / f".{orig_stem}.temp.bin"
+            bin_path = bin_path_for(bilingual_path.parent / f"{orig_stem}.epub")
 
         # Save all as progress
         if bin_path.is_file():

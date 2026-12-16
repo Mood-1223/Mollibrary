@@ -924,7 +924,7 @@ def test_txt_loader_rejects_empty_translation_and_preserves_checkpoint(tmp_path)
     with pytest.raises(SystemExit) as exc_info:
         loader.make_bilingual_book()
     assert exc_info.value.code == 1
-    bin_path = tmp_path / ".book.temp.bin"
+    bin_path = tmp_path / ".book.txt.progress.bin"
     assert bin_path.is_file()  # 检查点已保存（先落盘再退出）
     content = bin_path.read_text(encoding="utf-8")
     # 检查点按批存储（batch_size=10）：恰好保存前两批，第三批（空译文）绝不混入
@@ -953,7 +953,7 @@ def test_srt_loader_rejects_empty_translation_and_preserves_checkpoint(tmp_path)
     with pytest.raises(SystemExit) as exc_info:
         loader.make_bilingual_book()
     assert exc_info.value.code == 1
-    bin_path = tmp_path / ".book.temp.bin"
+    bin_path = tmp_path / ".book.srt.progress.bin"
     assert bin_path.is_file()  # 检查点已保存（先落盘再退出）
     content = bin_path.read_text(encoding="utf-8")
     # 首块即空 → 检查点没有任何条目（空串）或仅含非空条目，绝无空译文混入
@@ -1454,7 +1454,7 @@ def test_epub_persists_every_segment_immediately_for_hard_reboot_recovery(tmp_pa
 
     class ObserveDiskModel(_RecordingModel):
         def translate(self, text, *args, **kwargs):
-            bin_path = tmp_path / ".book.temp.bin"
+            bin_path = tmp_path / ".book.epub.progress.bin"
             if bin_path.is_file():
                 observed_disk_counts.append(inspect_checkpoint(bin_path)["count"])
             else:
@@ -1471,7 +1471,7 @@ def test_epub_persists_every_segment_immediately_for_hard_reboot_recovery(tmp_pa
 
     # 进入第 4 段翻译前，磁盘检查点就已经有 0, 1, 2, 3 段（未依赖 except 块保存！）
     assert observed_disk_counts == [0, 1, 2, 3]
-    assert inspect_checkpoint(tmp_path / ".book.temp.bin")["count"] == 3
+    assert inspect_checkpoint(tmp_path / ".book.epub.progress.bin")["count"] == 3
 
 
 def test_broken_stdout_pipe_still_saves_checkpoint_on_exception(tmp_path, monkeypatch):
@@ -1498,7 +1498,7 @@ def test_broken_stdout_pipe_still_saves_checkpoint_on_exception(tmp_path, monkey
     with pytest.raises(SystemExit) as exc_info:
         loader.make_bilingual_book()
     assert exc_info.value.code == 1
-    assert inspect_checkpoint(tmp_path / ".book.temp.bin")["count"] == 3
+    assert inspect_checkpoint(tmp_path / ".book.epub.progress.bin")["count"] == 3
 
 
 def test_start_and_verify_cleans_up_on_ctrl_c_and_bounds_port_retries(tmp_path, monkeypatch):

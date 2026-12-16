@@ -18,6 +18,7 @@ from lxml import etree
 from rich import print
 from tqdm import tqdm
 
+from book_maker.book_paths import bin_path_for
 from book_maker.checkpoint import (
     SEGMENTER_VERSION,
     CheckpointCorruptedError,
@@ -639,7 +640,7 @@ class EPUBBookLoader(BaseBookLoader):
 
         self.p_to_save = []
         self.resume = resume
-        self.bin_path = f"{Path(epub_name).parent}/.{Path(epub_name).stem}.temp.bin"
+        self.bin_path = str(bin_path_for(epub_name))
         self.checkpoint_status = "none"
         self.checkpoint_error = None
         self.checkpoint_backup_path = None
@@ -733,7 +734,7 @@ class EPUBBookLoader(BaseBookLoader):
 
         Only when every saved entry can be proven to align with the current book
         and segmentation is automatic reuse allowed. Otherwise the existing
-        ``.temp.bin`` is backed up to a timestamped ``.bak`` file and the run
+        checkpoint is backed up to a timestamped ``.bak`` file and the run
         restarts cleanly as a fresh task (never silently misaligning or deleting
         the old checkpoint).
         """
@@ -1918,7 +1919,7 @@ class EPUBBookLoader(BaseBookLoader):
                 if rbak_info["status"] == "ok":
                     print(
                         f"[yellow]提示: 检测到可用的上一代备份 '{rbak}' "
-                        f"（{rbak_info['count']} 段）；确认无误后可手动替换回 .temp.bin 再续译。[/yellow]"
+                        f"（{rbak_info['count']} 段）；确认无误后可手动替换回 {self.bin_path} 再续译。[/yellow]"
                     )
             return False
 
