@@ -31,7 +31,11 @@ jobs:
             tests/test_webui_local_model_controls.py \
             tests/test_epub_bilingual_layout.py \
             tests/test_network_policy.py \
-            tests/test_layout_export.py
+            tests/test_layout_export.py \
+            tests/test_partial_kindle_export.py \
+            tests/test_webui_books_flow.py \
+            tests/test_webui_runs_versions.py \
+            tests/test_webui_shutdown_sse.py
 
   frontend-next:
     runs-on: ubuntu-latest
