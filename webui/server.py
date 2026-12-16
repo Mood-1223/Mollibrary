@@ -3969,92 +3969,74 @@ async def outputs_export(p: ExportPayload) -> JSONResponse:
         return _export_fail("未检测到 Calibre（ebook-convert）：请安装 Calibre 后重试",
                             "calibre_missing")
     target = src.with_suffix("." + fmt)
-    exports_dir = RUNS_DIR / "exports"
-    exports_dir.mkdir(parents=True, exist_ok=True)
-    log_path = exports_dir / f"{src.stem}.{fmt}.log"
-    started = time.time()
-    # 局部试译 Kindle 导出：带 Mollibrary 局部试译标记的 EPUB 先构建一份
-    # 仅含选中章节的 Calibre 专用临时输入（完整书/普通 EPUB/其它格式仍直接
-    # 转正本，行为不变）。否则 Calibre 会把 linear="no" 的链接依赖文档拍平
-    # 进 Kindle 线性阅读流，未选章节的原文正文会出现在 AZW3/MOBI 成品里。
-    temp_input: Optional[Path] = None
-    if src_fmt == "epub" and fmt in KINDLE_EXPORT_FORMATS:
-        try:
-            selection = read_partial_selection(src)
-        except Exception as exc:  # noqa: BLE001 - 标记损坏/空选择/坏引用必须
-            # 拦在转换之前，绝不允许 fail-open 回退成整本书进 Kindle
-            LOG.exception("partial marker unreadable name=%s", src.name)
-            with contextlib.suppress(OSError):
-                target.unlink(missing_ok=True)
-            return _export_fail(f"局部试译标记读取失败：{exc}", "conversion_failed",
-                                log_hint=str(log_path))
-        # selection 只会是 None（无标记 → 原行为）或非空列表；空标记/坏引用
-        # 已在上面结构化失败，这里不存在空列表吞掉的分支
-        if selection is not None:
-            fd, raw_name = tempfile.mkstemp(
-                suffix=".epub",
-                prefix=f"{src.stem}.{fmt}.kindle-input-",
-                dir=exports_dir)
-            os.close(fd)
-            temp_input = Path(raw_name)
-            try:
-                removed = build_partial_kindle_input(src, temp_input)
-                LOG.info("partial kindle input name=%s removed_docs=%d",
-                         src.name, len(removed))
-            except Exception as exc:  # noqa: BLE001
-                with contextlib.suppress(OSError):
-                    temp_input.unlink(missing_ok=True)
-                LOG.exception("partial kindle input failed name=%s", src.name)
-                with contextlib.suppress(OSError):
-                    target.unlink(missing_ok=True)
-                return _export_fail(f"Kindle 转换输入准备失败：{exc}",
-                                    "conversion_failed", log_hint=str(log_path))
-    loop = asyncio.get_running_loop()
+    # 不能把另一本同名书的正本当做旁支导出。例如 A.epub → TXT 时，
+    # A_bilingual.txt 可能已经是 A.txt 的翻译，或将被调度器识别为已完成。
+    def reserved_target() -> bool:
+        return (fmt in SUPPORTED_EXT and classified["locale"] is None
+                and not classified["layout"] and any(
+                    f.stem == classified["src_stem"] and f.suffix.lower() == "." + fmt
+                    and f.is_file() for f in src.parent.iterdir()))
+
+    conflict = "目标格式与同名源书冲突，请先为书籍改名或使用排版版本导出"
+    if reserved_target():
+        return _export_fail(conflict, "unsupported_conversion", 409)
+    log_path = RUNS_DIR / "exports" / f"{src.stem}.{fmt}.log"
+    started = time.monotonic()
+
+    def failed(message: str) -> JSONResponse:
+        if target.is_file():
+            message += "（已保留上次导出的文件）"
+        return _export_fail(message, "conversion_failed", log_hint=str(log_path))
+
     try:
-        try:
-            # ebook-convert 转换最长可达 120s：放线程池执行，绝不阻塞事件循环
-            # （否则 SSE / 状态查询 / 停止任务 / 定时调度全部冻结）
-            proc = await asyncio.wait_for(
-                loop.run_in_executor(
-                    None, lambda: subprocess.run(
-                        [exe, str(temp_input or src), str(target)],
-                        capture_output=True, text=True,
-                        timeout=120, check=False)),
-                timeout=125)
-        except subprocess.TimeoutExpired:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        # 临时目录与目标同卷。转换器只能写入本次工作区，成功前不动旧文件。
+        with tempfile.TemporaryDirectory(dir=src.parent, prefix=".export-") as work:
+            staged = Path(work) / target.name
+            input_path = src
+            if src_fmt == "epub" and fmt in KINDLE_EXPORT_FORMATS:
+                # 局部试译必须先移除未选章节，坏标记不得回退成整本转换。
+                try:
+                    selection = await asyncio.to_thread(read_partial_selection, src)
+                except Exception as exc:
+                    LOG.exception("partial marker unreadable name=%s", src.name)
+                    return failed(f"局部试译标记读取失败：{exc}")
+                if selection is not None:
+                    input_path = Path(work) / "kindle-input.epub"
+                    try:
+                        removed = await asyncio.to_thread(build_partial_kindle_input, src, input_path)
+                        LOG.info("partial kindle input name=%s removed_docs=%d", src.name, len(removed))
+                    except Exception as exc:
+                        LOG.exception("partial kindle input failed name=%s", src.name)
+                        return failed(f"Kindle 转换输入准备失败：{exc}")
+
+            try:
+                proc = await asyncio.to_thread(
+                    subprocess.run, [exe, str(input_path), str(staged)],
+                    capture_output=True, text=True, errors="replace", timeout=120, check=False)
+            except subprocess.TimeoutExpired:
+                return failed("转换超时（120s）：请重试或换一个格式")
+            except OSError as exc:
+                return failed(f"启动 ebook-convert 失败：{exc}")
+            output = f"{proc.stdout or ''}\n{proc.stderr or ''}"
             with contextlib.suppress(OSError):
-                target.unlink(missing_ok=True)  # 清理半成品，正本不受影响
-            return _export_fail("转换超时（120s）：请重试或换一个格式",
-                                "conversion_failed", log_hint=str(log_path))
-        except (OSError, asyncio.TimeoutError) as exc:
-            if isinstance(exc, asyncio.TimeoutError):
-                with contextlib.suppress(OSError):
-                    target.unlink(missing_ok=True)
-                return _export_fail("转换超时（120s）：请重试或换一个格式",
-                                    "conversion_failed", log_hint=str(log_path))
-            return _export_fail(f"启动 ebook-convert 失败：{exc}",
-                                "conversion_failed", log_hint=str(log_path))
-        output = f"{proc.stdout or ''}\n{proc.stderr or ''}"
-        try:
-            log_path.write_text(scrub_url_credentials(output)[-20000:],
-                                encoding="utf-8")
-        except OSError:
-            pass
-        if proc.returncode != 0 or not target.is_file():
-            with contextlib.suppress(OSError):
-                target.unlink(missing_ok=True)  # 清理半成品，正本不受影响
-            tail = scrub_url_credentials(output).strip().splitlines()
-            reason = (tail[-1] if tail else "").strip()[:200] or f"exit={proc.returncode}"
-            return _export_fail(f"转换失败：{reason}", "conversion_failed",
-                                log_hint=str(log_path))
-        return JSONResponse(status_code=200, content={
-            "ok": True, "name": target.name, "format": fmt,
-            "size": target.stat().st_size,
-            "duration_ms": int((time.time() - started) * 1000)})
-    finally:
-        if temp_input is not None:
-            with contextlib.suppress(OSError):
-                temp_input.unlink(missing_ok=True)  # 专用临时输入用完即清
+                log_path.write_text(scrub_url_credentials(output)[-20000:], encoding="utf-8")
+            if proc.returncode != 0:
+                tail = scrub_url_credentials(output).strip().splitlines()
+                reason = (tail[-1] if tail else "").strip()[:200] or f"exit={proc.returncode}"
+                return failed(f"转换失败：{reason}")
+            if not staged.is_file() or not staged.stat().st_size:
+                return failed("转换失败：没有生成有效的输出文件")
+            # 等待 Calibre 期间可能上传了同名书。
+            if reserved_target():
+                return _export_fail(conflict, "unsupported_conversion", 409)
+            size = staged.stat().st_size
+            staged.replace(target)
+    except OSError as exc:
+        return failed(f"保存导出文件失败：{exc}")
+    return JSONResponse(status_code=200, content={
+        "ok": True, "name": target.name, "format": fmt, "size": size,
+        "duration_ms": int((time.monotonic() - started) * 1000)})
 
 
 @app.post("/api/outputs/layout")

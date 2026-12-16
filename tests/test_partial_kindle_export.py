@@ -612,8 +612,7 @@ def test_export_azw3_uses_temp_input_for_marked_epub(isolated_env,
     assert calls[0]["cmd"][1] != str(src)  # 专用临时输入，不是正本
     assert Path(calls[0]["cmd"][1]).suffix == ".epub"
     # 临时输入用完即清，不留半成品
-    exports_dir = server.RUNS_DIR / "exports"
-    assert list(exports_dir.glob("*.kindle-input-*")) == []
+    assert not list(src.parent.glob(".export-*"))
     # 正本字节与内容未动
     assert src.read_bytes() == src_bytes
     with zipfile.ZipFile(src) as zf:
@@ -644,16 +643,15 @@ def test_export_failure_cleans_temp_input(isolated_env, monkeypatch):
     src = isolated_env / "books" / "sample_bilingual.epub"
     build_marked_bilingual(src, marked=True)
     target = src.with_suffix(".azw3")
-    target.write_bytes(b"stale")
+    target.write_bytes(b"previous")
     stub_converter(monkeypatch, fail=True, stderr="Error: cannot convert")
     resp = asyncio.run(server.outputs_export(server.ExportPayload(
         name=src.name, format="azw3")))
     assert resp.status_code == 200
     r = body(resp)
     assert r["ok"] is False and r["cause"] == "conversion_failed"
-    assert not target.exists()
-    exports_dir = server.RUNS_DIR / "exports"
-    assert list(exports_dir.glob("*.kindle-input-*")) == []
+    assert target.read_bytes() == b"previous"
+    assert not list(src.parent.glob(".export-*"))
 
 
 def test_export_corrupt_marker_fails_before_conversion(isolated_env,
@@ -669,15 +667,14 @@ def test_export_corrupt_marker_fails_before_conversion(isolated_env,
             out.writestr(name, data)
     calls = stub_converter(monkeypatch)
     target = src.with_suffix(".azw3")
-    target.write_bytes(b"stale")
+    target.write_bytes(b"previous")
     resp = asyncio.run(server.outputs_export(server.ExportPayload(
         name=src.name, format="azw3")))
     r = body(resp)
     assert r["ok"] is False and r["cause"] == "conversion_failed"
     assert calls == []  # 转换根本没启动
-    assert not target.exists()
-    exports_dir = server.RUNS_DIR / "exports"
-    assert list(exports_dir.glob("*.kindle-input-*")) == []
+    assert target.read_bytes() == b"previous"
+    assert not list(src.parent.glob(".export-*"))
 
 
 def test_export_garbage_epub_azw3_fails_clean(isolated_env, monkeypatch):
@@ -701,15 +698,14 @@ def test_export_empty_selection_fails_closed(isolated_env, monkeypatch):
     rebuild_with_marker(src, marker_payload_bytes([]), src)
     calls = stub_converter(monkeypatch)
     target = src.with_suffix(".azw3")
-    target.write_bytes(b"stale")
+    target.write_bytes(b"previous")
     resp = asyncio.run(server.outputs_export(server.ExportPayload(
         name=src.name, format="azw3")))
     r = body(resp)
     assert r["ok"] is False and r["cause"] == "conversion_failed"
     assert calls == []  # ebook-convert 一次都没被调用：没有回退到原 EPUB
-    assert not target.exists()
-    exports_dir = server.RUNS_DIR / "exports"
-    assert list(exports_dir.glob("*.kindle-input-*")) == []
+    assert target.read_bytes() == b"previous"
+    assert not list(src.parent.glob(".export-*"))
 
 
 def test_export_unmappable_selection_fails_closed(isolated_env, monkeypatch):
@@ -725,8 +721,7 @@ def test_export_unmappable_selection_fails_closed(isolated_env, monkeypatch):
     r = body(resp)
     assert r["ok"] is False and r["cause"] == "conversion_failed"
     assert calls == []
-    exports_dir = server.RUNS_DIR / "exports"
-    assert list(exports_dir.glob("*.kindle-input-*")) == []
+    assert not list(src.parent.glob(".export-*"))
 
 
 # ---------------------------------------------------------------------------
@@ -817,8 +812,7 @@ def test_real_calibre_endpoint_azw3_export(tmp_path, isolated_env,
     assert SENT_NOTES in text                            # 脚注正文保留
     assert SENT_C6 not in text
     assert SENT_TOC not in text
-    exports_dir = server.RUNS_DIR / "exports"
-    assert list(exports_dir.glob("*.kindle-input-*")) == []
+    assert not list(src.parent.glob(".export-*"))
 
 
 @pytest.mark.calibre
