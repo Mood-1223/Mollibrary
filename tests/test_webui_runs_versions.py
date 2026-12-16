@@ -454,14 +454,11 @@ def test_export_success_keeps_canonical_intact(canonical_book, monkeypatch):
     assert r["ok"] is True
     assert r["name"] == "book_bilingual.pdf" and r["format"] == "pdf"
     assert r["size"] == len(b"converted") and "duration_ms" in r
-    assert calls[0]["cmd"] == ["/usr/bin/ebook-convert",
-                               str(canonical_book),
-                               str(canonical_export_path(canonical_book, "pdf"))]
-    assert canonical_book.read_bytes() == b"canonical-bytes"   # 正本未动
-
-
-def canonical_export_path(src: Path, fmt: str) -> Path:
-    return src.with_suffix("." + fmt)
+    assert calls[0]["cmd"][:2] == ["/usr/bin/ebook-convert", str(canonical_book)]
+    staged = Path(calls[0]["cmd"][2])
+    assert staged.suffix == ".pdf" and not staged.parent.exists()
+    assert canonical_book.with_suffix(".pdf").read_bytes() == b"converted"
+    assert canonical_book.read_bytes() == b"canonical-bytes"
 
 
 def test_export_calibre_missing(canonical_book, monkeypatch):
@@ -477,16 +474,55 @@ def test_export_calibre_missing(canonical_book, monkeypatch):
 def test_export_conversion_failed_cleans_partial(canonical_book, monkeypatch):
     stub_converter(monkeypatch, fail=True, stderr="Error: Cannot convert input file.")
     target = canonical_book.with_suffix(".pdf")
-    target.write_bytes(b"stale-from-last-time")   # 旧导出残留，失败后应清理
+    target.write_bytes(b"previous")
     resp = asyncio.run(server.outputs_export(server.ExportPayload(
         name="book_bilingual.epub", format="pdf")))
     assert resp.status_code == 200                 # 转换失败也是操作结果，不是客户端错误
     r = body(resp)
     assert r["ok"] is False and r["cause"] == "conversion_failed"
     assert "Cannot convert" in r["error"]
-    assert not target.exists()                     # 半成品清理，绝不留坏文件
+    assert target.read_bytes() == b"previous"
     assert Path(r["log_hint"]).is_file()           # 转换日志落盘供排错
     assert canonical_book.read_bytes() == b"canonical-bytes"
+
+
+@pytest.mark.parametrize("failure", ["partial", "missing", "empty", "timeout", "replace"])
+def test_export_retry_preserves_last_good_file(canonical_book, monkeypatch, failure):
+    target = canonical_book.with_suffix(".pdf")
+    target.write_bytes(b"last good file")
+    monkeypatch.setattr(server.shutil, "which", lambda _: "ebook-convert")
+
+    def convert(cmd, **kwargs):
+        staged = Path(cmd[2])
+        if failure != "missing":
+            staged.write_bytes(b"" if failure == "empty" else b"new")
+        assert target.read_bytes() == b"last good file"
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(cmd, 120)
+        return subprocess.CompletedProcess(cmd, int(failure == "partial"))
+
+    monkeypatch.setattr(server.subprocess, "run", convert)
+    if failure == "replace":
+        def locked(*args):
+            raise PermissionError("file in use")
+        monkeypatch.setattr(Path, "replace", locked)
+    resp = asyncio.run(server.outputs_export(server.ExportPayload(
+        name=canonical_book.name, format="pdf")))
+    assert body(resp)["cause"] == "conversion_failed"
+    assert "已保留" in body(resp)["error"]
+    assert target.read_bytes() == b"last good file"
+    assert not list(target.parent.glob(".export-*"))
+
+
+def test_export_does_not_replace_other_books_translation(canonical_book, monkeypatch):
+    calls = stub_converter(monkeypatch)
+    (canonical_book.parent / "book.TXT").write_text("source")
+    target = canonical_book.with_suffix(".txt")
+    target.write_text("translated")
+    resp = asyncio.run(server.outputs_export(server.ExportPayload(
+        name=canonical_book.name, format="txt")))
+    assert resp.status_code == 409 and not calls
+    assert target.read_text() == "translated"
 
 
 def test_export_rejects_invalid_requests(canonical_book, monkeypatch):
