@@ -8,7 +8,7 @@ Provides:
   (``list[str | v1/v2 dict]``);
 - Strict corruption detection (truncated/bad pickle, empty file, invalid root or
   entry schema, checksum mismatch) without silent zeroing or data loss;
-- Timestamped ``.bak`` backups, single-generation rolling ``.temp.bin.bak``
+- Timestamped ``.bak`` backups, single-generation rolling ``.progress.bin.bak``
   backups, ``flush()`` + ``os.fsync()``, and Windows ``os.replace`` retry;
 - Safe migration commit protocol: backup -> write tmp -> verify -> commit ->
   rollback on failure.
@@ -517,7 +517,7 @@ def atomic_write_text(
 
 
 def rolling_backup_path(checkpoint: str | Path) -> Path:
-    """Single-generation rolling backup sibling path (``.<stem>.temp.bin.bak``)."""
+    """Single-generation rolling backup sibling path (``.<name>.progress.bin.bak``)."""
     cp = Path(checkpoint)
     return cp.with_name(cp.name + ".bak")
 

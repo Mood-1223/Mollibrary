@@ -1,6 +1,7 @@
 import sys
 from pathlib import Path
 
+from book_maker.book_paths import bin_path_for
 from book_maker.checkpoint import atomic_write_text
 from book_maker.errors import SERVICE_UNAVAILABLE_MARK, ServiceUnavailableError
 from book_maker.utils import prompt_config_to_kwargs
@@ -66,7 +67,7 @@ class TXTBookLoader(BaseBookLoader):
             raise Exception("can not load file") from e
 
         self.resume = resume
-        self.bin_path = f"{Path(txt_name).parent}/.{Path(txt_name).stem}.temp.bin"
+        self.bin_path = str(bin_path_for(txt_name))
         if self.resume:
             self.load_state()
 

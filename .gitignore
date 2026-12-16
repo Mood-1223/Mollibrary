@@ -140,6 +140,8 @@ log/
 *.srt
 *.txt
 *.bin
+.*.glossary.json
+.legacy-recovery-*/
 
 # 例外：以下 .txt 依赖清单 / 示例文件需要入库
 !requirements.txt

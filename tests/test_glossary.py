@@ -217,7 +217,7 @@ def test_format_glossary_block_length_capped():
 
 def test_terms_path_for():
     p = terms_path_for("/some/dir/animal_farm.epub")
-    assert p == Path("/some/dir/.animal_farm.terms.json")
+    assert p == Path("/some/dir/.animal_farm.epub.glossary.json")
 
 
 def test_load_terms_missing_file_returns_empty(tmp_path):

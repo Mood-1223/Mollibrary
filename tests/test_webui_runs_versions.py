@@ -619,3 +619,22 @@ def test_popen_failure_records_crash(tmp_path, monkeypatch):
     assert row["status"] == "failed" and row["cause"] == "crash"
     assert "启动翻译进程失败" in row["error_summary"]
     assert server.TASK.status()["error_summary"] == row["error_summary"]
+
+
+def test_same_stem_output_ownership_is_stable(canonical_book, monkeypatch):
+    books = canonical_book.parent
+    (books / "book.txt").write_text("text")
+    (books / "book_bilingual.txt").write_text("translation")
+    calls = stub_converter(monkeypatch)
+    response = asyncio.run(server.outputs_export(server.ExportPayload(
+        name="book_bilingual.txt", format="pdf")))
+    assert body(response)["ok"]
+    rows = {row["name"]: row for row in asyncio.run(server.outputs())}
+    for ext in ("txt", "epub"):
+        row = rows[f"book_bilingual.{ext}"]
+        assert row["canonical"] and row["book"] == f"book.{ext}"
+    assert rows["book_bilingual.pdf"]["book"] == "book.txt"
+    assert not rows["book_bilingual.pdf"]["canonical"]
+    response = asyncio.run(server.outputs_export(server.ExportPayload(
+        name=canonical_book.name, format="pdf")))
+    assert response.status_code == 409 and len(calls) == 1

@@ -786,7 +786,7 @@ def test_webui_corrupted_bin_blocks_silent_overwrite_and_preserves_file(tmp_path
         )
     assert exc_info.value.status_code == 409
     assert bp.read_bytes() == bad_bytes
-    corrupt_baks = list(books_dir.glob(".sample.temp.bin.corrupt.*.bak"))
+    corrupt_baks = list(books_dir.glob(".sample.epub.progress.bin.corrupt.*.bak"))
     assert len(corrupt_baks) == 1
     assert corrupt_baks[0].read_bytes() == bad_bytes
 

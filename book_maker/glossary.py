@@ -7,7 +7,7 @@ and the WebUI server can import it without creating circular imports.
 Responsibilities:
 
 * locate / read / write the per-book terms file
-  (``{book_dir}/.{book_stem}.terms.json``, same directory rule as the
+  (``{book_dir}/.{book_name}.glossary.json``, same directory rule as the
   resume ``.bin`` files);
 * robustly parse the JSON array a model returns during the prescan
   (fence stripping, bracket slicing, per-entry validation);
@@ -24,6 +24,8 @@ import os
 import re
 from datetime import datetime
 from pathlib import Path
+
+from book_maker.book_paths import glossary_path_for
 
 TERMS_VERSION = 1
 MAX_TERMS = 300  # total cap per book
@@ -63,12 +65,8 @@ STRICT_RETRY_MSG = "Return ONLY the JSON array, no other text."
 
 
 def terms_path_for(book_path):
-    """Return the per-book terms file path: ``{dir}/.{stem}.terms.json``.
-
-    Same directory rule as the resume ``.bin`` sidecar files.
-    """
-    book_path = Path(book_path)
-    return book_path.parent / f".{book_path.stem}.terms.json"
+    """Return this edition's glossary, including unambiguous legacy files."""
+    return glossary_path_for(book_path)
 
 
 def _normalize_term(item):
