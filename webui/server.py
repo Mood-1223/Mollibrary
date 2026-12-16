@@ -1186,6 +1186,7 @@ class TaskManager:
         self.eta: Optional[str] = None
         self.logs: deque[str] = deque(maxlen=3000)
         self.subscribers: set[asyncio.Queue] = set()
+        self.streams_closing = False
         self.history: deque[dict] = deque(maxlen=240)  # 进度采样，前端画 sparkline
         self.started_by_scheduler = False
         self.active_model_source = "cloud"
@@ -1234,6 +1235,10 @@ class TaskManager:
 
     def unsubscribe(self, q: asyncio.Queue) -> None:
         self.subscribers.discard(q)
+
+    def close_streams(self) -> None:
+        self.streams_closing = True
+        self.emit("shutdown")  # 唤醒阻塞在 q.get() 的连接，满队列会在下一轮自行退出
 
     # ---- 命令构建 ----
     @staticmethod
@@ -3215,9 +3220,11 @@ async def task_stream() -> Any:
     async def gen():
         try:
             yield f"event: hello\ndata: {json.dumps(TASK.status())}\n\n"
-            while True:
+            while not TASK.streams_closing:
                 try:
                     ev = await asyncio.wait_for(q.get(), timeout=15)
+                    if TASK.streams_closing:
+                        break
                     yield f"event: {ev['type']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
                 except asyncio.TimeoutError:
                     yield ": keepalive\n\n"
@@ -4783,9 +4790,15 @@ if __name__ == "__main__":
         print(f"[network] {_net_warn}")
         LOG.warning("webui network_config %s", _net_warn)
     LOG.info("webui launching http://%s:%s log=%s", HOST, PORT, LOG_FILE)
-    # 长驻 SSE（/api/task/stream 无限 keepalive）会让默认 graceful shutdown 无限
-    # 等待连接关闭、Ctrl-C 后进程永不退出；设上限到点强制取消请求任务。uvicorn
-    # 0.55 超时路径仍会执行 lifespan shutdown（TASK.stop 的子进程检查点流程不变）。
+    class WebUIServer(uvicorn.Server):
+        shutdown_complete = False
+
+        async def shutdown(self, sockets=None):
+            # lifespan 关停回调晚于 HTTP 请求排空，必须先唤醒长驻 SSE。
+            TASK.close_streams()
+            await super().shutdown(sockets=sockets)
+            self.shutdown_complete = not self.force_exit
+
     config = uvicorn.Config(app, host=HOST, port=PORT, log_level="warning",
                 timeout_graceful_shutdown=5, log_config={
         "version": 1,
@@ -4809,4 +4822,10 @@ if __name__ == "__main__":
             "uvicorn.error": {"level": "INFO"},
         },
     })
-    uvicorn.Server(config).run(sockets=listener_sockets())
+    server = WebUIServer(config)
+    try:
+        server.run(sockets=listener_sockets())
+    except KeyboardInterrupt:
+        # Uvicorn 可能在清理完毕后重新发出 SIGINT。仍须报告未完成的中断。
+        if not server.shutdown_complete:
+            raise
