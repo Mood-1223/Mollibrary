@@ -21,6 +21,7 @@ webui/local_model.json
 
 # ---- 私人书籍与本地运行数据 ----
 test_books/
+**/.mollibrary/
 doc_library/
 log/
 *.log

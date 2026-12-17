@@ -102,7 +102,17 @@ npm run build    # 产物输出到 frontend/dist，由后端直接托管
 ## 主要 API
 
 ```
-GET  /api/books                 书库列表
+GET  /api/books                 增量索引书库，reindex=true 强制刷新书籍元数据
+GET  /api/books/trash           列出回收站记录
+POST /api/books/trash?name=     书籍和关联文件移入回收站，兼容旧客户端 DELETE /api/books
+POST /api/books/trash/{id}/restore  还原，重名时返回 409
+DELETE /api/books/trash/{id}    彻底删除该条记录、文件及关联历史版本
+GET  /api/books/japanese?name=  按 chapter 预览。edition=source|bilingual|translation
+                                download=true 导出整本 EPUB，kana 和 loans 控制两种标注
+GET  /api/versions?book=        按完整书名列出历史版本
+POST /api/versions              保存译本快照，JSON 字段 book 和可选 label
+POST /api/versions/{id}/restore 恢复快照，JSON 字段 book。恢复前备份当前译本
+GET  /api/versions/{id}/download 下载译本快照
 POST /api/books/upload          上传书籍
 GET  /api/books/toc?name=       epub 目录 / 章节 / 段落统计
 GET  /api/languages             支持的目标 / 源语言

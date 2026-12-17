@@ -38,6 +38,7 @@ def isolated_server_env(tmp_path, monkeypatch):
     books = tmp_path / "books"
     books.mkdir()
     monkeypatch.setattr(server, "BOOKS_DIR", books)
+    monkeypatch.setattr(server, "RUNS_DIR", tmp_path / "runs")
     monkeypatch.setattr(server, "_COVER_CACHE_DIR", tmp_path / "covers")
     for name in _PROXY_ENV_VARS:
         monkeypatch.delenv(name, raising=False)

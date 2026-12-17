@@ -7,6 +7,7 @@ export interface TailscaleAccess {
 }
 
 export interface ServerInfo {
+  library_tools?: boolean
   version: string
   books_dir: string
   runs_dir: string
@@ -60,7 +61,25 @@ export interface LanguageRow {
   name: string
 }
 
+export interface TrashRow {
+  id: string
+  name: string
+  deleted_at: number
+  size: number
+  files: string[]
+}
+
+export interface JapanesePage {
+  chapters: string[]
+  chapter: number
+  tokens: [string, string, 'kana' | 'loan' | 'existing' | ''][]
+}
+
 export interface BookRow {
+  title?: string
+  author?: string
+  language?: string
+  revision?: string
   name: string
   type: string
   size: number
@@ -93,6 +112,7 @@ export interface BookMeta {
   language?: string
   toc: TocEntry[]
   chapters: ChapterInfo[]
+  reading_chapters?: number
   paragraphs: number | null
   note?: string
 }
@@ -113,6 +133,7 @@ export interface OutputRow {
 }
 
 export interface VersionRow {
+  label?: string
   version_id: string
   book: string
   book_key: string
@@ -501,5 +522,6 @@ export interface OutputLocation {
 }
 
 export interface DeleteBookResult {
+  trash_id: string
   ok: boolean
 }

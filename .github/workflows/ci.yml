@@ -34,6 +34,7 @@ jobs:
             tests/test_layout_export.py \
             tests/test_partial_kindle_export.py \
             tests/test_webui_books_flow.py \
+            tests/test_library_studio.py \
             tests/test_webui_runs_versions.py \
             tests/test_webui_shutdown_sse.py
 
