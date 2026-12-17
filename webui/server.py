@@ -30,7 +30,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import deque
+from collections import Counter, deque
 from datetime import datetime, timedelta
 from functools import lru_cache
 from logging.handlers import RotatingFileHandler
@@ -117,6 +117,8 @@ from book_maker.partial_export import (  # noqa: E402
     build_partial_kindle_input,
     read_partial_selection,
 )
+from webui import library_storage  # noqa: E402
+from webui.routers.japanese import study_router  # noqa: E402
 from webui.routers.epub_cover import epub_cover_bytes  # noqa: E402
 from webui.routers.frontend_legacy import register_default_entry, register_frontend_legacy  # noqa: E402
 from webui.routers.frontend_next import register_frontend_next  # noqa: E402
@@ -408,6 +410,9 @@ def parse_epub(book: Path) -> dict:
         "language": meta("language"),
         "toc": walk(b.toc),
         "chapters": chapters,
+        "reading_chapters": sum(1 for item_id, linear in b.spine
+                                if linear != "no" and isinstance(b.get_item_with_id(item_id), epub.EpubHtml)
+                                and not isinstance(b.get_item_with_id(item_id), epub.EpubNav)),
         "paragraphs": sum(c["paragraphs"] for c in chapters),
     }
 
@@ -740,11 +745,11 @@ def save_versions_index(rows: list[dict]) -> None:
     save_json(_versions_index_path(), rows)
 
 
-def snapshot_version(book: Path, run_id: Optional[str], status: str = "completed") -> Optional[dict]:
+def snapshot_version(book: Path, run_id: Optional[str], status: str = "completed", label: str = "") -> Optional[dict]:
     """把该书现存正本输出复制进版本目录并登记索引；没有正本时返回 None。
     run_id=None 表示手动快照（如从头重译前），前缀 manual-<时间戳>。"""
     out = book.parent / f"{book.stem}_bilingual{book.suffix.lower()}"
-    if not out.is_file():
+    if not out.is_file() or out.is_symlink():
         return None
     key = version_key_for(book.stem)
     vdir = _versions_root() / key
@@ -754,25 +759,25 @@ def snapshot_version(book: Path, run_id: Optional[str], status: str = "completed
     dest = vdir / dest_name
     while dest.exists():
         n += 1
-        dest_name = f"{prefix}__{out.name}-{n}"
+        dest_name = f"{prefix}-{n}__{out.name}"
         dest = vdir / dest_name
     shutil.copyfile(out, dest)
     entry = {
         "version_id": dest_name, "book": book.name, "book_key": key,
         "file_name": dest_name, "format": out.suffix.lower().lstrip("."),
         "size": dest.stat().st_size, "created_at": now_str(),
-        "run_id": run_id, "status": status,
+        "run_id": run_id, "status": status, "label": label.strip(),
     }
     rows = [r for r in load_versions_index() if r.get("version_id") != dest_name]
     rows.insert(0, entry)
-    per_book = [r for r in rows if r.get("book_key") == key and r.get("book") == book.name]
-    if len(per_book) > VERSIONS_PER_BOOK:
-        drop_ids = {r["version_id"] for r in per_book[VERSIONS_PER_BOOK:]}
-        for old in per_book[VERSIONS_PER_BOOK:]:
+    per_book = [r for r in rows if r.get("book_key") == key
+                and r.get("book") == book.name and not r.get("trash_id")]
+    expired = per_book[VERSIONS_PER_BOOK:]
+    save_versions_index([r for r in rows if r not in expired])
+    for old in expired:
+        if Path(old["file_name"]).name == old["file_name"]:
             with contextlib.suppress(OSError):
-                (vdir / old["file_name"]).unlink()  # 只删版本副本，绝不动 BOOKS_DIR 正本
-        rows = [r for r in rows if r.get("version_id") not in drop_ids]
-    save_versions_index(rows)
+                (vdir / old["file_name"]).unlink()
     return entry
 
 
@@ -2193,6 +2198,7 @@ async def info(request: Request = None) -> dict:
         "python": sys.version.split()[0],
         "time": now_str(),
         "timezone": server_timezone(),
+        "library_tools": True,
         "local_open": open_state["enabled"],
         "local_open_reason": open_state["reason"],
         "calibre": dict(_calibre_probe()),
@@ -2278,7 +2284,7 @@ def _book_has_cover(p: Path) -> bool:
     return False
 
 
-def book_row(p: Path) -> dict:
+def book_row(p: Path, indexed: dict | None = None) -> dict:
     out = p.parent / f"{p.stem}_bilingual{p.suffix.lower()}"
     tmp = _temp_output(p)
     bin_info = inspect_bin(p)
@@ -2288,7 +2294,7 @@ def book_row(p: Path) -> dict:
         "size": p.stat().st_size, "mtime": p.stat().st_mtime,
         "has_bilingual": out.exists(), "has_temp": tmp.exists(),
         "has_preview": p.with_name(f"{p.stem}_bilingual_preview{p.suffix.lower()}").is_file(),
-        "has_cover": _book_has_cover(p),
+        **(indexed or {**library_storage.metadata(p), "has_cover": _book_has_cover(p)}),
         "bin_done": bin_done,
         "bin_corrupted": bin_info["status"] == "corrupted",
         "bin_error": bin_info["error"],
@@ -2296,13 +2302,20 @@ def book_row(p: Path) -> dict:
     }
 
 
+def _library_rows(reindex: bool) -> list[dict]:
+    paths = [p for p in BOOKS_DIR.iterdir() if p.is_file() and not p.is_symlink()
+             and p.suffix.lower()[1:] in SUPPORTED_EXT and classify_bilingual_output(p.name) is None]
+    catalogue = library_storage.catalogue(BOOKS_DIR, paths, _book_has_cover, reindex)
+    rows = []
+    for p in paths:
+        with contextlib.suppress(FileNotFoundError):
+            rows.append(book_row(p, catalogue.get(p.name)))
+    return sorted(rows, key=lambda r: -r["mtime"])
+
+
 @app.get("/api/books")
-async def list_books() -> list[dict]:
-    rows = [book_row(p) for p in BOOKS_DIR.iterdir()
-            if p.is_file() and p.suffix.lower().lstrip(".") in SUPPORTED_EXT
-            and classify_bilingual_output(p.name) is None]
-    rows.sort(key=lambda r: -r["mtime"])
-    return rows
+async def list_books(reindex: bool = False) -> list[dict]:
+    return await asyncio.to_thread(_library_rows, reindex)
 
 
 def _publish_book(tmp: Path, dest: Path) -> dict:
@@ -2367,24 +2380,128 @@ async def upload_book(file: UploadFile = File(...), source_only: bool = False) -
         return row
 
 
+def _source_book(name: str) -> Path:
+    p = safe_book_path(name)
+    if (p.parent != BOOKS_DIR.resolve() or name != p.name or (BOOKS_DIR / name).is_symlink()
+            or not p.is_file() or p.suffix.lower()[1:] not in SUPPORTED_EXT
+            or classify_bilingual_output(name) is not None):
+        raise HTTPException(404, "源书不存在 / Source not found")
+    return p
+
+
+# Calibre, layout and manual merge workers can still be publishing a file
+# while another HTTP request tries to move its source or restore a snapshot.
+_EXPORTS_LOCK = Lock()
+_ACTIVE_EXPORTS: Counter[str] = Counter()
+
+
+@contextlib.contextmanager
+def _publishing(*names: str):
+    stems = set()
+    for name in names:
+        output = classify_bilingual_output(Path(name).name)
+        stems.add(str(output["src_stem"]) if output else Path(name).stem)
+    with _EXPORTS_LOCK:
+        _ACTIVE_EXPORTS.update(stems)
+    try:
+        yield
+    finally:
+        with _EXPORTS_LOCK:
+            for stem in stems:
+                _ACTIVE_EXPORTS[stem] -= 1
+                if not _ACTIVE_EXPORTS[stem]:
+                    del _ACTIVE_EXPORTS[stem]
+
+
+def _require_idle(book: Path) -> None:
+    with _EXPORTS_LOCK:
+        if _ACTIVE_EXPORTS[book.stem]:
+            raise HTTPException(409, "正在导出，请稍后重试 / Export in progress")
+    if _task_targets(book):
+        raise HTTPException(409, "该书正在翻译中 / Translation in progress")
+    with _AUTO_MERGE_LOCK:
+        for key in _AUTO_MERGE_RUNNING:
+            job = _auto_merge_state(_auto_merge_file(key))["request"]
+            if book.name in (job["source"], job["translation"]):
+                raise HTTPException(409, "该书正在合并 / Merge in progress")
+    with _REFERENCE_JOB_LOCK:
+        if any(j["stage"] not in ("completed", "failed") and book.name in j.get("inputs", [])
+               for j in _REFERENCE_JOBS.values()):
+            raise HTTPException(409, "该书正在合并 / Merge in progress")
+
+
+def _mark_versions(name: str, key: str, restoring=False):
+    rows = load_versions_index()
+    changed = False
+    for row in rows:
+        if restoring and row.get("trash_id") == key:
+            row.pop("trash_id")
+            changed = True
+        elif not restoring and row.get("book") == name and not row.get("trash_id"):
+            row["trash_id"] = key
+            changed = True
+    if changed:
+        save_versions_index(rows)
+
+
+# The new UI calls only this POST endpoint. Older servers implemented DELETE
+# as permanent removal, so a new bundle must never fall back to that method.
+@app.post("/api/books/trash")
 @app.delete("/api/books")
 async def delete_book(name: str) -> dict:
-    p = safe_book_path(name)
-    if not p.exists():
-        raise HTTPException(404, "文件不存在")
-    if _task_targets(p):
-        raise HTTPException(409, "该书正在翻译中")
-    if len(same_stem_sources(p)) > 1:
-        separate_legacy_files(p, owner=None)
-    # Resolve old sidecars while their original book is still present.
-    sides = (bin_path_for(p), terms_path_for(p), _temp_output(p),
-             p.with_name(f"{p.stem}_bilingual{p.suffix.lower()}"),
-             p.with_name(f"{p.stem}_bilingual_preview{p.suffix.lower()}"))
-    p.unlink()
-    for side in sides:
-        if side.exists():
-            side.unlink()
+    book = _source_book(name)
+    _require_idle(book)
+    if len(same_stem_sources(book)) > 1:
+        separate_legacy_files(book, owner=None)
+    else:
+        separate_legacy_files(book, owner=book)
+    checkpoint = bin_path_for(book)
+    sides = [checkpoint, terms_path_for(book), checkpoint.with_name(checkpoint.name + ".bak")]
+    files = [p for p in sides if p.is_file()]
+    for row in await outputs():
+        if row["book"] == name and row["format"] in TRANSLATION_OUTPUT_EXT:
+            files.append(BOOKS_DIR / row["name"])
+    item = library_storage.recycle(book, files, lambda key: _mark_versions(name, key))
+    return {"ok": True, "trash_id": item["id"]}
+
+
+@app.get("/api/books/trash")
+async def list_trash() -> list[dict]:
+    return library_storage.trash_list(BOOKS_DIR)
+
+
+@app.post("/api/books/trash/{key}/restore")
+async def restore_book(key: str) -> dict:
+    item = library_storage.record(BOOKS_DIR, key)
+    book = BOOKS_DIR / item["name"]
+    _require_idle(book)
+    siblings = same_stem_sources(book)
+    if any(p.suffix.lower() == book.suffix.lower() for p in siblings):
+        raise HTTPException(409, "已有同名书籍，未覆盖 / Book already exists")
+
+    def restored(k: str) -> None:
+        if siblings:
+            separate_legacy_files(book, owner=siblings[0] if len(siblings) == 1 else None)
+        _mark_versions(book.name, k, True)
+
+    library_storage.restore(BOOKS_DIR, key, restored)
+    return {"ok": True, "name": book.name}
+
+
+@app.delete("/api/books/trash/{key}")
+async def purge_book(key: str) -> dict:
+    library_storage.purge(BOOKS_DIR, key)
+    rows = load_versions_index()
+    removed = [r for r in rows if r.get("trash_id") == key]
+    if removed:
+        save_versions_index([r for r in rows if r not in removed])
+        for row in removed:
+            with contextlib.suppress(OSError, HTTPException):
+                _version_path(row).unlink()
     return {"ok": True}
+
+
+app.include_router(study_router(_source_book))
 
 
 @app.get("/api/books/toc")
@@ -3911,7 +4028,7 @@ def _output_owner(path: Path, candidates: list[Path]) -> Path | None:
     if isinstance(origin, dict) and origin.get("book"):
         return next((book for book in candidates if book.name == origin["book"]), None)
     # No reliable way to assign an old conversion to one of several books.
-    return candidates[0] if candidates else None
+    return candidates[0] if len(candidates) == 1 else None
 
 
 @app.get("/api/outputs")
@@ -3979,6 +4096,11 @@ async def outputs_export(p: ExportPayload) -> JSONResponse:
     """把双语成品用 ebook-convert 转出旁支文件（同名.<fmt>，放书库目录）。
     绝不修改/删除/覆盖正本；temp 与未排版的 preview 拒绝转换（400）；
     正本、语言变体及一切排版版本可转换；全程结构化错误。"""
+    with _publishing(p.name):
+        return await _convert_output(p)
+
+
+async def _convert_output(p: ExportPayload) -> JSONResponse:
     fmt = (p.format or "").strip().lower().lstrip(".")
     if fmt not in EXPORT_FORMATS:
         return _export_fail(f"导出格式仅支持 {'/'.join(EXPORT_FORMATS)}",
@@ -4094,8 +4216,9 @@ async def outputs_layout(p: LayoutExportPayload) -> JSONResponse:
 
     loop = asyncio.get_running_loop()
     try:
-        result = await loop.run_in_executor(
-            None, lambda: export_layout_epub(src, BOOKS_DIR, p.settings))
+        with _publishing(p.name):
+            result = await loop.run_in_executor(
+                None, lambda: export_layout_epub(src, BOOKS_DIR, p.settings))
     except LayoutExportError as exc:
         status = {
             "source_unavailable": 404,
@@ -4238,7 +4361,7 @@ def preview_book_merge(p: MergePreviewPayload) -> dict:
 
 @app.post("/api/books/merge/export")
 def export_book_merge(p: MergeExportPayload) -> dict:
-    with _merge_errors():
+    with _publishing(p.source, p.translation), _merge_errors():
         original, translation = _merge_inputs(p)
         chapters = [(c.source_chapter, c.translation_chapter,
                      [epub_merge.Pair(**pair.model_dump()) for pair in c.pairs]) for c in p.chapters]
@@ -4336,7 +4459,8 @@ def start_reference_job(payload: ReferenceJobPayload, background: BackgroundTask
             raise HTTPException(409, "已有译本辅助任务在运行，请等它完成。")
         if len(_REFERENCE_JOBS) >= 10:
             del _REFERENCE_JOBS[next(iter(_REFERENCE_JOBS))]
-        job = {"id": uuid4().hex, "stage": "queued", "done": 0, "total": 0}
+        job = {"id": uuid4().hex, "stage": "queued", "done": 0, "total": 0,
+               "inputs": [original.name, translation.name]}
         _REFERENCE_JOBS[job["id"]] = job
     background.add_task(_run_reference_job, job["id"], original, translation, payload)
     return dict(job)
@@ -4552,29 +4676,72 @@ def resume_auto_merge(payload: AutoMergeResumePayload, background: BackgroundTas
 
 @app.get("/api/versions")
 async def versions(book: str = "") -> dict:
-    """版本快照列表（新→旧）；book=源书文件名时只看该书。"""
-    rows = load_versions_index()
-    name = Path(str(book or "")).name
-    if name:
-        key = version_key_for(Path(name).stem)
-        rows = [r for r in rows if r.get("book") == name or r.get("book_key") == key]
+    rows = [r for r in load_versions_index() if not r.get("trash_id")]
+    if book:
+        rows = [r for r in rows if r.get("book") == book]
     return {"versions": rows}
+
+
+def _version_path(entry: dict) -> Path:
+    root = _versions_root().resolve()
+    name = str(entry.get("file_name") or "")
+    key = str(entry.get("book_key") or "")
+    path = root / key / name
+    if (not key or Path(name).name != name or Path(key).name != key
+            or not path.resolve().is_relative_to(root) or path.is_symlink() or not path.is_file()):
+        raise HTTPException(404, "版本文件已不存在")
+    return path
+
+
+def _version_entry(version_id: str) -> dict:
+    if not version_id or Path(version_id).name != version_id or "\\" in version_id:
+        raise HTTPException(400, "非法的 version_id")
+    entry = next((r for r in load_versions_index()
+                  if r.get("version_id") == version_id and not r.get("trash_id")), None)
+    if entry is None:
+        raise HTTPException(404, "版本不存在")
+    return entry
 
 
 @app.get("/api/versions/{version_id}/download")
 async def version_download(version_id: str) -> FileResponse:
-    """按索引解析可信路径下载版本副本；不接受任何用户提供的文件路径。"""
-    if "/" in version_id or "\\" in version_id or ".." in version_id or not version_id:
-        raise HTTPException(400, "非法的 version_id")
-    entry = next((r for r in load_versions_index()
-                  if r.get("version_id") == version_id), None)
-    if entry is None:
-        raise HTTPException(404, "版本不存在")
-    root = _versions_root().resolve()
-    path = (root / str(entry.get("book_key") or "") / str(entry.get("file_name") or "")).resolve()
-    if not path.is_relative_to(root) or not path.is_file():
-        raise HTTPException(404, "版本文件已不存在")
-    return FileResponse(path, filename=str(entry.get("file_name") or path.name))
+    path = _version_path(_version_entry(version_id))
+    return FileResponse(path, filename=path.name)
+
+
+class SnapshotRequest(BaseModel):
+    book: str
+    label: str = Field(default="", max_length=80)
+
+
+@app.post("/api/versions")
+async def create_version(payload: SnapshotRequest) -> dict:
+    book = _source_book(payload.book)
+    _require_idle(book)
+    entry = snapshot_version(book, None, "manual", payload.label)
+    if not entry:
+        raise HTTPException(404, "还没有正式译本 / No full translation")
+    return entry
+
+
+@app.post("/api/versions/{version_id}/restore")
+async def restore_version(version_id: str, payload: SnapshotRequest) -> dict:
+    book = _source_book(payload.book)
+    _require_idle(book)
+    entry = _version_entry(version_id)
+    if entry.get("book") != book.name or entry.get("format") != book.suffix.lower()[1:]:
+        raise HTTPException(409, "不能跨书恢复版本 / Version belongs to another book")
+    src = _version_path(entry)
+    out = book.with_name(f"{book.stem}_bilingual{book.suffix.lower()}")
+    if out.is_symlink() or src.stat().st_size != entry.get("size") or not src.stat().st_size:
+        raise HTTPException(409, "版本文件异常 / Invalid snapshot")
+    # Stage first: saving the rollback copy may retire the oldest snapshot.
+    with tempfile.TemporaryDirectory(dir=BOOKS_DIR, prefix=".restore-") as work:
+        staged = Path(work) / out.name
+        shutil.copyfile(src, staged)
+        backup = snapshot_version(book, None, "before_restore")
+        staged.replace(out)
+    return {"ok": True, "backup": backup}
 
 
 # ---------------- 成品位置（复制目录 / 本机打开） ----------------

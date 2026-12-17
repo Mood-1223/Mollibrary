@@ -6,6 +6,8 @@ import {
   ArrowLeft,
   BookOpen,
   Clock3,
+  RotateCcw,
+  Save,
   Download,
   ExternalLink,
   FolderOpen,
@@ -14,6 +16,8 @@ import {
   Trash2,
 } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import JapaneseStudy from '../components/JapaneseStudy.vue'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import {
@@ -27,7 +31,7 @@ import {
 import UiEmptyState from '../components/UiEmptyState.vue'
 import TocTree from '../components/TocTree.vue'
 import BookCover from '../components/BookCover.vue'
-import { api, ApiError, downloadUrl } from '../api'
+import { api, downloadUrl } from '../api'
 import type { OutputRow, VersionRow } from '../api'
 import { isConvertibleOutput } from '../lib/bilingual-outputs'
 import { useLibraryStore, errorMessage } from '../stores/library'
@@ -41,9 +45,17 @@ const lib = useLibraryStore()
 const outputs = ref<OutputRow[] | null>(null)
 const outputsError = ref<string | null>(null)
 const versions = ref<VersionRow[]>([])
+const versionError = ref('')
+const versionAction = ref<VersionRow | 'save' | null>(null)
+const label = ref('')
+const versionBusy = ref(false)
+const versionProblem = ref('')
+const versionNotice = ref('')
+const editionRevision = ref(0)
 const versionsLoaded = ref(false)
 const actionBusy = ref(false)
 const localOpen = ref(false)
+const outdated = ref(false)
 const notice = ref<{ kind: 'ok' | 'fail'; text: string } | null>(null)
 
 const book = computed(() => lib.books.find((b) => b.name === props.name) ?? null)
@@ -62,10 +74,12 @@ async function load(): Promise<void> {
     outputsError.value = errorMessage(err)
   } finally {
     versionsLoaded.value = false
+    versionError.value = ''
     try {
       const v = await api.versions(props.name)
       versions.value = v.versions
-    } catch {
+    } catch (err) {
+      versionError.value = errorMessage(err)
       versions.value = []
     } finally {
       versionsLoaded.value = true
@@ -74,8 +88,44 @@ async function load(): Promise<void> {
 }
 
 onMounted(load)
-onMounted(() => { void api.info().then((value) => { localOpen.value = !!value.local_open }).catch(() => undefined) })
-watch(() => props.name, load)
+onMounted(() => { void api.info().then((value) => { localOpen.value = !!value.local_open; outdated.value = !value.library_tools }).catch(() => undefined) })
+watch(() => props.name, () => {
+  versionAction.value = null
+  versionNotice.value = ''
+  versions.value = []
+  void load()
+})
+
+function askVersion(target: VersionRow | 'save') {
+  versionAction.value = target
+  label.value = ''
+  versionProblem.value = ''
+  versionNotice.value = ''
+}
+
+async function applyVersion() {
+  const action = versionAction.value
+  if (!action || versionBusy.value) return
+  versionBusy.value = true
+  versionProblem.value = ''
+  try {
+    if (action === 'save') {
+      await api.saveVersion(props.name, label.value.trim())
+      versionNotice.value = t('history.saved')
+    } else {
+      const result = await api.restoreVersion(props.name, action.version_id)
+      editionRevision.value++
+      versionNotice.value = t(result.backup ? 'history.backedUp' : 'history.restored')
+    }
+    versionAction.value = null
+    await lib.loadBooks()
+    await load()
+  } catch (err) {
+    versionProblem.value = errorMessage(err)
+  } finally {
+    versionBusy.value = false
+  }
+}
 
 function flash(kind: 'ok' | 'fail', text: string): void {
   notice.value = { kind, text }
@@ -162,8 +212,7 @@ async function confirmDelete(): Promise<void> {
     confirmOpen.value = false
     void router.push({ name: 'library' })
   } catch (err) {
-    deleteError.value =
-      err instanceof ApiError && err.status === 409 ? t('library.deleteBlocked') : errorMessage(err)
+    deleteError.value = errorMessage(err)
   } finally {
     deleting.value = false
   }
@@ -187,15 +236,17 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
       </RouterLink>
     </Button>
 
+    <p v-if="outdated" role="status" class="rounded-lg border border-line bg-panel p-3 text-sm text-ink-soft">{{ t('shelf.restart') }}</p>
     <div v-if="notice" class="rounded-lg border px-4 py-2.5 text-sm"
       :class="notice.kind === 'ok' ? 'border-pine/40 bg-accent-soft text-pine' : 'border-danger/40 bg-danger/10 text-danger'"
       role="status">
       {{ notice.text }}
     </div>
 
-    <div class="grid gap-4 lg:grid-cols-[240px_1fr]">
+    <div class="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-[240px_minmax(0,1fr)]">
       <!-- 封面与源书 -->
-      <div class="space-y-3">
+      <div class="min-w-0 space-y-3">
+        <div class="mx-auto max-w-40 lg:max-w-none">
         <BookCover
           :name="props.name"
           :title="lib.displayTitle({ name: props.name })"
@@ -203,6 +254,7 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
           :format="book?.type"
           :has-cover="book?.has_cover"
         />
+        </div>
         <Card v-if="book">
           <CardContent class="space-y-2 text-sm">
             <p class="truncate text-xs text-ink-soft" :title="book.name">{{ book.name }}</p>
@@ -224,8 +276,8 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
                   <Download class="size-3.5" />{{ t('common.download') }}
                 </a>
               </Button>
-              <Button variant="ghost" size="sm" :aria-label="`${t('common.delete')} ${lib.displayTitle(book)}`" @click="confirmOpen = true">
-                <Trash2 class="size-3.5 text-danger" />{{ t('common.delete') }}
+              <Button v-if="!outdated" variant="ghost" size="sm" :aria-label="`${t('shelf.move')} ${lib.displayTitle(book)}`" @click="confirmOpen = true">
+                <Trash2 class="size-3.5 text-danger" />{{ t('shelf.move') }}
               </Button>
             </div>
           </CardContent>
@@ -248,9 +300,9 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
                 · {{ t('detail.language') }}: {{ metaLanguage || t('detail.unknown') }}
               </p>
               <p v-if="metaParagraphs !== null" class="text-xs text-ink-soft">
-                {{ t('library.chapters', { n: metaChapters.length }) }} · {{ t('library.paragraphs', { n: metaParagraphs }) }}
+                {{ t('library.chapters', { n: metaState.meta.reading_chapters ?? metaChapters.length }) }} · {{ t('library.paragraphs', { n: metaParagraphs }) }}
               </p>
-              <p v-if="metaNote" class="text-xs text-warn">{{ metaNote }}</p>
+              <p v-if="metaNote && book?.type === 'epub'" class="text-xs text-warn">{{ metaNote }}</p>
             </template>
             <p v-else-if="metaState.status === 'failed'" class="text-ink-soft">
               {{ t('detail.metaMissing') }}
@@ -262,8 +314,10 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
           </CardContent>
         </Card>
 
+        <JapaneseStudy v-if="!outdated && book && ['epub', 'txt'].includes(book.type)" :key="name + editionRevision" :book="book" :chapters="metaChapters" />
+
         <!-- 目录 -->
-        <Card>
+        <Card v-if="book?.type === 'epub'">
           <CardHeader>
             <CardTitle class="text-base">{{ t('detail.tocTitle') }}</CardTitle>
           </CardHeader>
@@ -346,23 +400,34 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
 
     <!-- 历史版本 -->
     <Card>
-      <CardHeader>
+      <CardHeader class="flex flex-wrap items-center justify-between gap-2">
         <CardTitle class="flex items-center gap-2 text-base">
           <Clock3 class="size-4 text-pine" aria-hidden="true" />{{ t('detail.versionsTitle') }}
         </CardTitle>
+        <Button size="sm" variant="outline" v-if="!outdated" :disabled="!book?.has_bilingual || versionBusy" @click="askVersion('save')">
+          <Save />{{ t('history.save') }}
+        </Button>
       </CardHeader>
       <CardContent class="space-y-2">
-        <p v-if="versionsLoaded && versions.length === 0" class="text-sm text-ink-soft">{{ t('detail.versionsEmpty') }}</p>
+        <p v-if="!outdated" class="text-xs text-ink-soft">{{ t('history.hint') }}</p>
+        <p v-if="versionNotice" role="status" class="rounded-md bg-accent-soft px-3 py-2 text-sm text-pine">{{ versionNotice }}</p>
+        <p v-if="versionError" role="alert" class="text-sm text-danger">
+          {{ versionError }} <Button size="sm" variant="ghost" @click="load">{{ t('common.retry') }}</Button>
+        </p>
+        <p v-else-if="versionsLoaded && versions.length === 0" class="text-sm text-ink-soft">{{ t('detail.versionsEmpty') }}</p>
         <p v-else-if="!versionsLoaded" class="text-sm text-ink-soft">{{ t('common.loading') }}</p>
         <div v-for="v in versions" :key="v.version_id" class="flex flex-wrap items-center gap-2 rounded-md border border-line px-3 py-2">
-          <div class="min-w-0 flex-1">
-            <p class="truncate text-sm font-medium text-ink" :title="v.file_name">{{ v.file_name }}</p>
+          <div class="min-w-0 basis-full sm:flex-1">
+            <p class="truncate text-sm font-medium text-ink" :title="v.file_name">{{ v.label || v.file_name }}</p>
             <p class="text-xs text-ink-soft">
               {{ formatIsoTime(v.created_at) }} · {{ formatSize(v.size) }}
               <template v-if="v.run_id"> · {{ v.run_id }}</template>
             </p>
           </div>
-          <Badge v-if="v.status" variant="secondary">{{ v.status }}</Badge>
+          <Badge v-if="v.status" variant="secondary">{{ ['manual', 'completed', 'before_restore'].includes(v.status) ? t('history.' + v.status) : v.status }}</Badge>
+          <Button v-if="!outdated" variant="outline" size="xs" :disabled="versionBusy" @click="askVersion(v)">
+            <RotateCcw />{{ t('history.restore') }}
+          </Button>
           <a
             :href="`/api/versions/${encodeURIComponent(v.version_id)}/download`"
             class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-pine hover:bg-accent-soft"
@@ -372,6 +437,25 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
         </div>
       </CardContent>
     </Card>
+
+    <Dialog :open="!!versionAction" @update:open="open => { if (!open && !versionBusy) versionAction = null }">
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{{ t(versionAction === 'save' ? 'history.save' : 'history.restore') }}</DialogTitle>
+          <DialogDescription class="break-all">
+            {{ versionAction === 'save' ? t('history.hint') : t('history.confirm', { name: versionAction?.label || versionAction?.file_name }) }}
+          </DialogDescription>
+        </DialogHeader>
+        <Input v-if="versionAction === 'save'" v-model="label" :maxlength="80" :placeholder="t('history.label')" :aria-label="t('history.label')" @keydown.enter="applyVersion" />
+        <p v-if="versionProblem" role="alert" class="text-sm text-danger">{{ versionProblem }}</p>
+        <DialogFooter>
+          <Button variant="outline" :disabled="versionBusy" @click="versionAction = null">{{ t('common.cancel') }}</Button>
+          <Button :disabled="versionBusy" @click="applyVersion">
+            <Loader2 v-if="versionBusy" class="animate-spin" />{{ t(versionAction === 'save' ? 'history.save' : 'history.restore') }}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
 
     <!-- 删除确认 -->
     <Dialog :open="confirmOpen" @update:open="(v: boolean) => { if (!v) confirmOpen = false }">
@@ -383,7 +467,7 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
         <p v-if="deleteError" class="text-sm text-danger">{{ deleteError }}</p>
         <DialogFooter class="gap-2">
           <Button variant="outline" :disabled="deleting" @click="confirmOpen = false">{{ t('common.cancel') }}</Button>
-          <Button variant="destructive" :disabled="deleting" @click="void confirmDelete()">{{ t('common.delete') }}</Button>
+          <Button variant="destructive" :disabled="deleting" @click="void confirmDelete()">{{ t('shelf.move') }}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

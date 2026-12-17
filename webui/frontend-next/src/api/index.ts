@@ -1,9 +1,11 @@
-import { del, get, post, put, uploadFile } from './client'
+import { del, get, post, put, uploadFile, withQuery } from './client'
 import type {
   AppConfig,
   CacheInventory,
   BookMeta,
   BookRow,
+  TrashRow,
+  JapanesePage,
   CloudProfilePayload,
   CloudProfilesResponse,
   ConfigUpdatePayload,
@@ -60,12 +62,20 @@ export const api = {
   saveTailscaleAccess: (enabled: boolean) => put<TailscaleAccess>('/api/network/tailscale', { enabled }),
   languages: () => get<LanguageRow[]>('/api/languages'),
 
-  listBooks: () => get<BookRow[]>('/api/books'),
+  listBooks: (reindex = false) => get<BookRow[]>('/api/books', reindex ? { reindex } : undefined),
+  trash: () => get<TrashRow[]>('/api/books/trash'),
+  restoreBook: (id: string) => post<{ ok: boolean; name: string }>(`/api/books/trash/${encodeURIComponent(id)}/restore`),
+  purgeBook: (id: string) => del<{ ok: boolean }>(`/api/books/trash/${encodeURIComponent(id)}`),
+  japanese: (name: string, edition: string, chapter: number) =>
+    get<JapanesePage>('/api/books/japanese', { name, edition, chapter }),
+  saveVersion: (book: string, label: string) => post<VersionRow>('/api/versions', { book, label }),
+  restoreVersion: (book: string, id: string) =>
+    post<{ ok: boolean; backup: VersionRow | null }>(`/api/versions/${encodeURIComponent(id)}/restore`, { book }),
   uploadBook: (file: File, onProgress: (pct: number) => void, options?: { sourceOnly: boolean }) =>
     uploadFile<BookRow & { layout_output?: boolean }>(
       options?.sourceOnly ? '/api/books/upload?source_only=true' : '/api/books/upload', file, onProgress,
     ),
-  deleteBook: (name: string) => del<DeleteBookResult>('/api/books', { name }),
+  deleteBook: (name: string) => post<DeleteBookResult>(withQuery('/api/books/trash', { name })),
   bookMeta: (name: string) => get<BookMeta>('/api/books/toc', { name }),
 
   taskStatus: () => get<TaskStatus>('/api/task/status'),

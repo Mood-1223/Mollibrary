@@ -46,7 +46,7 @@ export const api = {
       xhr.send(fd)
     })
   },
-  delBook: (name) => req(`/books?name=${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  delBook: (name) => req(`/books/trash?name=${encodeURIComponent(name)}`, { method: 'POST' }),
   toc: (name) => req(`/books/toc?name=${encodeURIComponent(name)}`),
   readTranslation: (name, preview, chapter = '') =>
     req(`/books/read?name=${encodeURIComponent(name)}&preview=${preview}&chapter=${encodeURIComponent(chapter)}`),

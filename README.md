@@ -76,6 +76,20 @@ Translation options include a glossary, segmentation for long paragraphs, and so
 
 If an older library already contains multiple matching sources, shared legacy files are left unused. Deleting one source or importing another matching book moves those files to a hidden `.legacy-recovery-*` folder in the library for manual review. A failed export preserves the previous successful file.
 
+### Library index, versions and trash
+
+Search by title, author, filename or language. The library shows 20 books per page and caches EPUB metadata and cover availability locally. Changes are picked up on refresh. **Rebuild index** rereads metadata for the entire library. The **Japanese** filter uses EPUB language tags.
+
+- In **Version history**, save a snapshot of the full translation with an optional note, download it or restore it. The latest 20 snapshots are kept per source filename, including the extension. Restoring first backs up the current translation and leaves the source, checkpoint and other exports unchanged.
+- **Move to trash** keeps the source together with its translations, checkpoints, glossary and version history. Undo immediately or inspect and restore the files from **Trash**. Restoration stops on filename conflicts. Items remain in the trash until you confirm permanent deletion.
+- Back up the hidden library directory `.mollibrary/` and `webui/runs/versions/` together. The former contains the index and trash, and the latter holds snapshots and their ownership records.
+
+### Japanese reading aids
+
+Open an EPUB or TXT book and expand **Japanese reading aids**. Toggle **Katakana readings** and **Loanword origins** independently and preview a chapter. For bilingual EPUBs, select the original side or the translation marked by Mollibrary. **Export study EPUB** downloads a full copy with existing ruby preserved. TXT supports UTF-8 and CP932 with sections of 100 lines each.
+
+Fugashi and UniDic-lite run locally without a translation model. Readings follow word boundaries and leave okurigana in place, so only 食 in 食べる gets タ. Loanword labels use dictionary entries and a small supplementary list, including [パン → pão](https://kotobank.jp/word/%E3%81%B1%E3%82%93-362590) and [コーヒー → koffie](https://kotobank.jp/word/%E7%8F%88%E7%90%B2-498320). Unmatched words stay unchanged. Names, ambiguous readings and origins can be inaccurate.
+
 ### Merge an English original and a published Chinese edition
 
 Open **Library → Merge bilingual book → Automatic merge**. Upload or select both EPUBs, choose a quality level and display granularity, then try the first two chapters or merge the whole book. The workflow matches chapters and passages, reuses published text where supported, and translates recoverable gaps when a model is available. Unresolved passages retain the English original. Download the EPUB and a quality report with each passage's origins, or open the result in Layout Studio. Unfinished jobs resume from their latest saved chapter.

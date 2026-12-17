@@ -1,0 +1,243 @@
+"""Isolated library operations and offline Japanese study editions."""
+from io import BytesIO
+from zipfile import ZipFile
+
+import pytest
+from ebooklib import epub
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from lxml import etree
+
+from book_maker import japanese
+from webui import library_storage, server
+
+
+@pytest.fixture
+def library(tmp_path, monkeypatch):
+    books = tmp_path / "books"
+    books.mkdir()
+    monkeypatch.setattr(server, "BOOKS_DIR", books)
+    monkeypatch.setattr(server, "RUNS_DIR", tmp_path / "runs")
+    monkeypatch.setattr(server, "_COVER_CACHE_DIR", tmp_path / "covers")
+    monkeypatch.setattr(server, "TASK", server.TaskManager())
+    app = FastAPI()
+    app.include_router(server.study_router(server._source_book))
+    for method, route, handler in [
+        ("GET", "books", server.list_books),
+        ("DELETE", "books", server.delete_book),
+        ("POST", "books/trash", server.delete_book),
+        ("GET", "books/trash", server.list_trash),
+        ("POST", "books/trash/{key}/restore", server.restore_book),
+        ("DELETE", "books/trash/{key}", server.purge_book),
+        ("GET", "versions", server.versions),
+        ("POST", "versions", server.create_version),
+        ("GET", "versions/{version_id}/download", server.version_download),
+        ("POST", "versions/{version_id}/restore", server.restore_version),
+    ]:
+        app.add_api_route("/api/" + route, handler, methods=[method])
+    with TestClient(app) as client:
+        yield books, client
+
+
+def make_book(path, title="東京の朝"):
+    book = epub.EpubBook()
+    book.set_title(title)
+    book.add_author("山田 花子")
+    book.set_language("ja-JP")
+    page = epub.EpubHtml(title=title, file_name="story.xhtml", lang="ja")
+    page.content = """<html><body>
+        <p class="bilingual-source" id="first">東京で<a href="#first">パン</a>を食べる。
+        <ruby>今日<rt>きょう</rt></ruby><ruby>春<rt>はる</rt>夏<rt>なつ</rt></ruby><!-- note -->アルバイト。<code>東京</code></p>
+        <p class="bilingual-translation">京都のコンピューター。</p>
+        </body></html>"""
+    book.add_item(page)
+    book.add_item(epub.EpubNav())
+    book.add_item(epub.EpubNcx())
+    book.spine = ["nav", page]
+    epub.write_epub(str(path), book, {})
+
+
+def test_index_cached_rebuild_change_and_removal(library, monkeypatch):
+    books, client = library
+    path = books / "a.epub"
+    make_book(path)
+    calls = []
+    original = library_storage.metadata
+
+    def counted(p):
+        calls.append(p)
+        return original(p)
+
+    monkeypatch.setattr(library_storage, "metadata", counted)
+    row, = client.get("/api/books").json()
+    assert (row["title"], row["author"], row["language"]) == ("東京の朝", "山田 花子", "ja-JP")
+    assert server.parse_epub(path)["reading_chapters"] == 1
+    assert (books / ".mollibrary/library.sqlite3").is_file()
+    (books / "a_bilingual.epub").write_bytes(b"live output")
+    assert client.get("/api/books").json()[0]["has_bilingual"]
+    assert calls == [path]
+    client.get("/api/books?reindex=true")
+    make_book(path, "別の本")
+    assert client.get("/api/books").json()[0]["title"] == "別の本"
+    assert calls == [path] * 3
+    path.unlink()
+    assert client.get("/api/books").json() == []
+
+
+def test_trash_group_conflicts_and_purge(library):
+    books, client = library
+    files = ["A.epub", "A_bilingual.epub", "A_bilingual_preview.epub", "A_bilingual_layout.epub",
+             ".A.epub.progress.bin", ".A.epub.progress.bin.bak", ".A.epub.glossary.json"]
+    others = ["A.txt", "A_bilingual.txt", ".A.txt.progress.bin"]
+    for name in files + others:
+        (books / name).write_bytes(name.encode())
+    old = client.post("/api/versions", json={"book": "A.epub"}).json()
+    snapshot = server._version_path(old)
+    url = "/api/versions/" + old["version_id"] + "/download"
+    key = client.delete("/api/books?name=A.epub").json()["trash_id"]
+    trash = "/api/books/trash/" + key
+    item, = client.get("/api/books/trash").json()
+    assert set(item["files"]) == set(files)
+    assert all(not (books / name).exists() for name in files)
+    assert all((books / name).read_bytes() == name.encode() for name in others)
+    assert client.get(url).status_code == 404
+    assert client.get("/api/versions").json()["versions"] == []
+    collision = books / files[-1]
+    collision.write_bytes(b"new")
+    assert client.post(trash + "/restore").status_code == 409
+    assert collision.read_bytes() == b"new"
+    assert not (books / "A.epub").exists()
+    collision.unlink()
+    assert client.post(trash + "/restore").is_success
+    assert client.get(url).content == b"A_bilingual.epub"
+    assert all((books / name).read_bytes() == name.encode() for name in files)
+    key = client.delete("/api/books?name=A.epub").json()["trash_id"]
+    (books / "A.epub").write_bytes(b"replacement")
+    (books / "A_bilingual.epub").write_bytes(b"new translation")
+    fresh = client.post("/api/versions", json={"book": "A.epub"}).json()
+    assert client.post(f"/api/books/trash/{key}/restore").status_code == 409
+    assert client.delete(f"/api/books/trash/{key}").is_success
+    assert client.post(f"/api/books/trash/{key}/restore").status_code == 404
+    assert not snapshot.exists()
+    assert server._version_path(fresh).read_bytes() == b"new translation"
+    assert (books / "A.epub").read_bytes() == b"replacement"
+
+
+def test_rollback_on_version_write_failure(library):
+    books, _ = library
+    book = books / "x.txt"
+    extra = books / "x_bilingual.txt"
+    for path in (book, extra):
+        path.write_bytes(b"text")
+
+    def fail(_key):
+        raise OSError("simulated write error")
+
+    with pytest.raises(OSError):
+        library_storage.recycle(book, [extra], fail)
+    assert not library_storage.trash_list(books)
+    assert book.read_bytes() == extra.read_bytes() == b"text"
+
+
+def test_versions_restore_oldest_with_backup_and_exact_format(library, monkeypatch):
+    books, client = library
+    monkeypatch.setattr(server, "VERSIONS_PER_BOOK", 2)
+    for ext in ("epub", "txt"):
+        (books / f"x.{ext}").write_bytes(b"source")
+        (books / f"x_bilingual.{ext}").write_bytes(b"first")
+    payload = {"book": "x.epub", "label": "  note  "}
+    old = client.post("/api/versions", json=payload).json()
+    assert old["label"] == "note"
+    url = "/api/versions/" + old["version_id"] + "/restore"
+    assert client.post(url, json={"book": "x.txt"}).status_code == 409
+    assert client.get("/api/versions?book=x.txt").json()["versions"] == []
+    output = books / "x_bilingual.epub"
+    output.write_bytes(b"second")
+    client.post("/api/versions", json=payload).raise_for_status()
+    output.write_bytes(b"current")
+    backup = client.post(url, json=payload).json()["backup"]
+    assert output.read_bytes() == b"first"
+    assert server._version_path(backup).read_bytes() == b"current"
+    assert (books / "x.epub").read_bytes() == b"source"
+    assert len(client.get("/api/versions?book=x.epub").json()["versions"]) == 2
+    assert client.post(url, json=payload).status_code == 404
+
+
+def test_trash_and_restore_wait_for_active_exports(library):
+    books, client = library
+    (books / "b.txt").write_text("東京")
+    (books / "b_bilingual.txt").write_text("Tokyo")
+    entry = client.post("/api/versions", json={"book": "b.txt"}).json()
+    with server._publishing("b_bilingual.txt"):
+        with server._publishing("b_bilingual.txt"):
+            assert client.post("/api/books/trash?name=b.txt").status_code == 409
+        url = "/api/versions/" + entry["version_id"] + "/restore"
+        assert client.post(url, json={"book": "b.txt"}).status_code == 409
+    assert client.post("/api/books/trash?name=b.txt").is_success
+
+
+def test_busy_guard_and_invalid_paths(library, monkeypatch):
+    books, client = library
+    (books / "b.txt").write_text("東京")
+    monkeypatch.setattr(server, "_REFERENCE_JOBS", {"a": {"stage": "queued", "inputs": ["b.txt"]}})
+    assert client.delete("/api/books?name=b.txt").status_code == 409
+    assert client.post("/api/versions", json={"book": "b.txt"}).status_code == 409
+    assert client.get("/api/books/japanese?name=../b.txt").status_code == 404
+    assert client.delete("/api/books/trash/bad-id").status_code == 404
+    assert (books / "b.txt").exists()
+
+
+def test_japanese_segmentation_and_okurigana():
+    line = "  東京でパンを食べる。 アルバイトとスマートフォン、東京。\nABC <123>"
+    tokens = list(japanese.annotate(line))
+    assert "".join(t[0] for t in tokens) == line
+    assert tokens.count(("東京", "トウキョウ", "kana")) == 2
+    assert ("食", "タ", "kana") in tokens
+    assert ("パン", "pão", "loan") in tokens
+    assert ("アルバイト", "Arbeit", "loan") in tokens
+    assert ("スマートフォン", "smartphone", "loan") in tokens
+    assert ("コーヒー", "koffie", "loan") in list(japanese.annotate("コーヒー"))
+    assert not any(t[1] for t in japanese.annotate("カタカナ ひらがな"))
+
+
+@pytest.mark.parametrize("edition", ["source", "bilingual", "translation"])
+def test_ruby_preserves_links_original_annotations_and_sides(library, edition):
+    books, client = library
+    source = books / "ja.epub"
+    translated = books / "ja_bilingual.epub"
+    make_book(source)
+    translated.write_bytes(source.read_bytes())
+    original = source.read_bytes()
+    params = {"name": source.name, "edition": edition}
+    endpoint = "/api/books/japanese"
+    page = client.get(endpoint, params=params).json()
+    assert ["今日", "きょう", "existing"] in page["tokens"]
+    assert ["夏", "なつ", "existing"] in page["tokens"]
+    assert (["東京", "トウキョウ", "kana"] in page["tokens"]) == (edition != "translation")
+    assert (["京都", "キョウト", "kana"] in page["tokens"]) == (edition == "translation")
+    response = client.get(endpoint, params={**params, "download": True, "kana": False})
+    with ZipFile(BytesIO(response.content)) as z, ZipFile(source) as src:
+        assert z.namelist() == src.namelist()
+        assert z.read("EPUB/content.opf") == src.read("EPUB/content.opf")
+        body = etree.fromstring(z.read(page["chapters"][0]))
+        assert body.find(".//{*}a").get("href") == "#first"
+        assert body.find(".//{*}code").text == "東京"
+        assert not body.findall(".//{*}ruby//{*}ruby")
+        labels = [rt.text for rt in body.findall(".//{*}rt")]
+        assert {"きょう", "はる", "なつ"}.issubset(labels)
+        added = set(labels) - {"きょう", "はる", "なつ"}
+        assert added == ({"computer"} if edition == "translation" else {"pão", "Arbeit"})
+    assert translated.read_bytes() == source.read_bytes() == original
+
+
+def test_japanese_txt_chapters_and_bad_input(library):
+    books, client = library
+    (books / "test.txt").write_bytes(("東京\n" * 100 + "大阪とパン").encode("cp932"))
+    url = "/api/books/japanese?name=test.txt"
+    page = client.get(url + "&chapter=1").json()
+    assert len(page["chapters"]) == 2
+    assert ["大阪", "オオサカ", "kana"] in page["tokens"]
+    assert client.get(url + "&chapter=2").status_code == 422
+    assert client.get(url + "&kana=false&loans=false&download=true").status_code == 400
+    (books / "broken.epub").write_bytes(b"bad zip")
+    assert client.get("/api/books/japanese?name=broken.epub").status_code == 422

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, useTemplateRef } from 'vue'
+import { computed, onMounted, reactive, ref, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   BookOpen,
@@ -7,6 +7,9 @@ import {
   FolderOpen,
   Grid2x2,
   List as ListIcon,
+  Languages,
+  ChevronLeft,
+  ChevronRight,
   Loader2,
   RefreshCw,
   Search,
@@ -33,26 +36,85 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import UiEmptyState from '../components/UiEmptyState.vue'
+import TrashShelf from '../components/TrashShelf.vue'
 import BookCover from '../components/BookCover.vue'
 import { useLibraryStore, errorMessage } from '../stores/library'
-import { api, documentApi, type BookRow } from '../api'
+import { api, documentApi, type BookRow, type TrashRow } from '../api'
 import { formatSize, formatTimestamp } from '../utils/format'
 
 const { t } = useI18n()
 const lib = useLibraryStore()
 const localOpen = ref(false)
+const outdated = ref(false)
 const uploadedPdf = ref<{ docId: string; name: string } | null>(null)
 
-void lib.loadBooks()
+const active = ref<'all' | 'ja' | 'trash'>('all')
+const trash = ref<TrashRow[]>([])
+const trashError = ref('')
+const trashLoading = ref(false)
+const restoring = ref(false)
+const undo = ref('')
+const notice = ref('')
+const japanese = (book: BookRow) => /^(ja|jpn)(-|_|$)/i.test(book.language ?? '')
+const shelves = computed(() => [
+  { id: 'all', icon: BookOpen, count: lib.books.length },
+  { id: 'ja', icon: Languages, count: lib.books.filter(japanese).length },
+  { id: 'trash', icon: Trash2, count: trash.value.length },
+] as const)
+
+async function refreshTrash() {
+  trashLoading.value = true
+  trashError.value = ''
+  try {
+    trash.value = await api.trash()
+  } catch (err) {
+    trashError.value = errorMessage(err)
+  } finally {
+    trashLoading.value = false
+  }
+}
+
+async function refresh(reindex = false) {
+  notice.value = ''
+  undo.value = ''
+  await Promise.all([lib.loadBooks(reindex), refreshTrash()])
+  if (reindex && !lib.loadError) notice.value = t('shelf.indexed', { n: lib.books.length })
+}
+
+function removeRecord(id: string) {
+  trash.value = trash.value.filter(row => row.id !== id)
+  if (undo.value === id) {
+    undo.value = ''
+    notice.value = ''
+  }
+  trashError.value = ''
+}
+
+async function restore(id: string) {
+  restoring.value = true
+  try {
+    const { name } = await api.restoreBook(id)
+    removeRecord(id)
+    undo.value = ''
+    notice.value = t('shelf.restored', { name })
+    await lib.loadBooks()
+  } catch (err) {
+    trashError.value = errorMessage(err)
+  } finally {
+    restoring.value = false
+  }
+}
+
+void refresh()
 onMounted(() => {
-  void api.info().then((res) => { localOpen.value = Boolean(res.local_open) }).catch(() => undefined)
+  void api.info().then((res) => { localOpen.value = Boolean(res.local_open); outdated.value = !res.library_tools }).catch(() => undefined)
 })
 
 async function openBooksDir(): Promise<void> {
   try {
     await api.revealDirectory('books')
   } catch (err) {
-    deleteError.value = errorMessage(err)
+    trashError.value = errorMessage(err)
   }
 }
 
@@ -66,13 +128,14 @@ const sortBy = ref('newest')
 const filtered = computed<BookRow[]>(() => {
   const q = search.value.trim().toLowerCase()
   let rows = lib.books.filter((b) => {
+    if (active.value === 'ja' && !japanese(b)) return false
     if (typeFilter.value !== 'all' && b.type !== typeFilter.value) return false
     if (statusFilter.value === 'translated' && !b.has_bilingual) return false
     if (statusFilter.value === 'plain' && b.has_bilingual) return false
     if (!q) return true
     const title = lib.displayTitle(b).toLowerCase()
     const author = lib.displayAuthor(b).toLowerCase()
-    return b.name.toLowerCase().includes(q) || title.includes(q) || author.includes(q)
+    return b.name.toLowerCase().includes(q) || title.includes(q) || author.includes(q) || !!b.language?.toLowerCase().includes(q)
   })
   rows = [...rows].sort((a, b) => {
     switch (sortBy.value) {
@@ -88,6 +151,13 @@ const filtered = computed<BookRow[]>(() => {
   })
   return rows
 })
+
+const page = ref(1)
+const pageSize = 20
+const pages = computed(() => Math.max(1, Math.ceil(filtered.value.length / pageSize)))
+const visible = computed(() => filtered.value.slice((page.value - 1) * pageSize, page.value * pageSize))
+watch([active, search, typeFilter, statusFilter, sortBy], () => { page.value = 1 })
+watch(pages, (count) => { page.value = Math.min(page.value, count) })
 
 // ---- 上传 ----
 interface UploadJob {
@@ -162,13 +232,13 @@ async function confirmDelete(): Promise<void> {
   deleting.value = true
   deleteError.value = null
   try {
-    await lib.deleteBook(deleteTarget.value.name)
+    const name = deleteTarget.value.name
+    undo.value = await lib.deleteBook(name)
+    notice.value = t('shelf.moved', { name })
+    await refreshTrash()
     deleteTarget.value = null
   } catch (err) {
-    deleteError.value =
-      err instanceof Error && 'status' in err && (err as { status?: number }).status === 409
-        ? t('library.deleteBlocked')
-        : errorMessage(err)
+    deleteError.value = errorMessage(err)
   } finally {
     deleting.value = false
   }
@@ -250,6 +320,32 @@ async function confirmDelete(): Promise<void> {
       </div>
     </div>
 
+    <p v-if="outdated" role="status" class="rounded-lg border border-line bg-panel p-3 text-sm text-ink-soft">{{ t('shelf.restart') }}</p>
+    <div v-else class="flex flex-wrap items-center justify-between gap-2 border-b border-line">
+      <div class="flex flex-wrap gap-2 sm:gap-5">
+        <button v-for="s in shelves" :key="s.id" type="button"
+          class="flex items-center gap-1.5 border-b-2 px-1 pb-2.5 pt-2 text-sm font-medium transition-colors hover:text-pine"
+          :class="active === s.id ? 'border-pine text-pine' : 'border-transparent text-ink-soft'"
+          :aria-pressed="active === s.id" @click="active = s.id">
+          <component :is="s.icon" class="hidden size-4 sm:block" />{{ t('shelf.' + s.id) }}
+          <span class="rounded-full px-2 text-xs tabular-nums" :class="active === s.id ? 'bg-accent-soft' : 'bg-panel-soft'">{{ s.count }}</span>
+        </button>
+      </div>
+      <Button variant="ghost" size="sm" class="mb-1 text-ink-soft" :disabled="lib.loading || trashLoading || restoring" @click="refresh(true)">
+        <RefreshCw :class="{ 'animate-spin': lib.loading || trashLoading }" />{{ t('shelf.reindex') }}
+      </Button>
+    </div>
+    <div v-if="notice" role="status" class="flex flex-wrap items-center gap-2 rounded-lg bg-accent-soft px-4 py-2 text-sm text-pine">
+      <span class="min-w-0 flex-1 break-all">{{ notice }}</span>
+      <Button v-if="undo" size="sm" variant="outline" :disabled="restoring" @click="restore(undo)">{{ t('shelf.undo') }}</Button>
+      <Button variant="ghost" size="xs" @click="notice = ''; undo = ''">{{ t('common.close') }}</Button>
+    </div>
+    <p v-if="trashError && !outdated" role="alert" class="break-all text-sm text-danger">{{ trashError }}</p>
+    <template v-if="active === 'trash' && !outdated">
+      <p v-if="trashLoading" role="status" class="text-sm text-ink-soft">{{ t('common.loading') }}</p>
+      <TrashShelf v-else :rows="trash" :busy="restoring" @restore="restore" @purged="removeRecord" />
+    </template>
+    <template v-else>
     <!-- 工具栏 -->
     <div class="flex flex-wrap items-center gap-2 rounded-xl border border-line/75 bg-panel/72 p-2.5 backdrop-blur-md">
       <div class="relative min-w-48 flex-1">
@@ -257,11 +353,11 @@ async function confirmDelete(): Promise<void> {
         <Input v-model="search" class="pl-8" :placeholder="t('library.searchPlaceholder')" type="search" />
       </div>
       <Select v-model="typeFilter">
-        <SelectTrigger class="w-28" :aria-label="t('library.filterType')">
+        <SelectTrigger class="w-32" :aria-label="t('library.filterType')">
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
-          <SelectItem value="all">{{ t('common.all') }}</SelectItem>
+          <SelectItem value="all">{{ t('shelf.formats') }}</SelectItem>
           <SelectItem value="epub">EPUB</SelectItem>
           <SelectItem value="txt">TXT</SelectItem>
           <SelectItem value="srt">SRT</SelectItem>
@@ -272,7 +368,7 @@ async function confirmDelete(): Promise<void> {
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
-          <SelectItem value="all">{{ t('common.all') }}</SelectItem>
+          <SelectItem value="all">{{ t('shelf.states') }}</SelectItem>
           <SelectItem value="translated">{{ t('library.statusBilingual') }}</SelectItem>
           <SelectItem value="plain">{{ t('library.statusPlain') }}</SelectItem>
         </SelectContent>
@@ -360,7 +456,7 @@ async function confirmDelete(): Promise<void> {
       @drop.prevent="onDrop"
     >
       <article
-        v-for="b in filtered"
+        v-for="b in visible"
         :key="b.name"
         class="group relative space-y-2.5 rounded-xl border p-2.5 transition-all duration-200"
         :class="dragging ? 'border-pine bg-accent-soft' : 'border-transparent hover:border-line/80 hover:bg-panel/80 hover:shadow-md hover:backdrop-blur-md'"
@@ -381,6 +477,7 @@ async function confirmDelete(): Promise<void> {
           <p class="truncate text-xs text-ink-soft">{{ lib.displayAuthor(b) || formatSize(b.size) }}</p>
         </div>
         <div class="flex flex-wrap gap-1">
+          <Badge v-if="b.language" variant="outline" class="max-w-full truncate uppercase">{{ b.language }}</Badge>
           <Badge v-if="b.has_bilingual">{{ t('library.badgeBilingual') }}</Badge>
           <Badge v-if="b.has_preview" variant="outline">{{ t('library.badgePreview') }}</Badge>
           <Badge v-if="b.bin_corrupted" variant="destructive">{{ t('library.checkpointCorrupted') }}</Badge>
@@ -388,9 +485,9 @@ async function confirmDelete(): Promise<void> {
         </div>
         <Button
           variant="ghost"
-          size="icon-xs"
-          class="absolute right-1 top-1 text-ink-soft opacity-0 transition-opacity focus:opacity-100 group-hover:opacity-100"
-          :aria-label="`${t('common.delete')} ${lib.displayTitle(b)}`"
+          size="icon-sm"
+          class="absolute right-1 top-1 bg-panel/95 text-ink-soft shadow-sm transition-opacity sm:opacity-0 group-focus-within:opacity-100 group-hover:opacity-100"
+          v-if="!outdated" :aria-label="`${t('shelf.move')} ${lib.displayTitle(b)}`"
           @click="askDelete(b)"
         >
           <Trash2 />
@@ -399,7 +496,7 @@ async function confirmDelete(): Promise<void> {
     </div>
 
     <!-- 列表 -->
-    <div v-else class="overflow-hidden rounded-lg border border-line bg-panel" @dragover.prevent="dragging = true" @dragleave.self="dragging = false" @drop.prevent="onDrop">
+    <div v-else class="overflow-x-auto rounded-lg border border-line bg-panel" @dragover.prevent="dragging = true" @dragleave.self="dragging = false" @drop.prevent="onDrop">
       <table class="w-full text-sm">
         <thead>
           <tr class="border-b border-line text-left text-xs text-ink-soft">
@@ -411,7 +508,7 @@ async function confirmDelete(): Promise<void> {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="b in filtered" :key="b.name" class="border-b border-line/60 last:border-b-0 hover:bg-panel-soft/60">
+          <tr v-for="b in visible" :key="b.name" class="border-b border-line/60 last:border-b-0 hover:bg-panel-soft/60">
             <td class="min-w-0 px-3 py-2">
               <RouterLink :to="`/books/${encodeURIComponent(b.name)}`" class="block max-w-60 truncate font-medium text-ink hover:text-pine">
                 {{ lib.displayTitle(b) }}
@@ -422,13 +519,14 @@ async function confirmDelete(): Promise<void> {
             <td class="whitespace-nowrap px-3 py-2 text-ink-soft">{{ formatTimestamp(b.mtime) }}</td>
             <td class="px-3 py-2">
               <div class="flex flex-wrap gap-1">
+                <Badge v-if="b.language" variant="outline" class="max-w-full truncate uppercase">{{ b.language }}</Badge>
                 <Badge v-if="b.has_bilingual">{{ t('library.badgeBilingual') }}</Badge>
                 <Badge v-if="b.has_preview" variant="outline">{{ t('library.badgePreview') }}</Badge>
                 <Badge v-if="b.bin_corrupted" variant="destructive">{{ t('library.checkpointCorrupted') }}</Badge>
               </div>
             </td>
             <td class="px-3 py-2">
-              <Button variant="ghost" size="icon-sm" :aria-label="`${t('common.delete')} ${lib.displayTitle(b)}`" @click="askDelete(b)">
+              <Button variant="ghost" size="icon-sm" v-if="!outdated" :aria-label="`${t('shelf.move')} ${lib.displayTitle(b)}`" @click="askDelete(b)">
                 <Trash2 />
               </Button>
             </td>
@@ -436,6 +534,13 @@ async function confirmDelete(): Promise<void> {
         </tbody>
       </table>
     </div>
+
+    <nav v-if="pages > 1" class="flex items-center justify-center gap-4 text-sm text-ink-soft">
+      <Button size="icon-sm" variant="outline" :disabled="page === 1" :aria-label="t('shelf.prev')" @click="page--"><ChevronLeft /></Button>
+      <span aria-live="polite">{{ page }} / {{ pages }} · {{ t('shelf.total', { n: filtered.length }) }}</span>
+      <Button size="icon-sm" variant="outline" :disabled="page === pages" :aria-label="t('shelf.next')" @click="page++"><ChevronRight /></Button>
+    </nav>
+    </template>
 
     <!-- 删除确认 -->
     <Dialog :open="deleteTarget !== null" @update:open="(v: boolean) => { if (!v) deleteTarget = null }">
@@ -450,7 +555,7 @@ async function confirmDelete(): Promise<void> {
             {{ t('common.cancel') }}
           </Button>
           <Button variant="destructive" :disabled="deleting" @click="void confirmDelete()">
-            {{ t('common.delete') }}
+            {{ t('shelf.move') }}
           </Button>
         </DialogFooter>
       </DialogContent>

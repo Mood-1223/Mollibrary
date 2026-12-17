@@ -120,7 +120,12 @@ function onDrop(e) {
 }
 
 async function remove(b) {
-  await api.delBook(b.name)
+  try {
+    await api.delBook(b.name)
+  } catch (error) {
+    toast(error.message, 'error')
+    return
+  }
   if (appState.selectedBook === b.name) { appState.selectedBook = null; toc.value = null }
   await load()
 }
@@ -214,12 +219,12 @@ onMounted(() => { load(); loadQuickDefaults() })
     <!-- 删除确认 -->
     <v-dialog v-model="delTarget" max-width="420">
       <v-card v-if="delTarget">
-        <v-card-title class="text-h6">删除书籍？</v-card-title>
-        <v-card-text>将删除《{{ delTarget.name }}》及其译文 / 进度文件，不可恢复。</v-card-text>
+        <v-card-title class="text-h6">移入回收站？</v-card-title>
+        <v-card-text>《{{ delTarget.name }}》和相关文件将移到回收站。可在新版「我的书库 → 回收站」还原。</v-card-text>
         <v-card-actions>
           <v-spacer />
           <v-btn variant="text" @click="delTarget = null">取消</v-btn>
-          <v-btn color="error" variant="flat" @click="remove(delTarget); delTarget = null">删除</v-btn>
+          <v-btn color="error" variant="flat" @click="remove(delTarget); delTarget = null">移入回收站</v-btn>
         </v-card-actions>
       </v-card>
     </v-dialog>
@@ -288,7 +293,7 @@ onMounted(() => { load(); loadQuickDefaults() })
                   <div class="flex-grow-1" style="min-width:0">
                     <div class="book-title text-truncate-2">{{ b.name.replace(/\.[^.]+$/, '') }}</div>
                   </div>
-                  <v-btn icon size="x-small" variant="text" aria-label="删除这本书"
+                  <v-btn icon size="x-small" variant="text" aria-label="移入回收站"
                          @click.stop="delTarget = b">
                     <v-icon size="16">mdi-delete-outline</v-icon>
                   </v-btn>
