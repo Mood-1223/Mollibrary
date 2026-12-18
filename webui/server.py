@@ -117,7 +117,7 @@ from book_maker.partial_export import (  # noqa: E402
     build_partial_kindle_input,
     read_partial_selection,
 )
-from webui import library_storage, local_glossary  # noqa: E402
+from webui import library_storage, local_glossary, resume_state  # noqa: E402
 from webui.routers.japanese import study_router  # noqa: E402
 from webui.routers.epub_cover import epub_cover_bytes  # noqa: E402
 from webui.routers.frontend_legacy import register_default_entry, register_frontend_legacy  # noqa: E402
@@ -567,6 +567,8 @@ def classify_failure(lines: list[str], exit_code: Optional[int] = None) -> tuple
     def has(*words: str) -> bool:
         return any(w in low for w in words)
 
+    if "续译设置或原文已变化" in low:
+        return "checkpoint", "原文或设置与断点不符，已保留进度。请恢复原书或上次设置后再续译。"
     if _SERVICE_UNAVAILABLE_MARK.lower() in low or has(
             "翻译服务不可用", "translation service returned no usable text"):
         return "service", (
@@ -756,24 +758,47 @@ def snapshot_version(book: Path, run_id: Optional[str], status: str = "completed
     key = version_key_for(book.stem)
     vdir = _versions_root() / key
     vdir.mkdir(parents=True, exist_ok=True)
+    if vdir.is_symlink():
+        raise OSError("Invalid version directory")
     prefix = run_id or f"manual-{time.strftime('%Y%m%d-%H%M%S')}"
     dest_name, n = f"{prefix}__{out.name}", 1
     dest = vdir / dest_name
-    while dest.exists():
+    while dest.exists() or dest.is_symlink():
         n += 1
         dest_name = f"{prefix}-{n}__{out.name}"
         dest = vdir / dest_name
-    shutil.copyfile(out, dest)
+    try:
+        shutil.copyfile(out, dest)
+    except OSError:
+        dest.unlink(missing_ok=True)
+        raise
     entry = {
         "version_id": dest_name, "book": book.name, "book_key": key,
         "file_name": dest_name, "format": out.suffix.lower().lstrip("."),
         "size": dest.stat().st_size, "created_at": now_str(),
         "run_id": run_id, "status": status, "label": label.strip(),
     }
-    rows = [r for r in load_versions_index() if r.get("version_id") != dest_name]
+    try:
+        return _register_version(entry, dest)
+    except OSError:
+        dest.unlink(missing_ok=True)
+        raise
+
+
+def _register_version(entry: dict, dest: Path) -> dict:
+    vdir, dest_name = dest.parent, dest.name
+    # A broken index must never turn a backup into a replacement of the whole history.
+    if _versions_index_path().exists():
+        existing = load_json(_versions_index_path(), None)
+        if not isinstance(existing, list) or not all(isinstance(r, dict) and r.get("version_id") for r in existing):
+            raise OSError("Invalid history index")
+    else:
+        existing = []
+    rows = [r for r in existing if r.get("version_id") != dest_name]
     rows.insert(0, entry)
-    per_book = [r for r in rows if r.get("book_key") == key
-                and r.get("book") == book.name and not r.get("trash_id")]
+    per_book = [r for r in rows if r.get("book_key") == entry["book_key"]
+                and r.get("book") == entry["book"]
+                and (r.get("status") == "progress") == (entry["status"] == "progress") and not r.get("trash_id")]
     expired = per_book[VERSIONS_PER_BOOK:]
     save_versions_index([r for r in rows if r not in expired])
     for old in expired:
@@ -781,6 +806,49 @@ def snapshot_version(book: Path, run_id: Optional[str], status: str = "completed
             with contextlib.suppress(OSError):
                 (vdir / old["file_name"]).unlink()
     return entry
+
+
+def _progress(book: Path, info=None):
+    out = book.with_name(f"{book.stem}_bilingual{book.suffix.lower()}")
+    return resume_state.describe(book, out, _temp_output(book), info or inspect_bin(book), load_runs_index)
+
+
+def snapshot_progress(book: Path, state: dict, label: str = "") -> dict:
+    if not state["count"] and not state["has_temp"] and not state["corrupted"]:
+        raise HTTPException(409, "尚无进度 / No progress to save")
+    key = version_key_for(book.stem)
+    folder = _versions_root() / key
+    folder.mkdir(parents=True, exist_ok=True)
+    if folder.is_symlink():
+        raise HTTPException(409, "版本目录异常 / Invalid version directory")
+    with tempfile.NamedTemporaryFile(dir=folder, prefix="progress-", suffix=".zip", delete=False) as f:
+        dest = Path(f.name)
+    try:
+        resume_state.archive(dest, book, _temp_output(book), state)
+        return _register_version({
+            "version_id": dest.name, "book": book.name, "book_key": key,
+            "file_name": dest.name, "format": book.suffix.lower()[1:],
+            "size": dest.stat().st_size, "created_at": now_str(), "sha256": resume_state.digest(dest),
+            "run_id": None, "status": "progress", "label": label.strip(), "count": state["count"],
+            "max_segment_chars": state["settings"].get("max_segment_chars"),
+            "single_sentence": bool(state["settings"].get("single_sentence")),
+        }, dest)
+    except BaseException:
+        dest.unlink(missing_ok=True)
+        raise
+
+
+def _protect_before_restart(book, state):
+    try:
+        if state["has_output"]:
+            if not snapshot_version(book, None, status="manual"):
+                raise OSError("missing output")
+        if state["count"] or state["corrupted"] or state["has_temp"]:
+            if not state["completed"]:
+                snapshot_progress(book, state)
+            resume_state.clear(book, _temp_output(book))
+    except OSError as exc:
+        raise HTTPException(409, "未能安全备份，已取消重译 / Backup failed. Restart cancelled.") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -1337,23 +1405,12 @@ class TaskManager:
         if classify_bilingual_output(book.name) is not None:
             raise HTTPException(400, f"双语成品不能作为翻译源，请选择原始书籍（成品文件：{book.name}）")
 
-        # restart：显式从头重译——先把现存正本快照为版本（若有）、清该书 .bin 与
-        # *_bilingual_temp.*，然后不带 --resume 启动。正本本身绝不删除。
-        restart = bool(payload.get("restart"))
-        restart_note = ""
-        if restart:
-            try:
-                snap = snapshot_version(book, None, status="manual")
-                restart_note = (f"[webui] 已把现存正本快照为版本 {snap['file_name']}"
-                                if snap else "")
-            except OSError as exc:
-                restart_note = f"[webui] 正本快照失败（继续从头重译）：{exc}"
-            for stale in (bin_path_for(book), _temp_output(book)):
-                with contextlib.suppress(OSError):
-                    stale.unlink()
-
+        # Trial runs always use a disposable copy, even if the request also
+        # carries a stale restart option.
+        restart = bool(payload.get("restart")) and not payload.get("test")
+        revision = payload.pop("progress_revision", None)
+        bin_info = inspect_bin(book) if not payload.get("test") else {}
         if not restart and not payload.get("test"):
-            bin_info = inspect_bin(book)
             if bin_info["status"] == "corrupted":
                 bp = bin_path_for(book)
                 bak_note = ""
@@ -1367,16 +1424,41 @@ class TaskManager:
                     f"续译检查点 {bp.name} 已损坏（{bin_info['error']}），已原样保留原文件{bak_note}并阻止静默覆写。"
                     "请检查是否有可用的 .bak 备份，或在确认后清理缓存 / 勾选「从头重译」再开始。",
                 )
+        if model_source == "local":
+            payload["local_model_key"] = local_model_state()["model_key"]
+        self._source_hash = ""
+        self._initial_progress = None
+        if not payload.get("test"):
+            state = _progress(book, bin_info)
+            if revision is not None and revision != state["revision"]:
+                raise HTTPException(409, "进度已变化，请刷新工作台 / Progress changed. Reload before starting.")
             if resume is None:
-                resume = bool(bin_info["status"] == "ok" and bin_info["count"])
-        elif resume is None:
-            resume = False
-        # 已生成成品时不再续译
-        out = book.parent / f"{book.stem}_bilingual{book.suffix.lower()}"
-        if resume and out.exists() and on_complete is None:
-            resume = False
-        if restart:
-            resume = False
+                resume = state["active"]
+            if restart:
+                resume = False
+            if state["changed"]:
+                raise HTTPException(409, "原书已变化，已保留断点 / Source changed. Progress kept.")
+            if resume:
+                if not state["count"]:
+                    raise HTTPException(409, "没有可用断点 / No checkpoint to resume")
+                if on_complete is not None:
+                    # A scheduled continuation keeps its original segmentation.
+                    for key, value in state["settings"].items():
+                        if key not in ("model_source", "model_name", "local_model_key", "language", "source_language"):
+                            payload[key] = value
+                resume_state.validate(state, payload)
+            self._source_hash = resume_state.digest(book)
+            if not resume and (state["has_output"] or state["has_temp"] or bin_info["status"] != "missing"):
+                _protect_before_restart(book, state)
+                restart = True
+            elif resume and state["has_output"]:
+                # A restored checkpoint may coexist with an older finished translation.
+                try:
+                    if not snapshot_version(book, None, status="manual"):
+                        raise OSError("missing output")
+                except OSError as exc:
+                    raise HTTPException(409, "无法备份正式译本，已取消续译 / Output backup failed") from exc
+            self._initial_progress = resume_state.stamp(bin_path_for(book))
 
         preview_dir = None
         input_book = book
@@ -1464,14 +1546,13 @@ class TaskManager:
                  book.name, bool(resume), preview_dir is not None,
                  self.started_by_scheduler, self.run_id)
         if restart:
-            self.push_log("[webui] 从头重译：已清理断点缓存，从原文开始")
-            if restart_note:
-                self.push_log(restart_note)
+            self.push_log("[webui] 从头重译，已有译本和进度可在历史版本中查看")
 
         env = build_subprocess_env(
             os.environ,
             api_base=(payload.get("api_base") or "").strip(),
         )
+        env["BBM_STRICT_RESUME"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
@@ -1608,6 +1689,13 @@ class TaskManager:
             done = read_bin_count(book) if preview_dir is None else None
             if done is not None:
                 self.done = done if self.stop_requested or code != 0 else max(self.done, done)
+            if done and preview_dir is None:
+                try:
+                    if resume_state.stamp(bin_path_for(book)) != self._initial_progress:
+                        resume_state.remember(book, self._run_entry_base["start_payload"],
+                                              self.stop_requested or code != 0, self._source_hash)
+                except (OSError, HTTPException) as exc:
+                    self.push_log(f"[webui] 未能保存续译设置：{exc}")
             if self.stop_requested:
                 # 用户/调度器主动停止：无论退出码如何都视为正常停止
                 self.state = "idle"
@@ -2032,7 +2120,7 @@ class ScheduleManager:
             task = self.queue[self.queue_index] if self.queue else self.task
             book = safe_book_path(task["book"])
             existing_output = book.with_name(f"{book.stem}_bilingual{book.suffix.lower()}")
-            if existing_output.is_file():
+            if existing_output.is_file() and not (self.auto_resume and _progress(book)["active"]):
                 self.log(f"跳过已有双语成品的书籍：{book.name}")
                 self._mark_queue_item_complete(book.name)
                 return
@@ -2200,7 +2288,7 @@ async def info(request: Request = None) -> dict:
         "python": sys.version.split()[0],
         "time": now_str(),
         "timezone": server_timezone(),
-        "library_tools": True,
+        "library_tools": True, "progress_versions": True,
         "local_open": open_state["enabled"],
         "local_open_reason": open_state["reason"],
         "calibre": dict(_calibre_probe()),
@@ -2458,7 +2546,7 @@ async def delete_book(name: str) -> dict:
     else:
         separate_legacy_files(book, owner=book)
     checkpoint = bin_path_for(book)
-    sides = [checkpoint, terms_path_for(book), checkpoint.with_name(checkpoint.name + ".bak")]
+    sides = [checkpoint, resume_state.settings_path(book), terms_path_for(book), checkpoint.with_name(checkpoint.name + ".bak")]
     files = [p for p in sides if p.is_file()]
     for row in await outputs():
         if row["book"] == name and row["format"] in TRANSLATION_OUTPUT_EXT:
@@ -3303,6 +3391,7 @@ class StartPayload(BaseModel):
     only_filelist: Optional[str] = ""
     exclude_filelist: Optional[str] = ""
     resume: Optional[bool] = None
+    progress_revision: Optional[str] = None
 
 
 @app.post("/api/task/start")
@@ -4715,6 +4804,11 @@ def resume_auto_merge(payload: AutoMergeResumePayload, background: BackgroundTas
 
 # ---------------- 版本快照 ----------------
 
+@app.get("/api/books/progress")
+def book_progress(name: str) -> dict:
+    return _progress(_source_book(name))
+
+
 @app.get("/api/versions")
 async def versions(book: str = "") -> dict:
     rows = [r for r in load_versions_index() if not r.get("trash_id")]
@@ -4752,6 +4846,7 @@ async def version_download(version_id: str) -> FileResponse:
 
 class SnapshotRequest(BaseModel):
     book: str
+    progress: bool = False
     label: str = Field(default="", max_length=80)
 
 
@@ -4759,6 +4854,8 @@ class SnapshotRequest(BaseModel):
 async def create_version(payload: SnapshotRequest) -> dict:
     book = _source_book(payload.book)
     _require_idle(book)
+    if payload.progress:
+        return snapshot_progress(book, _progress(book), payload.label)
     entry = snapshot_version(book, None, "manual", payload.label)
     if not entry:
         raise HTTPException(404, "还没有正式译本 / No full translation")
@@ -4776,6 +4873,19 @@ async def restore_version(version_id: str, payload: SnapshotRequest) -> dict:
     out = book.with_name(f"{book.stem}_bilingual{book.suffix.lower()}")
     if out.is_symlink() or src.stat().st_size != entry.get("size") or not src.stat().st_size:
         raise HTTPException(409, "版本文件异常 / Invalid snapshot")
+    if entry.get("status") == "progress":
+        state = _progress(book)
+
+        def save_current():
+            if not state["completed"] and (state["count"] or state["corrupted"] or state["has_temp"]):
+                return snapshot_progress(book, state)
+            return None
+
+        try:
+            backup = resume_state.restore(src, entry, book, _temp_output(book), save_current)
+        except OSError as exc:
+            raise HTTPException(409, "无法恢复进度，请检查磁盘空间 / Cannot restore progress") from exc
+        return {"ok": True, "backup": backup}
     # Stage first: saving the rollback copy may retire the oldest snapshot.
     with tempfile.TemporaryDirectory(dir=BOOKS_DIR, prefix=".restore-") as work:
         staged = Path(work) / out.name
@@ -4919,7 +5029,7 @@ async def clear_cache(name: Optional[str] = None, all: Optional[int] = None) -> 
     if any(_task_targets(p) for p in targets):
         raise HTTPException(409, "该书正在翻译中，请先停止任务再清理缓存")
     for p in targets:
-        for f in (bin_path_for(p), terms_path_for(p), _temp_output(p)):
+        for f in (bin_path_for(p), resume_state.settings_path(p), terms_path_for(p), _temp_output(p)):
             if f.is_file():
                 try:
                     f.unlink()

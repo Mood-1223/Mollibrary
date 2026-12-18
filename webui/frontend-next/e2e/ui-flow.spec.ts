@@ -1144,3 +1144,28 @@ test('indexes books, exports Japanese ruby, rolls back a translation and restore
   await expect(page.getByText('Trash is empty')).toBeVisible()
   expect(existsSync(source)).toBe(false)
 })
+
+test('saves and restores unfinished progress independently of the final translation', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('mollibrary.ui.v1', JSON.stringify({ theme: 'light', locale: 'en', effect: 'off' }))
+  })
+  const book = 'Progress sample.txt'
+  const cp = join(testRoot, 'books', '.' + book + '.progress.bin')
+  writeFileSync(join(testRoot, 'books', book), 'One\nTwo\nThree')
+  writeFileSync(cp, 'Uno\nDos')
+  const button = (name: string) => page.getByRole('button', { name, exact: true })
+  const confirm = (name: string) => page.getByRole('dialog').getByRole('button', { name, exact: true }).click()
+  await page.goto('/next/books/' + encodeURIComponent(book))
+  await button('Save progress').click()
+  await page.getByPlaceholder('Version note (optional)').fill('Halfway')
+  await confirm('Save progress')
+  await expect(page.getByText('Halfway', { exact: true })).toBeVisible()
+  writeFileSync(cp, 'Un')
+  await button('Restore progress').click()
+  await confirm('Restore progress')
+  await expect(page.getByText(/Progress restored/)).toBeVisible()
+  await expect(button('Restore progress')).toHaveCount(2)
+  expect(readFileSync(cp, 'utf8')).toBe('Uno\nDos')
+  const clean = await page.request.delete('/api/cache', { params: { name: book } })
+  expect(clean.ok()).toBeTruthy()
+})

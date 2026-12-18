@@ -4,6 +4,7 @@ import type {
   CacheInventory,
   BookMeta,
   BookGlossary,
+  ResumeState,
   GlossaryTerm,
   BookRow,
   TrashRow,
@@ -70,7 +71,9 @@ export const api = {
   purgeBook: (id: string) => del<{ ok: boolean }>(`/api/books/trash/${encodeURIComponent(id)}`),
   japanese: (name: string, edition: string, chapter: number) =>
     get<JapanesePage>('/api/books/japanese', { name, edition, chapter }),
-  saveVersion: (book: string, label: string) => post<VersionRow>('/api/versions', { book, label }),
+  progress: (name: string) => get<ResumeState>('/api/books/progress', { name }),
+  saveVersion: (book: string, label: string, progress = false) =>
+    post<VersionRow>('/api/versions', { book, label, progress }),
   restoreVersion: (book: string, id: string) =>
     post<{ ok: boolean; backup: VersionRow | null }>(`/api/versions/${encodeURIComponent(id)}/restore`, { book }),
   uploadBook: (file: File, onProgress: (pct: number) => void, options?: { sourceOnly: boolean }) =>

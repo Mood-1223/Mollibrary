@@ -86,6 +86,15 @@ In **Translation**, select the local model and target language. For EPUBs, you c
 
 Starting with **Use this book’s glossary** checked and no saved glossary runs a slower batch scan with the selected model. Use **Generate locally** first to review suggestions before translation.
 
+### Resume a translation or restart it
+
+Open the **original source** in Translation. Check the saved paragraph count, language, segmentation and chapters before selecting **Continue translation**. For example, a saved 160-character setting takes precedence over a new global default of 640.
+
+- **Continue.** The workspace restores available settings. Use **Restore settings** to undo incompatible segmentation, language, strategy or chapter changes. Select the original model and provider yourself. The workspace does not change endpoints or restore credentials. Check older checkpoints manually when settings are missing. A partial translated file alone cannot resume a task.
+- **Restart.** Choose **Start from the beginning** and confirm **Back up and restart**. The existing full translation and unfinished work are backed up separately. A backup failure cancels the restart. The full translation is replaced only after a new one is ready. Use a quick trial to compare settings without changing progress.
+- **Recover.** In **Version history**, choose **Restore progress**, then return to Translation. Current unfinished work is backed up first. The source, full translation and current glossary stay unchanged. Use **Save progress** to add a named checkpoint. Each book keeps the latest 20 progress snapshots and 20 full translations separately. Progress ZIPs may contain source text, translations and custom prompts. Keep them private.
+- **Move the library.** Copy the source together with its hidden checkpoint, settings (e.g. `.A.epub.resume.json`), glossary and any partial translation. Also copy `webui/runs/versions/` for version history. Restoring progress checks that the source still matches.
+
 ### Library index, versions and trash
 
 Search by title, author, filename or language. The library shows 20 books per page and caches EPUB metadata and cover availability locally. Changes are picked up on refresh. **Rebuild index** rereads metadata for the entire library. The **Japanese** filter uses EPUB language tags.
