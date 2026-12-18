@@ -3,6 +3,8 @@ import type {
   AppConfig,
   CacheInventory,
   BookMeta,
+  BookGlossary,
+  GlossaryTerm,
   BookRow,
   TrashRow,
   JapanesePage,
@@ -76,6 +78,11 @@ export const api = {
       options?.sourceOnly ? '/api/books/upload?source_only=true' : '/api/books/upload', file, onProgress,
     ),
   deleteBook: (name: string) => post<DeleteBookResult>(withQuery('/api/books/trash', { name })),
+  glossary: (name: string) => get<BookGlossary>('/api/books/terms', { name }),
+  suggestTerms: (name: string, language: string, only_filelist: string, translate_tags: string) =>
+    post<{ terms: GlossaryTerm[]; sample_chars: number }>('/api/books/terms/suggest', { name, language, only_filelist, translate_tags }),
+  saveTerms: (name: string, language: string, revision: string, terms: GlossaryTerm[]) =>
+    put<{ ok: boolean; count: number; revision: string }>('/api/books/terms', { name, language, revision, terms }),
   bookMeta: (name: string) => get<BookMeta>('/api/books/toc', { name }),
 
   taskStatus: () => get<TaskStatus>('/api/task/status'),

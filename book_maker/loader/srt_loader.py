@@ -78,8 +78,9 @@ class SRTBookLoader(BaseBookLoader):
     def _make_new_book(self, book):
         pass
 
-    def _parse_srt(self, srt_text):
-        blocks = re.split("\n\s*\n", srt_text)
+    @staticmethod
+    def _parse_srt(srt_text):
+        blocks = re.split(r"\n\s*\n", srt_text)
 
         final_blocks = []
         new_block = {}

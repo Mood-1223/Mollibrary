@@ -76,6 +76,16 @@ Translation options include a glossary, segmentation for long paragraphs, and so
 
 If an older library already contains multiple matching sources, shared legacy files are left unused. Deleting one source or importing another matching book moves those files to a hidden `.legacy-recovery-*` folder in the library for manual review. A failed export preserves the previous successful file.
 
+### Use a book glossary with a local model
+
+In **Translation**, select the local model and target language. For EPUBs, you can also select chapters. **Generate locally** samples up to 1,600 characters from the first 1,500 paragraphs in the selected range. It makes one request to the local model for up to 12 suggestions. If the model is offline, the request fails without contacting a cloud provider.
+
+1. Check names, edit translations, and remove common words. Use **Review and edit** to add terms by hand. Cancel discards the draft.
+2. Select **Save and enable**, then try a passage containing the names. Each translation request includes up to 12 matching pairs. The first match message in the log confirms that the terms were sent. Check the output to see whether the model used them.
+3. For long books, select another chapter and generate again. Existing translations are kept. Each book has one glossary. Switching the target language disables an incompatible glossary.
+
+Starting with **Use this book’s glossary** checked and no saved glossary runs a slower batch scan with the selected model. Use **Generate locally** first to review suggestions before translation.
+
 ### Library index, versions and trash
 
 Search by title, author, filename or language. The library shows 20 books per page and caches EPUB metadata and cover availability locally. Changes are picked up on refresh. **Rebuild index** rereads metadata for the entire library. The **Japanese** filter uses EPUB language tags.

@@ -550,6 +550,29 @@ def _parse_xhtml(content):
     return bs(content, "html.parser")
 
 
+def iter_glossary_texts(book, tags="p", only_filelist="", exclude_filelist=""):
+    """Use the same chapter selection for interactive drafts and the CLI prescan."""
+    included = set(filter(None, (only_filelist or "").split(",")))
+    excluded = set((exclude_filelist or "").split(","))
+    tag_names = [tag.strip() for tag in tags.split(",") if tag.strip()]
+    for item in book.get_items_of_type(ITEM_DOCUMENT):
+        if isinstance(item, epub.EpubNav):
+            continue
+        if included and item.file_name not in included:
+            continue
+        if not included and item.file_name in excluded:
+            continue
+        soup = _parse_xhtml(item.content)
+        for p in soup.find_all(tag_names):
+            if p.find(tag_names):
+                continue
+            for annotation in p.find_all(["rt", "rp"]):
+                annotation.decompose()
+            text = p.get_text().strip()
+            if text and not EPUBBookLoader._is_special_text(text):
+                yield text
+
+
 class EPUBBookLoader(BaseBookLoader):
     def __init__(
         self,
@@ -1483,29 +1506,9 @@ class EPUBBookLoader(BaseBookLoader):
         return filtered_list
 
     def _iter_glossary_paragraph_texts(self):
-        """Yield paragraph texts for the glossary prescan.
-
-        Mirrors the filtering used on the translation path (process_item):
-        only_filelist / exclude_filelist item filtering, nested-tag
-        filtering and special-text skipping, so the glossary is built from
-        the same corpus that will actually be translated.
-        """
-        trans_taglist = self.translate_tags.split(",")
-        for item in self.origin_book.get_items_of_type(ITEM_DOCUMENT):
-            if self.only_filelist and (
-                item.file_name not in self.only_filelist.split(",")
-            ):
-                continue
-            if not self.only_filelist and (
-                item.file_name in self.exclude_filelist.split(",")
-            ):
-                continue
-            soup = _parse_xhtml(item.content)
-            p_list = self.filter_nest_list(soup.findAll(trans_taglist), trans_taglist)
-            for p in p_list:
-                if not p.text or self._is_special_text(p.text):
-                    continue
-                yield p.get_text(strip=True)
+        return iter_glossary_texts(
+            self.origin_book, self.translate_tags, self.only_filelist, self.exclude_filelist
+        )
 
     def _ensure_bilingual_styling(self, book, soup, item):
         """Attach the bilingual stylesheet to ``book`` and link it from this

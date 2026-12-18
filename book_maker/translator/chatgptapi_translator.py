@@ -113,6 +113,8 @@ class ChatGPTAPI(Base):
         self.max_consecutive_failures = 50
         self.total_translated = 0
         self.total_failures = 0
+        self._glossary_matched = False
+        self._glossary_sent = False
         self.quality_flagged = 0
         self.quality_repairs = 0
         self.translation_profile = translation_profile or "standard"
@@ -197,6 +199,7 @@ class ChatGPTAPI(Base):
     def create_messages(self, text, intermediate_messages=None):
         sys_content = self.system_content or self.prompt_sys_msg.format(crlf="\n")
         glossary_block = self.build_glossary_block(text)
+        self._glossary_matched = bool(glossary_block)
         # inst_trans 分层约束模式：若用户未填含 {text} 的完整模板，使用分层结构；
         # 若用户填了不含 {text} 的纯文字（如文风说明），自动并入【注意】。
         if self.translation_profile == "inst_trans" and not (
@@ -277,6 +280,9 @@ class ChatGPTAPI(Base):
         completion = self.openai_client.chat.completions.create(
             **request,
         )
+        if self._glossary_matched and not self._glossary_sent:
+            self._glossary_sent = True
+            print("[术语] 首次命中，匹配的术语对照已随原文发送给翻译模型")
         return completion
 
     def _repair_translation(self, source, draft, issues, literary=False):
@@ -432,10 +438,16 @@ class ChatGPTAPI(Base):
         """
         self.rotate_key()
         self.rotate_model()
+        options = {}
+        if self.api_base_is_loopback:
+            options["max_tokens"] = 512
+            if temperature is None:
+                temperature = 0
         completion = self.openai_client.chat.completions.create(
             model=self.model,
             messages=messages,
             temperature=self.temperature if temperature is None else temperature,
+            **options,
         )
         content = completion.choices[0].message.content
         return content.strip() if content else ""

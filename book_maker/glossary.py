@@ -23,6 +23,7 @@ import json
 import os
 import re
 from datetime import datetime
+from itertools import islice
 from pathlib import Path
 
 from book_maker.book_paths import glossary_path_for
@@ -33,7 +34,9 @@ MAX_TERMS_PER_REQUEST = 12  # injection cap per translation request
 GLOSSARY_BLOCK_MAX_CHARS = 1000
 BATCH_PARAGRAPHS = 60  # paragraphs per extraction call
 BATCH_CHARS = 8000  # char cap per batch (split early when exceeded)
-MAX_SCAN_PARAGRAPHS = 1500  # prescan cost cap (~25 API calls worst case)
+MAX_SCAN_PARAGRAPHS = 1500
+LOCAL_BATCH_CHARS = 1600  # leave room for instructions and output in a 4k context
+LOCAL_BATCH_TERMS = 12
 MAX_TERMS_PER_BATCH = 25  # ask the model for at most this many per batch
 
 EXTRACT_SYSTEM_MSG = (
@@ -73,8 +76,9 @@ def _normalize_term(item):
     """Validate one raw term dict; return a normalized dict or None."""
     if not isinstance(item, dict):
         return None
-    src = str(item.get("src") or "").strip()
-    dst = str(item.get("dst") or "").strip()
+    if not isinstance(item.get("src"), str) or not isinstance(item.get("dst"), str):
+        return None
+    src, dst = item["src"].strip(), item["dst"].strip()
     if not src or not dst:
         return None
     term = {"src": src, "dst": dst}
@@ -89,7 +93,7 @@ def _normalize_term(item):
     return term
 
 
-def load_terms(path):
+def load_terms(path, *, language=None):
     """Load terms from ``path``.
 
     Never raises: a missing or corrupt file prints a ``[术语]`` warning and
@@ -114,6 +118,16 @@ def load_terms(path):
             f"[术语] 警告：术语文件版本未知（version={data.get('version')!r}），"
             f"已忽略：{path}"
         )
+        return []
+
+    return terms_from_data(data, path, language=language)
+
+
+def terms_from_data(data, path, *, language=None):
+    """Clean a decoded glossary without reopening it for the library index."""
+    stored = str(data.get("language") or "").strip().casefold()
+    if language and stored and stored != str(language).strip().casefold():
+        print(f"[术语] 术语库目标语言为 {stored}，与当前目标不同，未载入或改写")
         return []
 
     raw_terms = data.get("terms")
@@ -264,7 +278,9 @@ def term_appears(src, text):
     if not src or not text:
         return False
     if src.isascii():
-        pattern = r"(?<!\w)" + re.escape(src) + r"(?!\w)"
+        # An English name can touch a Japanese particle or Chinese verb.
+        word = r"[^\W\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]"
+        pattern = rf"(?<!{word})" + re.escape(src) + rf"(?!{word})"
         return re.search(pattern, text, re.IGNORECASE) is not None
     return src.lower() in text.lower()
 
@@ -288,19 +304,15 @@ def format_glossary_block(terms):
 
     Returns ``""`` for an empty selection.
     """
-    parts = [
-        f"{t['src']}→{t['dst']}"
-        for t in terms or []
-        if t.get("src") and t.get("dst")
-    ]
-    if not parts:
-        return ""
-    block = (
-        "Terminology — use these EXACT translations for these terms: "
-        + "; ".join(parts)
-    )
-    if len(block) > GLOSSARY_BLOCK_MAX_CHARS:
-        block = block[:GLOSSARY_BLOCK_MAX_CHARS]
+    prefix = "Terminology — use these EXACT translations for these terms: "
+    block = ""
+    for term in terms or []:
+        if not term.get("src") or not term.get("dst"):
+            continue
+        pair = f"{term['src']}→{term['dst']}"
+        entry = ("; " if block else prefix) + pair
+        if len(block) + len(entry) <= GLOSSARY_BLOCK_MAX_CHARS:
+            block += entry
     return block
 
 
@@ -331,13 +343,74 @@ def _is_explicit_empty_array(raw):
     return compact.strip().replace(" ", "").replace("\n", "").replace("\r", "") == "[]"
 
 
+def sample_passages(paragraphs, limit=LOCAL_BATCH_CHARS):
+    """One bounded, evenly spaced sample for interactive review."""
+    lines = []
+    for raw in islice(paragraphs, MAX_SCAN_PARAGRAPHS):
+        line = str(raw).strip()
+        if line and not line.isdigit():
+            lines.append(line[:limit])
+    if not lines:
+        return ""
+    if sum(map(len, lines)) + len(lines) - 1 <= limit:
+        return "\n".join(lines)
+    # Sample whole passages where possible, keeping the opening and ending.
+    count = min(len(lines), 10)
+    indices = [i * (len(lines) - 1) // max(1, count - 1) for i in range(count)]
+    selected = []
+    remaining = limit - count + 1
+    for i, index in enumerate(indices):
+        text = lines[index][:remaining // (count - i)]
+        selected.append(text)
+        remaining -= len(text)
+    return "\n".join(selected)
+
+
+def local_extraction_messages(text, language):
+    prompt = (
+        f"Extract proper nouns and recurring special terms for literary translation into {language}. "
+        "Only include characters, places, organizations, works and named objects. "
+        "Exclude common words. Copy each full source term exactly, and translate it into "
+        f"{language}. Return up to {LOCAL_BATCH_TERMS} entries as a compact JSON array "
+        '[{"src":"original","dst":"translation"}]. If none, return [].'
+        f"\n\nText:\n{text}"
+    )
+    return [{"role": "system", "content": EXTRACT_SYSTEM_MSG},
+            {"role": "user", "content": prompt}]
+
+
+def verified_terms(raw, text, language):
+    """Filter hallucinations and normalize generated translations, never source spelling."""
+    from book_maker.simplified_chinese import is_simplified_chinese_target, to_simplified
+
+    parsed = parse_terms_json(raw)
+    if not parsed and not _is_explicit_empty_array(raw):
+        raise ValueError("invalid glossary response")
+    result = []
+    for term in parsed:
+        src, dst = term["src"], term["dst"]
+        if (len(src) > 200 or len(dst) > 200 or "\n" in src or "\n" in dst
+                or src not in text or not term_appears(src, text)):
+            continue
+        if is_simplified_chinese_target(language):
+            dst = to_simplified(dst)
+        result.append({"src": src, "dst": dst, "count": text.count(src)})
+    return result[:LOCAL_BATCH_TERMS]
+
+
 def extract_terms_from_batch(translate_model, batch_text, language, existing_srcs=None):
     """Ask the model for the proper nouns in one batch of paragraphs.
 
-    On an unparseable answer one strict re-ask is made; a second failure
+    Local endpoints get a shorter prompt and a single attempt.
+    For other endpoints one strict re-ask is made. A second failure
     yields ``[]`` (the caller then skips the batch). API errors propagate
     to the caller, which catches them per batch.
     """
+    if getattr(translate_model, "api_base_is_loopback", False):
+        raw = _complete(translate_model, local_extraction_messages(batch_text, language))
+        verified = verified_terms(raw, batch_text, language)
+        return [term for term in verified if not existing_srcs or term["src"].lower() not in existing_srcs]
+
     user_prompt = EXTRACT_USER_PROMPT.format(
         language=language or "the target language",
         max_items=MAX_TERMS_PER_BATCH,
@@ -367,24 +440,20 @@ def extract_terms_from_batch(translate_model, batch_text, language, existing_src
     return terms[:MAX_TERMS_PER_BATCH]
 
 
-def _chunk_paragraphs(paragraphs):
-    """Split paragraphs into batches of <= BATCH_PARAGRAPHS / BATCH_CHARS."""
-    batches = []
-    current = []
-    current_chars = 0
+def _chunk_paragraphs(paragraphs, max_chars=BATCH_CHARS):
+    """Bound even a single very long paragraph, including joining newlines."""
+    batches, current, size = [], [], 0
     for raw in paragraphs:
         text = str(raw).strip()
         if not text or text.isdigit():
             continue
-        if current and (
-            len(current) >= BATCH_PARAGRAPHS
-            or current_chars + len(text) > BATCH_CHARS
-        ):
-            batches.append(current)
-            current = []
-            current_chars = 0
-        current.append(text)
-        current_chars += len(text)
+        for offset in range(0, len(text), max_chars):
+            piece = text[offset:offset + max_chars]
+            if current and (len(current) >= BATCH_PARAGRAPHS or size + 1 + len(piece) > max_chars):
+                batches.append(current)
+                current, size = [], 0
+            size += len(piece) + bool(current)
+            current.append(piece)
     if current:
         batches.append(current)
     return batches
@@ -400,47 +469,62 @@ def ensure_glossary(book_path, translate_model, paragraphs, *, refresh=False):
       to unglossed translation (returns ``[]``).
     """
     path = terms_path_for(book_path)
+    language = getattr(translate_model, "language", "") or ""
     if path.exists() and not refresh:
-        terms = load_terms(path)
-        print(f"[术语] 复用已有术语库：{len(terms)} 条（{path.name}）")
-        return terms
+        terms = load_terms(path, language=language)
+        if terms:
+            print(f"[术语] 复用已有术语库：{len(terms)} 条（{path.name}）")
+            return terms
+        # Only retry a known empty automatic extraction. Never overwrite
+        # manual, foreign-language, damaged or unfamiliar files on startup.
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            return []
+        if (not isinstance(saved, dict) or saved.get("version") != TERMS_VERSION
+                or saved.get("source") != "prescan" or saved.get("terms") != []
+                or saved.get("language") not in ("", language)):
+            return []
 
     book_path = Path(book_path)
-    language = getattr(translate_model, "language", "") or ""
     print("[术语] 开始预扫描，提取专有名词术语…")
 
-    def _limited():
-        count = 0
-        for p in paragraphs:
-            if count >= MAX_SCAN_PARAGRAPHS:
-                break
-            yield p
-            count += 1
-
-    batches = _chunk_paragraphs(_limited())
+    local = getattr(translate_model, "api_base_is_loopback", False)
+    batches = _chunk_paragraphs(islice(paragraphs, MAX_SCAN_PARAGRAPHS),
+                                LOCAL_BATCH_CHARS if local else BATCH_CHARS)
     total = len(batches)
     if total == 0:
         print("[术语] 没有可扫描的段落，跳过术语库生成")
         return []
 
     terms = []
-    existing_srcs = set()
+    failures = 0
     for i, batch in enumerate(batches, start=1):
         try:
             new = extract_terms_from_batch(
-                translate_model, "\n".join(batch), language, existing_srcs
+                translate_model, "\n".join(batch), language
             )
         except Exception as e:
-            print(f"[术语] 批次 {i}/{total} 提取失败，跳过：{e}")
+            failures += 1
+            print(f"[术语] 批次 {i}/{total} 提取失败，跳过：{type(e).__name__}")
+            if local and failures >= 2:
+                print("[术语] 本地模型连续两次提取失败，停止扫描，可在工作台手动校对")
+                break
             continue
+        failures = 0
+        if not new:
+            print(f"[术语] 批次 {i}/{total}：无新增术语")
+            continue
+        previous = len(terms)
         terms = merge_terms(terms, new, MAX_TERMS)
-        existing_srcs = {t["src"].strip().lower() for t in terms}
-        # save after EVERY batch: crash-safe, atomic
+        # Only publish useful results; an empty response is not a glossary.
         try:
             save_terms(path, book_path.name, language, terms, source="prescan")
         except Exception as e:
             print(f"[术语] 批次 {i}/{total} 保存失败：{e}")
-        print(f"[术语] 批次 {i}/{total}：+{len(new)} 条（累计 {len(terms)}）")
+        print(f"[术语] 批次 {i}/{total}：+{len(terms) - previous} 条（累计 {len(terms)}）")
+        if len(terms) >= MAX_TERMS:
+            break
 
     if not terms:
         print("[术语] 未提取到任何术语，将以无术语库方式继续翻译")

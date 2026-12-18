@@ -75,6 +75,20 @@ export interface JapanesePage {
   tokens: [string, string, 'kana' | 'loan' | 'existing' | ''][]
 }
 
+export interface GlossaryTerm {
+  src: string
+  dst: string
+  note?: string
+  count?: number
+}
+
+export interface BookGlossary {
+  terms: GlossaryTerm[]
+  revision?: string
+  language?: string
+  count: number
+}
+
 export interface BookRow {
   title?: string
   author?: string
@@ -91,7 +105,8 @@ export interface BookRow {
   bin_done: number | null
   bin_corrupted: boolean
   bin_error: string | null
-  terms_count: number
+  terms_count: number | null
+  terms_language?: string
 }
 
 export interface TocEntry {

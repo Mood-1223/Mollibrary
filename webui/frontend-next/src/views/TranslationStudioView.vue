@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Progress } from '@/components/ui/progress'
+import GlossaryEditor from '../components/GlossaryEditor.vue'
 import WorkspaceTabs from '../components/WorkspaceTabs.vue'
 import {
   api, downloadUrl,
@@ -63,7 +64,6 @@ const form = reactive({
   max_segment_chars: 320,
   segment_choice: '320' as SegmentChoice,
   order: 'original_first' as OrderChoice,
-  glossary: false,
   use_context: false,
   translate_tags: 'p',
   translation_style: '',
@@ -75,6 +75,12 @@ const form = reactive({
 })
 
 const selectedBook = computed(() => books.value.find((book) => book.name === form.book) ?? null)
+// Enabling reviewed terms for one book must not start a batch scan for the next.
+const glossaryChoices = reactive(new Map<string, boolean>())
+const glossaryEnabled = computed({
+  get: () => glossaryChoices.get(form.book) ?? !!config.value?.glossary,
+  set: (enabled: boolean) => { glossaryChoices.set(form.book, enabled) },
+})
 const bookOutputs = computed(() => outputs.value.filter((output) =>
   output.book === form.book && !output.temp))
 const isEpub = computed(() => selectedBook.value?.type.toLowerCase() === 'epub')
@@ -160,7 +166,6 @@ function applyConfig(value: AppConfig): void {
       : form.max_segment_chars > 0 ? 'custom' : 'off'
   form.order = value.single_translate ? 'single'
     : value.translation_first ? 'translation_first' : 'original_first'
-  form.glossary = !!value.glossary
   form.use_context = !!value.use_context
   form.translate_tags = value.translate_tags || 'p'
   form.prompt = value.prompt || ''
@@ -296,6 +301,13 @@ async function checkLocalHealth(): Promise<void> {
 // 任务从非完成态进入 completed 时刷新成品列表，让新产物立即可下载/试读。
 watch(() => task.status?.state, (state, prev) => {
   if (state === 'completed' && prev !== 'completed') void loadOutputs()
+  const book = selectedBook.value
+  if (book && glossaryEnabled.value && ['running', 'stopping'].includes(prev ?? '') && !running.value) {
+    void api.glossary(book.name).then(data => {
+      book.terms_count = data.count
+      book.terms_language = data.language
+    }).catch(() => undefined)
+  }
 })
 watch(() => form.book, (name) => {
   void loadMeta(name)
@@ -323,10 +335,20 @@ onUnmounted(() => { localModel.stopPolling() })
 onMounted(loadData)
 task.useStreamLifetime()
 
+const onlyFilelist = computed(() => isEpub.value
+  ? buildOnlyFilelist(selectedChapters.value, meta.value?.chapters.length ?? 0)
+  : '')
+const targetName = computed(() => languages.value.find(lang => lang.code === form.language)?.name ?? '')
+const glossaryMismatch = computed(() => !!selectedBook.value?.terms_count && !!selectedBook.value.terms_language
+  && !!targetName.value && selectedBook.value.terms_language !== targetName.value)
+
+function glossarySaved(count: number, language: string) {
+  if (!selectedBook.value) return
+  selectedBook.value.terms_count = count
+  selectedBook.value.terms_language = language
+}
+
 function buildPayload(): TaskStartPayload {
-  const onlyFilelist = isEpub.value
-    ? buildOnlyFilelist(selectedChapters.value, meta.value?.chapters.length ?? 0)
-    : ''
   return buildTranslatePayload({
     book: form.book,
     modelSource: form.model_source,
@@ -337,7 +359,7 @@ function buildPayload(): TaskStartPayload {
     segmentChars: form.max_segment_chars,
     singleSentence: isEpub.value && form.segment_choice === 'sentence',
     order: form.order,
-    glossary: form.glossary,
+    glossary: glossaryEnabled.value && !glossaryMismatch.value,
     useContext: form.use_context,
     translateTags: form.translate_tags,
     translationStyle: form.translation_style,
@@ -346,7 +368,7 @@ function buildPayload(): TaskStartPayload {
     trial: form.trial,
     trialNum: form.test_num,
     resume: form.resume === 'auto' ? null : form.resume === 'force',
-    onlyFilelist,
+    onlyFilelist: onlyFilelist.value,
   })
 }
 
@@ -585,11 +607,15 @@ async function revealOutputFolder(name: string): Promise<void> {
               </label>
             </div>
 
-            <div class="flex flex-wrap gap-x-6 gap-y-3 text-sm text-ink">
-              <label class="inline-flex items-center gap-2"><input v-model="form.glossary" type="checkbox" class="accent-pine" />{{ t('studio.glossary') }}</label>
-              <label class="inline-flex items-center gap-2"><input v-model="form.use_context" type="checkbox" class="accent-pine" />{{ t('studio.context') }}</label>
-            </div>
-            <p class="-mt-2 text-xs text-ink-soft">{{ t('studio.glossaryHint') }}</p>
+            <GlossaryEditor
+              v-if="selectedBook" :key="JSON.stringify([form.book, form.language])"
+              v-model="glossaryEnabled" :book="selectedBook" :language="form.language" :target-name="targetName"
+              :only-filelist="onlyFilelist" :translate-tags="form.translate_tags"
+              :local="form.model_source === 'local'" :ready="!startDisabled"
+              :mismatch="glossaryMismatch" :locked="running || busy || loading"
+              @saved="glossarySaved"
+            />
+            <label class="inline-flex items-center gap-2 text-sm text-ink"><input v-model="form.use_context" type="checkbox" class="accent-pine" />{{ t('studio.context') }}</label>
 
             <details class="rounded-md border border-line px-3 py-2">
               <summary class="cursor-pointer text-sm font-medium text-ink">{{ t('studio.advanced') }}</summary>
