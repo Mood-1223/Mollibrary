@@ -212,3 +212,68 @@ test('finished outputs appear in the studio and the layout link preselects the f
     ),
   )).toBe(true)
 })
+
+test('reviews a local glossary draft, keeps edits and enables matching terms for the next task', async ({ page }) => {
+  const name = 'Book One.epub'
+  const requests: StartBody[] = []
+  await page.addInitScript(() => {
+    localStorage.setItem('mollibrary.ui.v1', JSON.stringify({ theme: 'light', locale: 'en', effect: 'off' }))
+  })
+  await page.route('**/api/config', route => route.fulfill(mockJson({ model_source: 'local', language: 'zh-hans' })))
+  await page.route('**/api/local-model/health*', route => route.fulfill(mockJson({
+    available: true, healthy: true, model_name: 'test-model', models: ['test-model'],
+  })))
+  await page.route('**/api/books/terms/suggest', route => {
+    expect(route.request().postDataJSON()).toEqual({ name, language: 'zh-hans', only_filelist: '', translate_tags: 'p' })
+    return route.fulfill(mockJson({ sample_chars: 48, terms: [
+      { src: 'Moonlight Archive', dst: '月光档案馆', count: 2 }, { src: 'Orin', dst: '奥林', count: 1 },
+    ] }))
+  })
+  await page.route('**/api/task/start', route => {
+    requests.push(route.request().postDataJSON() as StartBody)
+    return route.fulfill(mockJson(idleStatus))
+  })
+  await page.goto('/next/translate?book=' + encodeURIComponent(name))
+  const dialog = page.getByRole('dialog')
+  const generate = page.getByRole('button', { name: 'Generate locally', exact: true })
+  await generate.click()
+  await expect(dialog.getByText(/Found 2 new/)).toBeVisible()
+  const getTerms = async () => (await page.request.get('/api/books/terms', { params: { name } })).json()
+  expect((await getTerms()).terms).toEqual([])
+  const search = dialog.getByRole('searchbox')
+  await search.fill('档案馆')
+  const translation = dialog.getByRole('textbox', { name: 'Translation', exact: true })
+  await translation.fill('月下文库')
+  await expect(translation).toHaveValue('月下文库')
+  await search.clear()
+  await dialog.getByRole('button', { name: 'Remove Orin' }).click()
+  try {
+    await dialog.getByRole('button', { name: 'Save and enable (1)' }).click()
+    await expect(dialog).toHaveCount(0)
+    expect((await getTerms()).terms).toEqual([{ src: 'Moonlight Archive', dst: '月下文库', count: 2 }])
+    const enabled = page.getByRole('checkbox', { name: /glossary/ })
+    await expect(enabled).toBeChecked()
+    await page.getByRole('combobox', { name: 'Target language', exact: true }).selectOption('ja')
+    await expect(enabled).toBeDisabled()
+    await expect(enabled).not.toBeChecked()
+    await page.getByRole('combobox', { name: 'Target language', exact: true }).selectOption('zh-hans')
+    await page.getByLabel('Source book').selectOption('Book Two.epub')
+    await expect(enabled).not.toBeChecked()
+    await page.getByLabel('Source book').selectOption(name)
+    await expect(enabled).toBeChecked()
+    await page.setViewportSize({ width: 390, height: 844 })
+    await generate.click()
+    await expect(dialog.getByText(/Found 1 new/)).toBeVisible()
+    await expect(dialog.getByRole('textbox', { name: 'Translation', exact: true }).last()).toHaveValue('月下文库')
+    expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true)
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+    await expect(dialog).toHaveCount(0)
+    expect((await getTerms()).count).toBe(1)
+    await page.getByRole('button', { name: 'Start translation' }).click()
+    await expect.poll(() => requests.length).toBe(1)
+    expect(requests[0]).toMatchObject({ book: name, glossary: true, glossary_refresh: false, model_source: 'local' })
+  } finally {
+    const cleanup = await page.request.delete('/api/books/terms', { params: { name } })
+    expect(cleanup.ok()).toBeTruthy()
+  }
+})

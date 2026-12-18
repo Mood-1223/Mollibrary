@@ -115,6 +115,10 @@ POST /api/versions/{id}/restore 恢复快照，JSON 字段 book。恢复前备�
 GET  /api/versions/{id}/download 下载译本快照
 POST /api/books/upload          上传书籍
 GET  /api/books/toc?name=       epub 目录 / 章节 / 段落统计
+GET  /api/books/terms?name=     读取术语、目标语言及修订号 revision
+POST /api/books/terms/suggest   本机模型抽样生成草稿，不保存。传入 name、language，可选 only_filelist 和 translate_tags
+PUT  /api/books/terms           保存 name、language、terms 和读取时的 revision。书或词表已变更时返回 409
+DELETE /api/books/terms?name=   删除本书术语库
 GET  /api/languages             支持的目标 / 源语言
 GET  /api/config · PUT          读写默认配置（config.json，密钥掩码返回；
                                 含 cloud 云端 profile / local 本地实时状态 / model_source 推理来源）

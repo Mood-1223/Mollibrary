@@ -117,7 +117,7 @@ from book_maker.partial_export import (  # noqa: E402
     build_partial_kindle_input,
     read_partial_selection,
 )
-from webui import library_storage  # noqa: E402
+from webui import library_storage, local_glossary  # noqa: E402
 from webui.routers.japanese import study_router  # noqa: E402
 from webui.routers.epub_cover import epub_cover_bytes  # noqa: E402
 from webui.routers.frontend_legacy import register_default_entry, register_frontend_legacy  # noqa: E402
@@ -166,7 +166,7 @@ def mask_secrets(text: str, *secrets: str) -> str:
 
 
 # 术语库（schema/读写逻辑在 book_maker.glossary，此处直接复用，不重复实现）
-from book_maker.glossary import load_terms, save_terms, terms_path_for  # noqa: E402
+from book_maker.glossary import TERMS_VERSION, save_terms, terms_from_data, terms_path_for  # noqa: E402
 
 # 文档处理子系统（PDF → OCR → 人工校正 → EPUB/AZW3）：与上面的翻译侧完全独立。
 # 包 try/except 是为了「文档子系统依赖没装时，翻译侧照常起」；但异常必须打印出来，
@@ -273,12 +273,14 @@ def read_bin_count(book: Path) -> Optional[int]:
     return info["count"] if info["status"] == "ok" else None
 
 
-def read_terms_count(book: Path) -> Optional[int]:
-    """该书术语条数；无术语文件时 None（损坏文件由 load_terms 容错为 0 条）。"""
-    tp = terms_path_for(book)
-    if not tp.exists():
-        return None
-    return len(load_terms(tp))
+def _terms_summary(book: Path) -> dict:
+    path = terms_path_for(book)
+    if not path.is_file() or path.is_symlink():
+        return {"terms_count": None, "terms_language": ""}
+    data = load_json(path, {})
+    if not isinstance(data, dict) or data.get("version") != TERMS_VERSION:
+        return {"terms_count": 0, "terms_language": ""}
+    return {"terms_count": len(terms_from_data(data, path)), "terms_language": data.get("language") or ""}
 
 
 def count_epub_paragraphs(book: Path, tags: str = "p") -> int:
@@ -2298,7 +2300,7 @@ def book_row(p: Path, indexed: dict | None = None) -> dict:
         "bin_done": bin_done,
         "bin_corrupted": bin_info["status"] == "corrupted",
         "bin_error": bin_info["error"],
-        "terms_count": read_terms_count(p),
+        **_terms_summary(p),
     }
 
 
@@ -2586,45 +2588,71 @@ def book_cover(name: str) -> Response:
 
 # ---------------- 术语库 ----------------
 
+def _terms_revision(book: Path, path: Path) -> str:
+    """A draft must still refer to the same source and the same saved terms."""
+    stat = book.stat()
+    digest = hashlib.sha256(f"{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}".encode())
+    if path.is_file():
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def _book_terms_path(book: Path) -> Path:
+    path = terms_path_for(book)
+    if path.is_symlink():
+        raise HTTPException(400, "术语文件不能是符号链接 / Invalid glossary path")
+    return path
+
+
 @app.get("/api/books/terms")
 async def get_book_terms(name: str) -> dict:
-    """读取该书术语库；无术语文件时 exists=false、count=0、terms=[]。"""
-    p = safe_book_path(name)
-    if not p.exists():
-        raise HTTPException(404, "文件不存在")
-    tp = terms_path_for(p)
-    if not tp.exists():
-        return {"exists": False, "count": 0, "updated_at": None, "terms": []}
-    raw = load_json(tp, {})
-    rows = []
-    for t in load_terms(tp):
-        row = {"src": t.get("src", ""), "dst": t.get("dst", "")}
-        if t.get("note"):
-            row["note"] = t["note"]
-        rows.append(row)
+    book = _source_book(name)
+    path = _book_terms_path(book)
+    revision = _terms_revision(book, path)
+    if not path.exists():
+        return {"exists": False, "count": 0, "updated_at": None, "terms": [],
+                "language": "", "revision": revision}
+    raw = load_json(path, {})
+    if (not isinstance(raw, dict) or raw.get("version") != TERMS_VERSION
+            or not isinstance(raw.get("terms"), list)):
+        raise HTTPException(409, "术语库格式异常，未修改原文件 / Invalid glossary file")
+    rows = terms_from_data(raw, path)
     return {
-        "exists": True,
-        "count": len(rows),
-        "updated_at": raw.get("updated_at") if isinstance(raw, dict) else None,
-        "terms": rows,
+        "exists": True, "count": len(rows), "updated_at": raw.get("updated_at"),
+        "terms": rows, "language": raw.get("language") or "", "revision": revision,
     }
+
+
+@app.post("/api/books/terms/suggest")
+def suggest_book_terms(payload: local_glossary.DraftRequest) -> dict:
+    book = _source_book(payload.name)
+    _require_idle(book)
+    if payload.language not in LANGUAGES:
+        raise HTTPException(400, "未知的目标语言 / Unknown target language")
+    if TASK.state in ("running", "stopping") and TASK.active_model_source == "local":
+        raise HTTPException(409, "本地翻译进行中 / Local translation in progress")
+    local = resolve_model_profile("local")
+    return local_glossary.suggest(book, payload, LANGUAGES[payload.language], local)
 
 
 @app.put("/api/books/terms")
 async def put_book_terms(body: dict) -> dict:
-    """整体替换该书术语库（校验：src/dst 非空且 ≤200 字符，总数 ≤2000）。"""
+    """整体替换该书术语库。旧客户端未传语言或修订号时仍可编辑。"""
     name = str(body.get("name") or "").strip()
     if not name:
         raise HTTPException(400, "缺少书籍名 name")
-    p = safe_book_path(name)
-    if not p.exists():
-        raise HTTPException(404, "文件不存在")
+    p = _source_book(name)
+    _require_idle(p)
+    tp = _book_terms_path(p)
+    if "revision" in body and body["revision"] != _terms_revision(p, tp):
+        raise HTTPException(409, "书籍或术语已更新，请重新打开校对 / Book or glossary changed. Reopen to review.")
     terms = body.get("terms")
     if not isinstance(terms, list):
         raise HTTPException(400, "terms 必须是数组")
     if len(terms) > 2000:
         raise HTTPException(400, "术语条数不能超过 2000")
     cleaned = []
+    seen = set()
     for i, t in enumerate(terms):
         if not isinstance(t, dict):
             raise HTTPException(400, f"第 {i + 1} 条术语格式无效（应为含 src/dst 的对象）")
@@ -2634,24 +2662,37 @@ async def put_book_terms(body: dict) -> dict:
             raise HTTPException(400, f"第 {i + 1} 条术语的原文或译文为空")
         if len(src) > 200 or len(dst) > 200:
             raise HTTPException(400, f"第 {i + 1} 条术语的原文或译文超过 200 字符")
+        if src.lower() in seen:
+            raise HTTPException(400, f"第 {i + 1} 条原词重复 / Duplicate source term")
+        seen.add(src.lower())
         row = {"src": src, "dst": dst}
         note = str(t.get("note") or "").strip()
         if note:
             row["note"] = note
+        if isinstance(t.get("count"), int) and t["count"] > 0:
+            row["count"] = t["count"]
         cleaned.append(row)
-    tp = terms_path_for(p)
-    source = "prescan+manual" if tp.exists() else "manual"
-    # 目标语言沿用 config.json 里的设置（存的是语言代码，映射为可读语言名）
-    lang_code = str(load_json(CONFIG_PATH, {}).get("language") or "zh-hans")
-    save_terms(tp, p.name, LANGUAGES.get(lang_code, lang_code), cleaned, source)
-    return {"ok": True, "count": len(cleaned)}
+    old = load_json(tp, {}) if tp.exists() else {}
+    stored = old.get("language") if isinstance(old, dict) else None
+    if "language" in body:
+        code = str(body["language"])
+        if code not in LANGUAGES:
+            raise HTTPException(400, "未知的目标语言 / Unknown target language")
+        language = LANGUAGES[code]
+        if stored and stored != language and old.get("terms"):
+            raise HTTPException(409, "已有其他目标语言的术语库，未覆盖 / Glossary target language differs")
+    else:
+        code = str(load_json(CONFIG_PATH, {}).get("language") or "zh-hans")
+        language = stored or LANGUAGES.get(code, code)
+    save_terms(tp, p.name, language, cleaned, "prescan+manual" if tp.exists() else "manual")
+    return {"ok": True, "count": len(cleaned), "revision": _terms_revision(p, tp)}
 
 
 @app.delete("/api/books/terms")
 async def delete_book_terms(name: str) -> dict:
-    """删除该书术语库（不存在也算成功）。"""
-    p = safe_book_path(name)
-    tp = terms_path_for(p)
+    book = _source_book(name)
+    _require_idle(book)
+    tp = _book_terms_path(book)
     if tp.exists():
         tp.unlink()
     return {"ok": True}
