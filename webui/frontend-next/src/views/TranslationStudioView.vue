@@ -7,10 +7,11 @@ import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Progress } from '@/components/ui/progress'
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import GlossaryEditor from '../components/GlossaryEditor.vue'
 import WorkspaceTabs from '../components/WorkspaceTabs.vue'
 import {
-  api, downloadUrl,
+  api, downloadUrl, type ResumeState,
   type AppConfig, type BookMeta, type BookRow, type CloudProfile, type LanguageRow,
   type LocalModelHealth, type OutputRow, type TaskStartPayload,
 } from '../api'
@@ -53,6 +54,12 @@ const selectedChapters = ref<string[]>([])
 const outputs = ref<OutputRow[]>([])
 const outputsError = ref<string | null>(null)
 let metaRequest = 0
+const progress = ref<ResumeState | null>(null)
+const progressSupported = ref(false)
+const progressLoading = ref(false)
+const progressError = ref('')
+const confirmRestart = ref(false)
+let progressRequest = 0
 
 const form = reactive({
   book: '',
@@ -126,7 +133,8 @@ const localModelMismatch = computed(() =>
   && !!activeLocalModelKey.value
   && selectedLocalModelKey.value !== activeLocalModelKey.value)
 const startDisabled = computed(() =>
-  loading.value || busy.value || running.value || !form.book
+  loading.value || busy.value || running.value || !form.book || progressLoading.value
+  || (!form.trial && (!!progressError.value || !!resumeProblem.value))
   || (form.model_source === 'cloud' && switchingCloudProfile.value)
   || (form.model_source === 'local' && (localHealthLoading.value || localSetupRunning.value
     || !localHealth.value?.available || !localHealth.value?.healthy || localModelMismatch.value)),
@@ -151,11 +159,11 @@ function setSegmentChoice(choice: SegmentChoice): void {
   }
 }
 
-function applyConfig(value: AppConfig): void {
-  form.model_source = value.model_source === 'local' ? 'local' : 'cloud'
+function applyConfig(value: Partial<AppConfig>): void {
   form.language = value.language || 'zh-hans'
   form.source_language = value.source_language || 'auto'
-  if (value.temperature != null) form.temperature = value.temperature
+  form.temperature = value.temperature ?? 1
+  form.translation_profile = 'standard'
   if (value.translation_profile && ['standard', 'inst_trans', 'hymt_fast', 'hymt_literary'].includes(value.translation_profile)) {
     form.translation_profile = value.translation_profile as ProfileChoice
   }
@@ -198,16 +206,17 @@ async function loadData(): Promise<void> {
   else if (!pageError.value) pageError.value = errorMessage(languageResult.reason)
   if (configResult.status === 'fulfilled') {
     config.value = configResult.value
+    form.model_source = configResult.value.model_source === 'local' ? 'local' : 'cloud'
     applyConfig(configResult.value)
   } else if (!pageError.value) pageError.value = errorMessage(configResult.reason)
 
+  progressSupported.value = infoResult.status === 'fulfilled' && !!infoResult.value?.progress_versions
   const routeBook = typeof route.query.book === 'string' ? route.query.book : ''
   form.book = books.value.some((book) => book.name === routeBook)
     ? routeBook
     : books.value.some((book) => book.name === form.book) ? form.book : (books.value[0]?.name ?? '')
   loading.value = false
   void loadCloudProfiles()
-  if (form.book) await loadMeta(form.book)
   if (form.model_source === 'local') await Promise.all([checkLocalHealth(), loadLocalCatalog(), refreshLocalSetupStatus()])
 }
 
@@ -289,6 +298,63 @@ async function loadMeta(bookName: string): Promise<void> {
   }
 }
 
+function applyProgress() {
+  const saved = progress.value?.settings
+  if (!saved || !Object.keys(saved).length) return
+  // Never change the selected provider or endpoint while switching books.
+  applyConfig({ ...config.value, ...saved })
+  if (saved.glossary !== undefined) glossaryEnabled.value = saved.glossary
+  selectedChapters.value = saved.only_filelist?.split(',').filter(Boolean) ?? []
+}
+
+async function loadProgress() {
+  const id = ++progressRequest
+  const book = selectedBook.value
+  confirmRestart.value = false
+  progress.value = null
+  progressError.value = ''
+  progressLoading.value = false
+  form.resume = 'auto'
+  if (!book) return
+  if (!progressSupported.value) {
+    if (book.bin_done || book.has_temp || book.has_bilingual || book.bin_corrupted) progressError.value = t('resumePlan.upgrade')
+    return
+  }
+  progressLoading.value = true
+  try {
+    const data = await api.progress(book.name)
+    if (id !== progressRequest) return
+    progress.value = data
+    if (data.active) applyProgress()
+  } catch (err) {
+    if (id === progressRequest) progressError.value = errorMessage(err)
+  } finally {
+    if (id === progressRequest) progressLoading.value = false
+  }
+}
+
+const continuing = computed(() => !!progress.value?.active && form.resume !== 'fresh' && !form.trial)
+const resumeProblem = computed(() => {
+  const state = progress.value
+  if (!state || form.trial) return ''
+  if (state.changed) return t('resumePlan.changed')
+  if (form.resume === 'fresh') return ''
+  if (state.corrupted) return t('resumePlan.damaged')
+  if (!state.active) return ''
+  const s = state.settings
+  const name = form.model_source === 'local' ? localHealth.value?.model_name : config.value?.cloud?.model_name
+  if ((s.model_source && s.model_source !== form.model_source) || (s.model_name && name && s.model_name !== name)
+      || (s.local_model_key && activeLocalModelKey.value && s.local_model_key !== activeLocalModelKey.value))
+    return t('resumePlan.model', { model: s.local_model_key || s.model_name || s.model_source })
+  const current = buildPayload()
+  const changes = (['language', 'source_language', 'translation_profile', 'max_segment_chars',
+    'single_sentence', 'single_translate', 'translate_tags', 'only_filelist'] as const)
+    .filter(key => s[key] !== undefined && current[key] !== s[key])
+  return changes.length ? t('resumePlan.conflict', { fields: [...new Set(changes.map(key => t('resumePlan.' + key)))].join(' / ') }) : ''
+})
+const restartNeeded = computed(() => !form.trial && !continuing.value && progress.value
+  && !!(progress.value.has_output || progress.value.has_temp || progress.value.count || progress.value.corrupted))
+
 async function checkLocalHealth(): Promise<void> {
   localHealthError.value = null
   try {
@@ -302,6 +368,7 @@ async function checkLocalHealth(): Promise<void> {
 watch(() => task.status?.state, (state, prev) => {
   if (state === 'completed' && prev !== 'completed') void loadOutputs()
   const book = selectedBook.value
+  if (book && ['running', 'stopping'].includes(prev ?? '') && !running.value && !form.trial) void loadProgress()
   if (book && glossaryEnabled.value && ['running', 'stopping'].includes(prev ?? '') && !running.value) {
     void api.glossary(book.name).then(data => {
       book.terms_count = data.count
@@ -310,7 +377,9 @@ watch(() => task.status?.state, (state, prev) => {
   }
 })
 watch(() => form.book, (name) => {
+  if (progress.value?.active) applyConfig(config.value ?? {})
   void loadMeta(name)
+  void loadProgress()
   if (!isEpub.value && form.segment_choice === 'sentence') {
     form.segment_choice = [160, 320, 640].includes(form.max_segment_chars)
       ? String(form.max_segment_chars) as SegmentChoice
@@ -335,9 +404,12 @@ onUnmounted(() => { localModel.stopPolling() })
 onMounted(loadData)
 task.useStreamLifetime()
 
-const onlyFilelist = computed(() => isEpub.value
-  ? buildOnlyFilelist(selectedChapters.value, meta.value?.chapters.length ?? 0)
-  : '')
+const onlyFilelist = computed(() => {
+  if (!isEpub.value) return ''
+  const saved = progress.value?.settings.only_filelist
+  if (continuing.value && saved && selectedChapters.value.join(',') === saved) return saved
+  return buildOnlyFilelist(selectedChapters.value, meta.value?.chapters.length ?? 0)
+})
 const targetName = computed(() => languages.value.find(lang => lang.code === form.language)?.name ?? '')
 const glossaryMismatch = computed(() => !!selectedBook.value?.terms_count && !!selectedBook.value.terms_language
   && !!targetName.value && selectedBook.value.terms_language !== targetName.value)
@@ -349,7 +421,7 @@ function glossarySaved(count: number, language: string) {
 }
 
 function buildPayload(): TaskStartPayload {
-  return buildTranslatePayload({
+  const payload = buildTranslatePayload({
     book: form.book,
     modelSource: form.model_source,
     language: form.language,
@@ -370,10 +442,26 @@ function buildPayload(): TaskStartPayload {
     resume: form.resume === 'auto' ? null : form.resume === 'force',
     onlyFilelist: onlyFilelist.value,
   })
+  if (!form.trial && progress.value) {
+    payload.progress_revision = progress.value.revision
+    if (restartNeeded.value) payload.restart = true
+    if (continuing.value) {
+      const s = progress.value.settings
+      payload.exclude_filelist = s.exclude_filelist
+      payload.context_paragraph_limit = s.context_paragraph_limit
+      payload.accumulated_num = s.accumulated_num
+    }
+  }
+  return payload
 }
 
-async function startTask(): Promise<void> {
+async function startTask(confirmed = false): Promise<void> {
   if (!form.book || startDisabled.value) return
+  if (restartNeeded.value && !confirmed) {
+    confirmRestart.value = true
+    return
+  }
+  confirmRestart.value = false
   busy.value = true
   pageError.value = null
   task.clearLogs()
@@ -460,6 +548,28 @@ async function revealOutputFolder(name: string): Promise<void> {
             <p v-if="!books.length && !loading" class="text-sm text-ink-soft">
               {{ t('studio.noBooks') }} · <RouterLink to="/library" class="text-pine hover:underline">{{ t('studio.openLibrary') }}</RouterLink>
             </p>
+
+            <p v-if="progressLoading" class="text-sm text-ink-soft" role="status">{{ t('resumePlan.loading') }}</p>
+            <div v-else-if="progressError" role="alert" class="text-sm text-warn">
+              {{ progressError }} <Button v-if="progressSupported" size="xs" variant="outline" @click="loadProgress">{{ t('common.retry') }}</Button>
+            </div>
+            <div v-else-if="progress?.active" class="space-y-2 rounded-xl border border-pine/20 bg-accent-soft/60 p-3 text-sm">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <strong class="text-pine">{{ t('resumePlan.count', { n: progress.count }) }}</strong>
+                <div class="flex flex-wrap items-center gap-2">
+                  <RouterLink :to="{ name: 'book-detail', params: { name: form.book }, hash: '#versions' }" class="text-xs text-pine hover:underline">{{ t('detail.versionsTitle') }}</RouterLink>
+                  <Button v-if="Object.keys(progress.settings).length" variant="outline" size="xs" @click="applyProgress(); form.resume = 'auto'">{{ t('resumePlan.reset') }}</Button>
+                </div>
+              </div>
+              <div class="flex flex-wrap gap-x-3 gap-y-1 text-xs text-ink-soft">
+                <span v-if="progress.settings.max_segment_chars != null && isEpub">{{ progress.settings.single_sentence ? t('studio.segmentSentence') : progress.settings.max_segment_chars ? t('resumePlan.chars', { n: progress.settings.max_segment_chars }) : t('studio.segmentOff') }}</span>
+                <span v-if="progress.settings.language">{{ progress.settings.source_language || 'auto' }} → {{ progress.settings.language }}</span>
+                <span v-if="progress.settings.only_filelist">{{ t('resumePlan.chapters', { n: progress.settings.only_filelist.split(',').length }) }}</span>
+                <span v-if="progress.settings.model_name" class="break-all">{{ progress.settings.local_model_key || progress.settings.model_name }}</span>
+              </div>
+              <p v-if="resumeProblem" class="text-xs leading-relaxed text-warn">{{ resumeProblem }}</p>
+              <p v-else class="text-xs leading-relaxed">{{ t(form.trial ? 'resumePlan.trial' : form.resume === 'fresh' ? 'resumePlan.protect' : Object.keys(progress.settings).length ? 'resumePlan.applied' : 'resumePlan.legacy') }}</p>
+            </div>
 
             <fieldset class="space-y-2">
               <legend class="text-sm font-medium text-ink">{{ t('studio.modelSource') }}</legend>
@@ -648,9 +758,9 @@ async function revealOutputFolder(name: string): Promise<void> {
           <CardContent class="space-y-4">
             <label class="block space-y-1.5 text-sm font-medium text-ink">
               <span>{{ t('studio.resume') }}</span>
-              <select v-model="form.resume" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm">
+              <select v-model="form.resume" :disabled="form.trial || progressLoading" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm">
                 <option value="auto">{{ t('studio.resumeAuto') }}</option>
-                <option value="force">{{ t('studio.resumeForce') }}</option>
+                <option value="force" :disabled="!progress?.active">{{ t('studio.resumeForce') }}</option>
                 <option value="fresh">{{ t('studio.resumeFresh') }}</option>
               </select>
             </label>
@@ -682,14 +792,28 @@ async function revealOutputFolder(name: string): Promise<void> {
               <p>{{ t('studio.output') }}: {{ form.trial ? t('studio.previewOutput') : t('studio.fullOutput') }}</p>
             </div>
 
+            <p v-if="resumeProblem" role="alert" class="rounded-lg border border-warn/40 p-3 text-sm text-warn">{{ resumeProblem }}</p>
+            <p v-else-if="restartNeeded" class="text-xs text-ink-soft">{{ t('resumePlan.protect') }}</p>
             <div class="flex flex-wrap gap-2">
               <Button class="flex-1" :disabled="startDisabled" @click="void startTask()">
-                <Play class="size-4" />{{ busy ? t('studio.starting') : t('studio.start') }}
+                <Play class="size-4" />{{ t(busy ? 'studio.starting' : continuing ? 'resumePlan.resume' : restartNeeded ? 'resumePlan.restart' : 'studio.start') }}
               </Button>
               <Button variant="outline" :disabled="!running || busy" @click="void stopTask()">
                 <Square class="size-4" />{{ t('studio.stop') }}
               </Button>
             </div>
+            <Dialog v-model:open="confirmRestart">
+              <DialogContent>
+                <DialogHeader>
+                  <DialogTitle>{{ t('resumePlan.confirm', { book: form.book }) }}</DialogTitle>
+                  <DialogDescription>{{ t('resumePlan.protect') }} {{ t('resumePlan.safe') }}</DialogDescription>
+                </DialogHeader>
+                <DialogFooter>
+                  <Button variant="outline" @click="confirmRestart = false">{{ t('common.cancel') }}</Button>
+                  <Button :disabled="startDisabled" @click="void startTask(true)">{{ t('resumePlan.accept') }}</Button>
+                </DialogFooter>
+              </DialogContent>
+            </Dialog>
             <p v-if="running" role="status" class="text-xs text-ink-soft">{{ t('studio.startRunning') }}</p>
             <p v-else-if="form.model_source === 'cloud' && switchingCloudProfile" role="status" class="text-xs text-ink-soft">{{ t('studio.startSwitchingProfile') }}</p>
             <p v-else-if="form.model_source === 'local' && (localHealthLoading || localSetupRunning)" role="status" class="text-xs text-ink-soft">{{ t('studio.startWaitingModel') }}</p>

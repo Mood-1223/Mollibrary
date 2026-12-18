@@ -380,7 +380,9 @@ def test_version_snapshot_on_success_and_download(tmp_path, monkeypatch):
     (server.BOOKS_DIR / "book_bilingual.epub").write_bytes(b"final-output")
     task, _ = start_and_wait(monkeypatch, tmp_path)
     versions = asyncio.run(server.versions(book="book.epub"))["versions"]
-    assert len(versions) == 1
+    assert len(versions) == 2  # pre-existing output protected before replacing it
+    assert versions[1]["status"] == "manual"
+    assert server._version_path(versions[1]).read_bytes() == b"final-output"
     row = versions[0]
     assert row["run_id"] == task.run_id and row["status"] == "completed"
     assert row["format"] == "epub" and row["size"] == len(b"final-output")
@@ -638,3 +640,140 @@ def test_same_stem_output_ownership_is_stable(canonical_book, monkeypatch):
     response = asyncio.run(server.outputs_export(server.ExportPayload(
         name=canonical_book.name, format="pdf")))
     assert response.status_code == 409 and len(calls) == 1
+
+
+def test_progress_restart_restore_and_backup_before_restore(tmp_path, monkeypatch):
+    import pickle
+    import zipfile
+
+    book = server.BOOKS_DIR / "book.epub"
+    cp = server.bin_path_for(book)
+    original = pickle.dumps(["one", "two", "three"])
+    cp.write_bytes(original)
+    temp = server._temp_output(book)
+    temp.write_bytes(b"partial")
+    settings = {"max_segment_chars": 160, "single_sentence": True, "only_filelist": "c.xhtml",
+                "source_language": "en", "glossary": True, "prompt": "Use UK spelling.",
+                "api_key": KEY, "api_base": "https://private.example", "proxy": "secret"}
+    server.resume_state.remember(book, settings, True, server.resume_state.digest(book))
+    state = server.book_progress(book.name)
+    assert state["active"] and state["count"] == 3
+    assert "api_key" not in state["settings"] and "proxy" not in state["settings"]
+    with pytest.raises(HTTPException, match="max_segment_chars"):
+        start_and_wait(monkeypatch, tmp_path, resume=True)
+    assert cp.read_bytes() == original
+    task, cmd = start_and_wait(monkeypatch, tmp_path, resume=False, progress_revision=state["revision"])
+    assert "--resume" not in cmd and not temp.exists() and not cp.exists()
+    version, = server.load_versions_index()
+    assert version["status"] == "progress" and version["count"] == 3
+    with zipfile.ZipFile(server._version_path(version)) as z:
+        assert z.read("progress.bin") == original and z.read("partial.epub") == b"partial"
+        assert b"private.example" not in z.read("progress.json") and KEY.encode() not in z.read("progress.json")
+    final = server.BOOKS_DIR / "book_bilingual.epub"
+    final.write_bytes(b"new finished version")
+    cp.write_bytes(pickle.dumps(["replacement"]))
+    server.resume_state.remember(book, {}, True, server.resume_state.digest(book))
+    payload = server.SnapshotRequest(book=book.name)
+    restored = asyncio.run(server.restore_version(version["version_id"], payload))
+    assert restored["backup"]["count"] == 1
+    assert cp.read_bytes() == original and temp.read_bytes() == b"partial"
+    assert final.read_bytes() == b"new finished version"
+    again = server.book_progress(book.name)
+    assert again["active"] and again["settings"] == state["settings"]
+    _, cmd = start_and_wait(monkeypatch, tmp_path, **again["settings"])
+    assert "--resume" in cmd and "c.xhtml" in cmd
+
+
+def test_progress_failed_backup_and_stale_dialog_preserve_existing_files(tmp_path, monkeypatch):
+    book = server.BOOKS_DIR / "work.txt"
+    book.write_text("Alpha\nBeta")
+    cp = server.bin_path_for(book)
+    cp.write_text("甲")
+    revision = server.book_progress(book.name)["revision"]
+    cp.write_text("甲\n乙")
+    with pytest.raises(HTTPException, match="Progress changed"):
+        start_and_wait(monkeypatch, tmp_path, book=book.name, restart=True, progress_revision=revision)
+    def failed(*args, **kwargs):
+        raise OSError("no space")
+    monkeypatch.setattr(server, "save_versions_index", failed)
+    with pytest.raises(HTTPException, match="Backup failed"):
+        start_and_wait(monkeypatch, tmp_path, book=book.name, restart=True)
+    assert cp.read_text() == "甲\n乙" and not server.load_versions_index()
+
+
+def test_progress_source_and_archive_integrity_and_preview(tmp_path, monkeypatch):
+    book = server.BOOKS_DIR / "work.txt"
+    book.write_text("Alpha\nBeta")
+    cp = server.bin_path_for(book)
+    cp.write_text("甲")
+    start_and_wait(monkeypatch, tmp_path, book=book.name, test=True, restart=True)
+    assert cp.read_text() == "甲" and not server.load_versions_index()
+    req = server.SnapshotRequest(book=book.name, progress=True, label="initial")
+    entry = asyncio.run(server.create_version(req))
+    assert entry["label"] == "initial"
+    cp.write_text("second")
+    book.write_text("New edition")
+    with pytest.raises(HTTPException, match="Source has changed"):
+        asyncio.run(server.restore_version(entry["version_id"], req))
+    book.write_text("Alpha\nBeta")
+    path = server._version_path(entry)
+    path.write_bytes(b"x" * entry["size"])
+    with pytest.raises(HTTPException, match="Invalid progress archive"):
+        asyncio.run(server.restore_version(entry["version_id"], req))
+    assert cp.read_text() == "second" and len(server.load_versions_index()) == 1
+
+
+def test_strict_webui_resume_wont_restart_after_source_change(tmp_path, monkeypatch):
+    from test_checkpoint_reliability import RecordingModel, build_multi_chapter_epub, EPUBBookLoader
+
+    book = server.BOOKS_DIR / "book.epub"
+    build_multi_chapter_epub(book, {"c.xhtml": ["<p>One line.</p>", "<p>Another line.</p>"]})
+    loader = EPUBBookLoader(str(book), RecordingModel, "key", False, "simplified chinese",
+                            max_segment_chars=160)
+    loader.only_filelist = "c.xhtml"
+    loader.make_bilingual_book()
+    cp = server.bin_path_for(book)
+    original = cp.read_bytes()
+    state = server.book_progress(book.name)
+    assert state["settings"]["max_segment_chars"] == 160
+    assert state["settings"]["only_filelist"] == "c.xhtml"
+    assert state["settings"]["language"] == "zh-hans"
+    build_multi_chapter_epub(book, {"c.xhtml": ["<p>Changed.</p>", "<p>Another line.</p>"]})
+    monkeypatch.setenv("BBM_STRICT_RESUME", "1")
+    second = EPUBBookLoader(str(book), RecordingModel, "key", True, "simplified chinese",
+                            max_segment_chars=160)
+    second.only_filelist = "c.xhtml"
+    with pytest.raises(ValueError, match="已中止"):
+        second.make_bilingual_book()
+    assert not second.translate_model.calls and cp.read_bytes() == original
+
+
+def test_local_resume_detects_model_switch_behind_same_alias(tmp_path, monkeypatch):
+    book = server.BOOKS_DIR / "work.txt"
+    book.write_text("One\nTwo")
+    cp = server.bin_path_for(book)
+    cp.write_text("甲")
+    settings = {"model_name": "hymt2-local", "local_model_key": "model-a", "model_source": "local"}
+    server.resume_state.remember(book, settings, True, server.resume_state.digest(book))
+    monkeypatch.setattr(server, "local_model_state", lambda: {"model_key": "model-b"})
+    payload = {"book": book.name, "model_name": settings["model_name"], "model_source": "local"}
+    with pytest.raises(HTTPException, match="local_model_key"):
+        asyncio.run(server.TaskManager().start(payload))
+    assert cp.read_text() == "甲"
+
+
+def test_progress_archive_retention_and_restore_oldest(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "VERSIONS_PER_BOOK", 2)
+    book = server.BOOKS_DIR / "example.txt"
+    book.write_text("One\nTwo\nThree")
+    cp = server.bin_path_for(book)
+    cp.write_text("甲")
+    request = server.SnapshotRequest(book=book.name, progress=True)
+    first = asyncio.run(server.create_version(request))
+    cp.write_text("甲\n乙")
+    asyncio.run(server.create_version(request))
+    cp.write_text("replacement")
+    backup = asyncio.run(server.restore_version(first["version_id"], request))["backup"]
+    assert cp.read_text() == "甲" and backup["count"] == 1
+    assert len(server.load_versions_index()) == 2
+    assert not (server._versions_root() / first["book_key"] / first["file_name"]).exists()

@@ -118,3 +118,52 @@ def test_nightly_epub_flow(tmp_path, monkeypatch):
         assert task.state == "idle"
 
     asyncio.run(run())
+
+
+def test_real_worker_resumes_restored_progress_with_an_existing_edition(tmp_path, monkeypatch):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    for key, value in (("BOOKS_DIR", tmp_path), ("RUNS_DIR", runs), ("CONFIG_PATH", tmp_path / "config.json"),
+                       ("LAST_TASK_PATH", tmp_path / "last.json"), ("TASK", server.TaskManager())):
+        monkeypatch.setattr(server, key, value)
+    (tmp_path / "sitecustomize.py").write_text(
+        "from pathlib import Path\n"
+        "from book_maker.translator import ChatGPTAPI\n"
+        "def translate(self, text, *a, **kw):\n"
+        "    work = Path(__file__).parent\n"
+        "    calls = work / 'calls.txt'\n"
+        "    if (work / 'pause').exists() and calls.exists() and len(calls.read_text().splitlines()) == 2:\n"
+        "        raise RuntimeError('simulated interruption')\n"
+        "    with calls.open('a') as f: f.write(text+'\\n')\n"
+        "    return 'ZH:' + text\n"
+        "ChatGPTAPI.translate = translate\n", encoding="utf-8")
+    monkeypatch.setenv("PYTHONPATH", f"{tmp_path}{server.os.pathsep}{server.PROJECT_ROOT}")
+    book = tmp_path / "volume.epub"
+    source = build_epub(book, n=5)
+    payload = dict(book=book.name, model_name="offline", api_base="http://127.0.0.1:9/v1",
+                   max_segment_chars=160, language="zh-hans", source_language="en", temperature=0.35)
+
+    async def translate(**kwargs):
+        task = server.TASK
+        await server.task_start(server.StartPayload(**{**payload, **kwargs}))
+        await asyncio.wait_for(task._reader_task, timeout=35)
+        return task.state
+
+    (tmp_path / "pause").touch()
+    assert asyncio.run(translate()) == "failed"
+    state = server.book_progress(book.name)
+    assert state["active"] and state["count"] == 2
+    assert state["settings"]["max_segment_chars"] == 160
+    assert state["settings"]["temperature"] == 0.35
+    (tmp_path / "pause").unlink()
+    assert asyncio.run(translate(restart=True, max_segment_chars=320)) == "completed"
+    version = next(v for v in server.load_versions_index() if v["status"] == "progress")
+    assert version["count"] == 2
+    asyncio.run(server.restore_version(version["version_id"], server.SnapshotRequest(book=book.name)))
+    restored = server.book_progress(book.name)
+    assert restored["active"] and restored["has_output"]
+    calls = tmp_path / "calls.txt"
+    calls.write_text("")
+    assert asyncio.run(translate(**restored["settings"])) == "completed"
+    assert server.TASK.resume_used and calls.read_text().splitlines() == source[2:]
+    assert not server.book_progress(book.name)["active"]

@@ -47,6 +47,12 @@ const outputsError = ref<string | null>(null)
 const versions = ref<VersionRow[]>([])
 const versionError = ref('')
 const versionAction = ref<VersionRow | 'save' | null>(null)
+const saveProgress = ref(false)
+const progressSupported = ref(false)
+const progressAvailable = ref(false)
+const versionTitle = computed(() => versionAction.value === 'save'
+  ? t(saveProgress.value ? 'history.saveProgress' : 'history.save')
+  : t(versionAction.value?.status === 'progress' ? 'history.restoreProgress' : 'history.restore'))
 const label = ref('')
 const versionBusy = ref(false)
 const versionProblem = ref('')
@@ -83,20 +89,38 @@ async function load(): Promise<void> {
       versions.value = []
     } finally {
       versionsLoaded.value = true
+      if (progressSupported.value) void refreshProgress()
     }
   }
 }
 
 onMounted(load)
-onMounted(() => { void api.info().then((value) => { localOpen.value = !!value.local_open; outdated.value = !value.library_tools }).catch(() => undefined) })
+async function refreshProgress() {
+  const name = props.name
+  try {
+    const state = await api.progress(name)
+    if (name === props.name) progressAvailable.value = state.active && !state.changed
+  } catch {
+    if (name === props.name) progressAvailable.value = false
+  }
+}
+
+onMounted(() => { void api.info().then((value) => {
+  localOpen.value = !!value.local_open
+  outdated.value = !value.library_tools
+  progressSupported.value = !!value.progress_versions
+  if (progressSupported.value) void refreshProgress()
+}).catch(() => undefined) })
 watch(() => props.name, () => {
   versionAction.value = null
   versionNotice.value = ''
   versions.value = []
+  progressAvailable.value = false
   void load()
 })
 
-function askVersion(target: VersionRow | 'save') {
+function askVersion(target: VersionRow | 'save', progress = false) {
+  saveProgress.value = progress
   versionAction.value = target
   label.value = ''
   versionProblem.value = ''
@@ -110,12 +134,12 @@ async function applyVersion() {
   versionProblem.value = ''
   try {
     if (action === 'save') {
-      await api.saveVersion(props.name, label.value.trim())
-      versionNotice.value = t('history.saved')
+      await api.saveVersion(props.name, label.value.trim(), saveProgress.value)
+      versionNotice.value = t(saveProgress.value ? 'history.progressSaved' : 'history.saved')
     } else {
       const result = await api.restoreVersion(props.name, action.version_id)
       editionRevision.value++
-      versionNotice.value = t(result.backup ? 'history.backedUp' : 'history.restored')
+      versionNotice.value = t(action.status === 'progress' ? 'history.progressRestored' : result.backup ? 'history.backedUp' : 'history.restored')
     }
     versionAction.value = null
     await lib.loadBooks()
@@ -268,7 +292,7 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
             <div class="flex flex-wrap gap-2 pt-1">
               <Button variant="default" size="sm" as-child>
                 <RouterLink :to="{ name: 'translation', query: { book: book.name } }" class="flex items-center gap-1.5">
-                  <Languages class="size-3.5" />{{ t('detail.translate') }}
+                  <Languages class="size-3.5" />{{ t(progressAvailable ? 'resumePlan.resume' : 'detail.translate') }}
                 </RouterLink>
               </Button>
               <Button variant="outline" size="sm" as-child>
@@ -399,12 +423,15 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
     </Card>
 
     <!-- 历史版本 -->
-    <Card>
+    <Card id="versions">
       <CardHeader class="flex flex-wrap items-center justify-between gap-2">
         <CardTitle class="flex items-center gap-2 text-base">
           <Clock3 class="size-4 text-pine" aria-hidden="true" />{{ t('detail.versionsTitle') }}
         </CardTitle>
-        <Button size="sm" variant="outline" v-if="!outdated" :disabled="!book?.has_bilingual || versionBusy" @click="askVersion('save')">
+        <Button size="sm" variant="outline" v-if="progressAvailable" :disabled="versionBusy" @click="askVersion('save', true)">
+          <Save />{{ t('history.saveProgress') }}
+        </Button>
+        <Button size="sm" variant="outline" v-if="!outdated && book?.has_bilingual" :disabled="versionBusy" @click="askVersion('save')">
           <Save />{{ t('history.save') }}
         </Button>
       </CardHeader>
@@ -418,21 +445,25 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
         <p v-else-if="!versionsLoaded" class="text-sm text-ink-soft">{{ t('common.loading') }}</p>
         <div v-for="v in versions" :key="v.version_id" class="flex flex-wrap items-center gap-2 rounded-md border border-line px-3 py-2">
           <div class="min-w-0 basis-full sm:flex-1">
-            <p class="truncate text-sm font-medium text-ink" :title="v.file_name">{{ v.label || v.file_name }}</p>
+            <p class="truncate text-sm font-medium text-ink" :title="v.file_name">{{ v.label || (v.status === 'progress' ? v.count ? t('resumePlan.count', { n: v.count }) : t('history.archive') : v.file_name) }}</p>
             <p class="text-xs text-ink-soft">
               {{ formatIsoTime(v.created_at) }} · {{ formatSize(v.size) }}
+              <template v-if="v.status === 'progress' && v.count">
+                <span v-if="v.label"> · {{ t('resumePlan.count', { n: v.count }) }}</span>
+                <span v-if="v.max_segment_chars != null && v.format === 'epub'"> · {{ v.single_sentence ? t('studio.segmentSentence') : v.max_segment_chars ? t('resumePlan.chars', { n: v.max_segment_chars }) : t('studio.segmentOff') }}</span>
+              </template>
               <template v-if="v.run_id"> · {{ v.run_id }}</template>
             </p>
           </div>
-          <Badge v-if="v.status" variant="secondary">{{ ['manual', 'completed', 'before_restore'].includes(v.status) ? t('history.' + v.status) : v.status }}</Badge>
-          <Button v-if="!outdated" variant="outline" size="xs" :disabled="versionBusy" @click="askVersion(v)">
-            <RotateCcw />{{ t('history.restore') }}
+          <Badge v-if="v.status" variant="secondary">{{ ['manual', 'completed', 'before_restore', 'progress'].includes(v.status) ? t('history.' + v.status) : v.status }}</Badge>
+          <Button v-if="!outdated && (v.status !== 'progress' || v.count)" variant="outline" size="xs" :disabled="versionBusy" @click="askVersion(v)">
+            <RotateCcw />{{ t(v.status === 'progress' ? 'history.restoreProgress' : 'history.restore') }}
           </Button>
           <a
             :href="`/api/versions/${encodeURIComponent(v.version_id)}/download`"
             class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-pine hover:bg-accent-soft"
           >
-            <Download class="size-3.5" />{{ t('detail.downloadVersion') }}
+            <Download class="size-3.5" />{{ t(v.status === 'progress' ? 'history.downloadZip' : 'detail.downloadVersion') }}
           </a>
         </div>
       </CardContent>
@@ -441,9 +472,9 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
     <Dialog :open="!!versionAction" @update:open="open => { if (!open && !versionBusy) versionAction = null }">
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>{{ t(versionAction === 'save' ? 'history.save' : 'history.restore') }}</DialogTitle>
+          <DialogTitle>{{ versionTitle }}</DialogTitle>
           <DialogDescription class="break-all">
-            {{ versionAction === 'save' ? t('history.hint') : t('history.confirm', { name: versionAction?.label || versionAction?.file_name }) }}
+            {{ versionAction === 'save' ? t(saveProgress ? 'history.saveProgressHint' : 'history.hint') : versionAction?.status === 'progress' ? t('history.confirmProgress', { n: versionAction.count }) : t('history.confirm', { name: versionAction?.label || versionAction?.file_name }) }}
           </DialogDescription>
         </DialogHeader>
         <Input v-if="versionAction === 'save'" v-model="label" :maxlength="80" :placeholder="t('history.label')" :aria-label="t('history.label')" @keydown.enter="applyVersion" />
@@ -451,7 +482,7 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
         <DialogFooter>
           <Button variant="outline" :disabled="versionBusy" @click="versionAction = null">{{ t('common.cancel') }}</Button>
           <Button :disabled="versionBusy" @click="applyVersion">
-            <Loader2 v-if="versionBusy" class="animate-spin" />{{ t(versionAction === 'save' ? 'history.save' : 'history.restore') }}
+            <Loader2 v-if="versionBusy" class="animate-spin" />{{ versionTitle }}
           </Button>
         </DialogFooter>
       </DialogContent>

@@ -8,6 +8,7 @@ export interface TailscaleAccess {
 
 export interface ServerInfo {
   library_tools?: boolean
+  progress_versions?: boolean
   version: string
   books_dir: string
   runs_dir: string
@@ -147,7 +148,21 @@ export interface OutputRow {
   run_id: string | null
 }
 
+export interface ResumeState {
+  revision: string
+  active: boolean
+  count: number
+  settings: Partial<TaskStartPayload> & { local_model_key?: string }
+  has_output: boolean
+  has_temp: boolean
+  corrupted: boolean
+  changed: boolean
+}
+
 export interface VersionRow {
+  count?: number
+  max_segment_chars?: number | null
+  single_sentence?: boolean
   label?: string
   version_id: string
   book: string
@@ -414,6 +429,11 @@ export interface TaskStartPayload {
   test_num: number
   proxy: string
   only_filelist: string
+  progress_revision?: string
+  restart?: boolean
+  exclude_filelist?: string
+  context_paragraph_limit?: number
+  accumulated_num?: number
   resume: boolean | null
 }
 

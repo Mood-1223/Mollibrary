@@ -79,10 +79,10 @@ bash webui/start_webui.sh
 
 - **任务执行**：后端以子进程运行 `python make_book.py --config <临时配置> …`（provider 固定
   `chatgptapi`，即 OpenAI 兼容路线），API Key 经临时配置文件传递，不出现在命令行参数中；
-  停止时发送 `CTRL_BREAK / SIGINT`，触发翻译器自带的进度保存（每 20 段亦自动存 `.bin`）。
+  停止时发送 `CTRL_BREAK / SIGINT`，触发翻译器保存进度。常规 EPUB 翻译每完成一段即保存断点。
 - **模型发现**：`POST /api/models/fetch` 用 `OpenAI SDK` 请求 `{api_base}/models`，
   返回模型 id 列表供前端下拉选择；失败时前端降级为手动输入。
-- **进度计算**：读取 `{书名}.temp.bin`（pickle 的已完成译文列表）长度 ÷ epub 段落总数；
+- **进度计算**：从每本书的断点读取已译数量，并统计 EPUB 段落总数，
   并结合子进程 tqdm 输出解析实时速率与 ETA。
 - **定时引擎**：服务内 asyncio 循环每 15 秒检查一次时间窗口；窗口内无任务则自动启动
   （带断点则续译），窗口外自动优雅停止。计划保存在 `webui/schedule.json`。
@@ -109,9 +109,11 @@ POST /api/books/trash/{id}/restore  还原，重名时返回 409
 DELETE /api/books/trash/{id}    彻底删除该条记录、文件及关联历史版本
 GET  /api/books/japanese?name=  按 chapter 预览。edition=source|bilingual|translation
                                 download=true 导出整本 EPUB，kana 和 loans 控制两种标注
+GET  /api/books/progress?name=  读取续译设置、进度、正式译本状态及 revision
+                                正式任务启动时传 progress_revision，状态过期则返回 409
 GET  /api/versions?book=        按完整书名列出历史版本
-POST /api/versions              保存译本快照，JSON 字段 book 和可选 label
-POST /api/versions/{id}/restore 恢复快照，JSON 字段 book。恢复前备份当前译本
+POST /api/versions              保存译本快照，传 book 和可选 label。progress=true 保存翻译进度
+POST /api/versions/{id}/restore 按快照类型恢复进度或正式译本，传 book。先备份已有内容
 GET  /api/versions/{id}/download 下载译本快照
 POST /api/books/upload          上传书籍
 GET  /api/books/toc?name=       epub 目录 / 章节 / 段落统计

@@ -859,6 +859,10 @@ class EPUBBookLoader(BaseBookLoader):
                         break
 
         if reasons:
+            if os.environ.get("BBM_STRICT_RESUME") == "1":
+                raise ValueError("续译设置或原文已变化，已中止并保留原进度。"
+                                 "请核对分段、模型和所选章节，或选择从头重译。"
+                                 + " / ".join(reasons[:3]))
             cp = Path(self.bin_path)
             if cp.is_file():
                 self.checkpoint_backup_path = create_timestamped_backup(cp)

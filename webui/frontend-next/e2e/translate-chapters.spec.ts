@@ -33,6 +33,9 @@ test('chapter range applies to full runs and quick trials in the translation stu
   })
   // 双章节合成书按 _bilingual 命名，生产 /api/books 把它视为成品而隐藏；
   // 这里只在书单层暴露它，/api/books/toc 仍走真实端点解析真实章节。
+  await page.route('**/api/books/progress?*', route => route.fulfill(mockJson({
+    revision: 'synthetic', active: false, count: 0, settings: {}, has_output: false,
+  })))
   await page.route('**/api/books', (route) => route.fulfill(mockJson([
     {
       name: BOOK_NAME, type: 'epub', size: 2000, mtime: 1, has_bilingual: true,
@@ -152,6 +155,9 @@ test('chapter range applies to full runs and quick trials in the translation stu
 test('finished outputs appear in the studio and the layout link preselects the file', async ({ page }) => {
   test.setTimeout(120_000)
 
+  await page.route('**/api/books/progress?*', route => route.fulfill(mockJson({
+    revision: 'synthetic', active: false, count: 0, settings: {}, has_output: false,
+  })))
   await page.route('**/api/books', (route) => route.fulfill(mockJson([
     {
       name: BOOK_NAME, type: 'epub', size: 2000, mtime: 1, has_bilingual: true,
@@ -276,4 +282,46 @@ test('reviews a local glossary draft, keeps edits and enables matching terms for
     const cleanup = await page.request.delete('/api/books/terms', { params: { name } })
     expect(cleanup.ok()).toBeTruthy()
   }
+})
+
+test('restores a chapter checkpoint and requires confirmation to restart', async ({ page }) => {
+  const sent: StartBody[] = []
+  await page.addInitScript(() => {
+    localStorage.setItem('mollibrary.ui.v1', JSON.stringify({ theme: 'light', locale: 'en', effect: 'off' }))
+  })
+  await page.route('**/api/config', route => route.fulfill(mockJson({
+    model_source: 'cloud', language: 'ja', max_segment_chars: 640,
+  })))
+  await page.route('**/api/books/progress?*', route => route.fulfill(mockJson({
+    revision: 'checkpoint-v1', active: true, count: 27, has_output: false, has_temp: true,
+    settings: { language: 'zh-hans', source_language: 'en', max_segment_chars: 160,
+      only_filelist: 'chapter.xhtml', translation_profile: 'inst_trans', use_context: true },
+  })))
+  await page.route('**/api/task/start', route => {
+    sent.push(route.request().postDataJSON())
+    return route.fulfill(mockJson(idleStatus))
+  })
+  await page.goto('/next/translate?book=Book%20One.epub')
+  const button = (name: string) => page.getByRole('button', { name, exact: true })
+  await expect(page.getByText('Saved progress · 27 paragraphs')).toBeVisible()
+  await expect(page.getByRole('listbox')).toHaveValues(['chapter.xhtml'])
+  await button('320').click()
+  await expect(button('Continue translation')).toBeDisabled()
+  await expect(page.getByRole('alert')).toContainText('Segment length')
+  await button('Restore settings').click()
+  await button('Continue translation').click()
+  await expect.poll(() => sent.length).toBe(1)
+  expect(sent[0]).toMatchObject({ language: 'zh-hans', source_language: 'en', max_segment_chars: 160,
+    only_filelist: 'chapter.xhtml', translation_profile: 'inst_trans', use_context: true,
+    resume: null, progress_revision: 'checkpoint-v1' })
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.getByRole('combobox', { name: 'Resume behavior' }).selectOption('fresh')
+  await button('Restart translation').click()
+  await expect(page.getByRole('dialog')).toContainText('Version history')
+  await button('Cancel').click()
+  expect(sent).toHaveLength(1)
+  await button('Restart translation').click()
+  await button('Back up and restart').click()
+  await expect.poll(() => sent.length).toBe(2)
+  expect(sent[1]).toMatchObject({ resume: false, restart: true, progress_revision: 'checkpoint-v1' })
 })
