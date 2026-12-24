@@ -71,12 +71,15 @@ export interface TrashRow {
 }
 
 export interface JapanesePage {
+  decisions?: Record<string, number>
+  remaining?: number
   chapters: string[]
   chapter: number
   tokens: [string, string, 'kana' | 'loan' | 'existing' | ''][]
 }
 
 export interface GlossaryTerm {
+  reading?: string
   src: string
   dst: string
   note?: string

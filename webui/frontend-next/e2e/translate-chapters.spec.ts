@@ -249,6 +249,8 @@ test('reviews a local glossary draft, keeps edits and enables matching terms for
   const search = dialog.getByRole('searchbox')
   await search.fill('档案馆')
   const translation = dialog.getByRole('textbox', { name: 'Translation', exact: true })
+  await dialog.getByRole('checkbox', { name: /Japanese reading aids/ }).check()
+  await dialog.getByRole('textbox', { name: /Hiragana or original spelling/ }).fill('ムーン')
   await translation.fill('月下文库')
   await expect(translation).toHaveValue('月下文库')
   await search.clear()
@@ -256,7 +258,7 @@ test('reviews a local glossary draft, keeps edits and enables matching terms for
   try {
     await dialog.getByRole('button', { name: 'Save and enable (1)' }).click()
     await expect(dialog).toHaveCount(0)
-    expect((await getTerms()).terms).toEqual([{ src: 'Moonlight Archive', dst: '月下文库', count: 2 }])
+    expect((await getTerms()).terms).toEqual([{ src: 'Moonlight Archive', dst: '月下文库', reading: 'むーん', count: 2 }])
     const enabled = page.getByRole('checkbox', { name: /glossary/ })
     await expect(enabled).toBeChecked()
     await page.getByRole('combobox', { name: 'Target language', exact: true }).selectOption('ja')

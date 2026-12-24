@@ -42,11 +42,12 @@ watch(query, value => {
   page.value = 0
   const q = value.trim().toLowerCase()
   matches.value = q ? new Set(rows.value
-    .filter(r => [r.src, r.dst, r.note].some(v => v?.toLowerCase().includes(q)))
+    .filter(r => [r.src, r.dst, r.reading, r.note].some(v => v?.toLowerCase().includes(q)))
     .map(r => r.id)) : null
 })
 const matching = computed(() => matches.value ? rows.value.filter(r => matches.value?.has(r.id)) : rows.value)
 const visible = computed(() => matching.value.slice(page.value * pageSize, (page.value + 1) * pageSize))
+const readingFields = ref(/^(ja|jpn)(-|_|$)/i.test(props.book.language ?? ''))
 const pages = computed(() => Math.ceil(matching.value.length / pageSize))
 const invalid = computed(() => {
   const keys = new Set<string>()
@@ -77,6 +78,7 @@ async function review(generate: boolean) {
   try {
     const data = await api.glossary(props.book.name)
     if (id !== requestId) return
+    if (data.terms.some(term => term.reading)) readingFields.value = true
     rows.value = data.terms.map(term => ({ ...term, id: nextId++ }))
     emit('saved', data.count, data.language || '')
     if (!data.revision) {
@@ -106,6 +108,7 @@ async function suggest() {
     if (id !== requestId) return
     const known = new Set(rows.value.map(row => row.src.trim().toLowerCase()))
     const added = draft.terms.filter(term => !known.has(term.src.toLowerCase())).slice(0, 2000 - rows.value.length)
+    if (added.some(term => term.reading)) readingFields.value = true
     rows.value.unshift(...added.map(term => ({ ...term, id: nextId++, candidate: true })))
     query.value = ''
     page.value = 0
@@ -133,7 +136,7 @@ async function save() {
   pending.value = 'save'
   error.value = ''
   try {
-    const terms = rows.value.map(({ src, dst, count, note }) => ({ src: src.trim(), dst: dst.trim(), count, note }))
+    const terms = rows.value.map(({ src, dst, count, note, reading }) => ({ src: src.trim(), dst: dst.trim(), count, note, reading: reading?.trim() || undefined }))
     const result = await api.saveTerms(props.book.name, props.language, revision.value, terms)
     emit('saved', result.count, props.targetName)
     enabled.value = true
@@ -190,6 +193,10 @@ async function save() {
             <Button variant="outline" size="sm" :disabled="!revision || !!pending || rows.length >= 2000" @click="add"><Plus />{{ t('terms.add') }}</Button>
           </div>
           <p v-if="feedback" role="status" class="rounded-lg bg-accent-soft px-3 py-2 text-xs text-pine">{{ feedback }}</p>
+          <label class="flex items-center gap-2 text-xs text-ink-soft">
+            <input v-model="readingFields" type="checkbox" class="accent-pine" />
+            {{ t('terms.readingHelp') }}
+          </label>
           <div class="min-h-0 space-y-2 overflow-y-auto pr-1">
             <div v-if="visible.length" class="sticky top-0 grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_2rem] gap-2 bg-panel py-1 text-xs font-medium text-ink-soft">
               <span>{{ t('terms.source') }}</span><span>{{ t('terms.target') }} · {{ language }}</span>
@@ -199,6 +206,8 @@ async function save() {
                 :class="row.candidate ? 'border-pine/50 bg-accent-soft/40' : ''" />
               <Input v-model="row.dst" :aria-label="t('terms.target')" :maxlength="200" :disabled="!revision || !!pending" />
               <Button variant="ghost" size="icon-sm" :disabled="!revision || !!pending" :aria-label="t('terms.remove', { term: row.src })" @click="remove(row)"><X /></Button>
+              <Input v-if="readingFields" v-model="row.reading" class="col-span-2 h-8 text-sm" :maxlength="80"
+                :aria-label="t('terms.reading') + ' ' + row.src" :placeholder="t('terms.reading')" :disabled="!revision || !!pending" />
             </div>
             <p v-if="!visible.length" class="py-5 text-center text-sm text-ink-soft">{{ t(query ? 'terms.noMatch' : 'terms.empty') }}</p>
           </div>

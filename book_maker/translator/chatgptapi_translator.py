@@ -15,6 +15,8 @@ from ..config import config
 from ..errors import ServiceUnavailableError
 from ..network_policy import is_loopback_api_base
 from ..translation_quality import inspect_translation
+from ..simplified_chinese import is_simplified_chinese_target
+from ..glossary import select_terms
 
 CHATGPT_CONFIG = config["translator"]["chatgptapi"]
 
@@ -313,6 +315,44 @@ class ChatGPTAPI(Base):
         content = completion.choices[0].message.content
         return content.strip() if content else ""
 
+    def check_japanese_draft(self, source, draft):
+        """One local retry for Japanese prose copied mid-sentence into a Chinese draft."""
+        if (self.translation_profile != "inst_trans" or not self.api_base_is_loopback
+                or self.custom_prompt or not is_simplified_chinese_target(self.language)
+                or (self.source_language or "").lower() not in {"japanese", "ja", "jpn", ""}):
+            return draft
+        hits = list(re.finditer(r"(?<=[一-鿿])[ぁ-ゖ]{3,}(?=[一-鿿])", draft))
+        if not hits:
+            return draft
+        terms = select_terms(self.glossary, source)
+        hits = [m for m in hits if m.group() in source and not any(m.group() in t["dst"] for t in terms)]
+        if not hits:
+            return draft
+        self.quality_flagged += 1
+        # Repair only an unambiguous span, preserving the surrounding prose exactly.
+        if len(hits) != 1:
+            return draft
+        hit = hits[0]
+        start, end = hit.span()
+        fragment = hit.group()
+        context = draft[max(start-20, 0):start] + "___" + draft[end:end+20]
+        prompt = self._build_inst_trans_content(
+            fragment, extra_note=f"结合上下文「{context}」，只输出适合填入空缺处的简短中文词语。",
+        )
+        try:
+            answer = self.openai_client.chat.completions.create(
+                model=self.model, messages=[{"role": "user", "content": prompt}], temperature=0, max_tokens=32,
+            ).choices[0]
+            result = (answer.message.content or "").strip()
+        except Exception:
+            print("[dim]Japanese quality retry unavailable, keeping original draft[/dim]")
+            return draft
+        if (getattr(answer, "finish_reason", None) != "stop"
+                or not re.fullmatch(r"[一-鿿]{1,12}", result) or len(result) > len(fragment) * 2):
+            return draft
+        self.quality_repairs += 1
+        return draft[:start] + result + draft[end:]
+
     def get_translation(self, text):
         self.rotate_key()
         self.rotate_model()  # rotate all the model to avoid the limit
@@ -338,6 +378,7 @@ class ChatGPTAPI(Base):
                     self.quality_repairs += 1
                     print(f"[dim]Quality pass repaired: {', '.join(report.issues) or 'literary polish'}[/dim]")
 
+        t_text = self.check_japanese_draft(text, t_text)
         if self.context_flag:
             self.save_context(text, t_text)
 

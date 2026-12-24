@@ -191,8 +191,8 @@ def test_japanese_segmentation_and_okurigana():
     line = "  東京でパンを食べる。 アルバイトとスマートフォン、東京。\nABC <123>"
     tokens = list(japanese.annotate(line))
     assert "".join(t[0] for t in tokens) == line
-    assert tokens.count(("東京", "トウキョウ", "kana")) == 2
-    assert ("食", "タ", "kana") in tokens
+    assert tokens.count(("東京", "とうきょう", "kana")) == 2
+    assert ("食", "た", "kana") in tokens
     assert ("パン", "pão", "loan") in tokens
     assert ("アルバイト", "Arbeit", "loan") in tokens
     assert ("スマートフォン", "smartphone", "loan") in tokens
@@ -213,8 +213,8 @@ def test_ruby_preserves_links_original_annotations_and_sides(library, edition):
     page = client.get(endpoint, params=params).json()
     assert ["今日", "きょう", "existing"] in page["tokens"]
     assert ["夏", "なつ", "existing"] in page["tokens"]
-    assert (["東京", "トウキョウ", "kana"] in page["tokens"]) == (edition != "translation")
-    assert (["京都", "キョウト", "kana"] in page["tokens"]) == (edition == "translation")
+    assert (["東京", "とうきょう", "kana"] in page["tokens"]) == (edition != "translation")
+    assert (["京都", "きょうと", "kana"] in page["tokens"]) == (edition == "translation")
     response = client.get(endpoint, params={**params, "download": True, "kana": False})
     with ZipFile(BytesIO(response.content)) as z, ZipFile(source) as src:
         assert z.namelist() == src.namelist()
@@ -236,8 +236,103 @@ def test_japanese_txt_chapters_and_bad_input(library):
     url = "/api/books/japanese?name=test.txt"
     page = client.get(url + "&chapter=1").json()
     assert len(page["chapters"]) == 2
-    assert ["大阪", "オオサカ", "kana"] in page["tokens"]
+    assert ["大阪", "おおさか", "kana"] in page["tokens"]
     assert client.get(url + "&chapter=2").status_code == 422
     assert client.get(url + "&kana=false&loans=false&download=true").status_code == 400
     (books / "broken.epub").write_bytes(b"bad zip")
     assert client.get("/api/books/japanese?name=broken.epub").status_code == 422
+
+
+def test_japanese_context_and_candidate_boundaries():
+    sentence = "ぶ厚い雲。話し方。そんな風に。ドイツ人。二十歳と一九八四年。ハンブルク。シートベルト。"
+    guide = japanese.ReadingGuide(collect=True)
+    tokens = list(japanese.annotate(sentence, guide=guide))
+    assert "".join(w for w, _, _ in tokens) == sentence
+    for word, reading in [("厚", "あつ"), ("方", "かた"), ("風", "ふう"), ("人", "じん"),
+                          ("二十歳", "はたち"), ("一九八四年", "せんきゅうひゃくはちじゅうよねん")]:
+        assert (word, reading, "kana") in tokens
+    assert ("ハンブルク", "Hamburg", "loan") in tokens
+    assert ("シートベルト", "seat belt", "loan") in tokens
+    assert not guide.questions
+    assert ("深", "ぶか", "kana") in list(japanese.annotate("思慮深い。"))
+    assert ("深", "ふか", "kana") in list(japanese.annotate("とても深い。"))
+    assert ("二十歳", "はたち", "kana") not in list(japanese.annotate("百二十歳。"))
+
+
+def test_japanese_review_is_opt_in_scoped_and_reused_on_export(library, monkeypatch):
+    from book_maker.glossary import save_terms, terms_path_for
+    from webui import local_readings
+    books, _ = library
+    path = books / "reading.txt"
+    path.write_text("直子はシートに座る。\nシートを広げる。\nひゅう、ボン！")
+    save_terms(terms_path_for(path), path.name, "Chinese", [{"src": "直子", "dst": "直子", "reading": "ナオ"}])
+    app = FastAPI()
+    app.include_router(server.study_router(server._source_book, lambda: {"api_base": "http://127.0.0.1:1234/v1"}))
+    calls = []
+
+    def answers(client, local, batch):
+        calls.append(batch)
+        return [list(options).index("" if "ボン" in sentence else "seat" if "座る" in sentence else "sheet")
+                for sentence, options in batch]
+
+    monkeypatch.setattr(local_readings, "_batch", answers)
+    with TestClient(app) as client:
+        url = "/api/books/japanese"
+        payload = {"name": path.name}
+        offline = client.get(url, params=payload).json()
+        assert not calls
+        assert ["直子", "なお", "kana"] in offline["tokens"]
+        page = client.post(url, json={**payload, "review": True}).json()
+        assert len(calls) == 1 and len(page["decisions"]) == len(calls[0]) >= 2
+        assert ["シート", "seat", "loan"] in page["tokens"]
+        assert ["シート", "sheet", "loan"] in page["tokens"]
+        assert not any(label == "Bonn" for _, label, _ in page["tokens"])
+        payload["decisions"] = page["decisions"]
+        assert client.post(url, json=payload).json()["tokens"] == page["tokens"]
+        download = client.post(url, json={**payload, "download": True})
+        with ZipFile(BytesIO(download.content)) as z:
+            doc = etree.fromstring(z.read("EPUB/part-0.xhtml"))
+            labels = [r.text for r in doc.findall(".//{*}rt")]
+            assert "seat" in labels and "sheet" in labels and "なお" in labels
+        assert len(calls) == 1
+        assert client.get(url, params={"name": path.name}).json() == offline
+
+
+def test_local_readings_rejects_remote_and_invalid_choices():
+    from fastapi import HTTPException
+    from webui import local_readings
+
+    with pytest.raises(HTTPException) as error:
+        local_readings.review({}, {"api_base": "https://example.org/v1"})
+    assert error.value.status_code == 400
+
+    class Fake:
+        def post(self, url, json):
+            assert json["response_format"]["type"] == "json_schema"
+            return self
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"choices": [{"message": {"content": self.result}}]}
+
+    fake = Fake()
+    for raw in ('{"0": -1}', '{"0": 2}', '{"0": true}', '{"1": 1}', '{"0": "text"}', "[]"):
+        fake.result = raw
+        with pytest.raises(ValueError):
+            local_readings._batch(fake, {"api_base": "local", "model_name": "test"}, [("word", ["a", "b"])])
+
+
+def test_japanese_sound_effect_after_elongation_is_not_a_place():
+    guide = japanese.ReadingGuide(collect=True)
+    tokens = list(japanese.annotate("ひゅうううう、ボン、それで終わり。", guide=guide))
+    assert not any(origin == "Bonn" for _, origin, _ in tokens)
+    assert not any("【ボン】" in context for context, _ in guide.questions.values())
+
+
+def test_japanese_skips_explicit_chinese_metadata():
+    root = etree.fromstring('<body><p lang="zh-Hans">东京森林</p><p lang="ja">東京</p></body>'.encode())
+    japanese._mark(root, True, True, "source", True, japanese.ReadingGuide())
+    assert etree.tostring(root[0], encoding="unicode") == '<p lang="zh-Hans">东京森林</p>'
+    assert root[1].find("ruby/rt").text == "とうきょう"

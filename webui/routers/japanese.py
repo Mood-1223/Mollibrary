@@ -9,19 +9,45 @@ from zipfile import BadZipFile
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 from lxml import etree
+from pydantic import BaseModel, Field, StrictInt
 from starlette.background import BackgroundTask
 
 from book_maker import japanese
+from book_maker.glossary import load_terms, terms_path_for
+from webui import local_readings
 
 
-def study_router(source_book) -> APIRouter:
+class StudyRequest(BaseModel):
+    name: str
+    edition: Literal["source", "bilingual", "translation"] = "source"
+    chapter: int = Field(default=-1, ge=-1)
+    kana: bool = True
+    loans: bool = True
+    download: bool = False
+    review: bool = False
+    decisions: dict[str, StrictInt] = Field(default_factory=dict, max_length=10000)
+
+
+def study_router(source_book, local_profile=None) -> APIRouter:
     router = APIRouter()
 
     @router.get("/api/books/japanese")
     def study(name: str, edition: Literal["source", "bilingual", "translation"] = "source",
               chapter: int = Query(-1, ge=-1), kana: bool = True, loans: bool = True,
               download: bool = False):
+        return process(StudyRequest(name=name, edition=edition, chapter=chapter, kana=kana,
+                                    loans=loans, download=download))
+
+    @router.post("/api/books/japanese")
+    def process(request: StudyRequest):
+        name, edition, chapter = request.name, request.edition, request.chapter
+        kana, loans = request.kana, request.loans
         book = source_book(name)
+        terms_path = terms_path_for(book)
+        if terms_path.is_symlink():
+            raise HTTPException(400, "术语文件不能是符号链接 / Invalid glossary path")
+        terms = load_terms(terms_path) if terms_path.is_file() and edition != "translation" else []
+        guide = japanese.ReadingGuide(terms, decisions=request.decisions, collect=request.review)
         if book.suffix.lower() not in {".epub", ".txt"}:
             raise HTTPException(400, "请选择 EPUB 或 TXT / Select an EPUB or TXT")
         if edition != "source":
@@ -38,10 +64,21 @@ def study_router(source_book) -> APIRouter:
             if book.suffix.lower() == ".txt":
                 src = Path(work.name) / "text.epub"
                 japanese.text_epub(book, src)
-            if not download:
-                return japanese.preview(src, chapter, side)
+            if not request.download:
+                page = japanese.preview(src, chapter, side, guide=guide)
+                if request.review:
+                    decisions = {}
+                    if guide.questions:
+                        if local_profile is None:
+                            raise HTTPException(503, "请先启动本地模型 / Local model required")
+                        decisions = local_readings.review(guide.questions, local_profile())
+                        guide.decisions.update(decisions)
+                        guide.collect = False
+                        page = japanese.preview(src, page["chapter"], side, guide=guide)
+                    page.update(decisions=decisions, remaining=len(guide.questions) - len(decisions))
+                return page
             target = Path(work.name) / "reading.epub"
-            japanese.export(src, target, kana, loans, side)
+            japanese.export(src, target, kana, loans, side, guide=guide)
             response = FileResponse(target, media_type="application/epub+zip",
                                     filename=f"{book.stem}_ja-reading.epub",
                                     background=BackgroundTask(work.cleanup))

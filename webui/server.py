@@ -166,7 +166,7 @@ def mask_secrets(text: str, *secrets: str) -> str:
 
 
 # 术语库（schema/读写逻辑在 book_maker.glossary，此处直接复用，不重复实现）
-from book_maker.glossary import TERMS_VERSION, save_terms, terms_from_data, terms_path_for  # noqa: E402
+from book_maker.glossary import TERMS_VERSION, normalize_reading, save_terms, terms_from_data, terms_path_for  # noqa: E402
 
 # 文档处理子系统（PDF → OCR → 人工校正 → EPUB/AZW3）：与上面的翻译侧完全独立。
 # 包 try/except 是为了「文档子系统依赖没装时，翻译侧照常起」；但异常必须打印出来，
@@ -2591,7 +2591,13 @@ async def purge_book(key: str) -> dict:
     return {"ok": True}
 
 
-app.include_router(study_router(_source_book))
+def _reading_profile():
+    if TASK.state in ("running", "stopping") and TASK.active_model_source == "local":
+        raise HTTPException(409, "本地翻译进行中 / Local translation in progress")
+    return resolve_model_profile("local")
+
+
+app.include_router(study_router(_source_book, _reading_profile))
 
 
 @app.get("/api/books/toc")
@@ -2754,6 +2760,11 @@ async def put_book_terms(body: dict) -> dict:
             raise HTTPException(400, f"第 {i + 1} 条原词重复 / Duplicate source term")
         seen.add(src.lower())
         row = {"src": src, "dst": dst}
+        if t.get("reading"):
+            reading = normalize_reading(t["reading"])
+            if not reading:
+                raise HTTPException(400, f"第 {i + 1} 条请填写假名或外文原词 / Invalid reading")
+            row["reading"] = reading
         note = str(t.get("note") or "").strip()
         if note:
             row["note"] = note

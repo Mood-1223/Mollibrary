@@ -192,3 +192,21 @@ def test_length_limits_never_send_broken_pairs_or_oversized_passages():
     assert len(block) <= 1000 and block.endswith("3" * 199)
     assert not g.term_appears("caf", "café")
     assert g.term_appears("AI", "使用AI翻译")
+
+
+def test_reading_hint_survives_glossary_save_but_stays_out_of_prompt(studio, monkeypatch):
+    client, books = studio
+    book = books / "test.txt"
+    book.write_text("直子はハンブルクに行った。")
+    monkeypatch.setattr(local_glossary, "_complete", lambda *a: '[{"src":"直子","dst":"直子"}]')
+    payload = {"name": book.name, "language": "zh-hans"}
+    row = client.post(URL + "/suggest", json=payload).json()["terms"][0]
+    assert row["reading"] == "なおこ"
+    row["reading"] = "ナオ"
+    assert client.put(URL, json={**payload, "terms": [row]}).is_success
+    terms = client.get(URL, params={"name": book.name}).json()["terms"]
+    assert terms[0]["reading"] == "なお"
+    assert "なお" not in g.format_glossary_block(terms)
+    row["reading"] = "<rt>unsafe</rt>"
+    assert client.put(URL, json={**payload, "terms": [row]}).status_code == 400
+    assert g.load_terms(g.terms_path_for(book)) == terms

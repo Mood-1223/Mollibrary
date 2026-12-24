@@ -76,3 +76,26 @@ def test_inst_trans_uses_greedy_decoding_on_loopback_and_keeps_temp_on_cloud():
     )
     cloud_tr.create_chat_completion("Hello.")
     assert captured[-1]["temperature"] == 0.8
+
+
+def test_local_japanese_draft_only_repairs_one_copied_span():
+    tr = _make_translator(source_language="japanese")
+    tr.model = "local"
+    sent = []
+
+    def create(**req):
+        sent.append(req)
+        answer = types.SimpleNamespace(message=types.SimpleNamespace(content="非常"), finish_reason="stop")
+        return types.SimpleNamespace(choices=[answer])
+
+    tr.openai_client.chat.completions.create = create
+    assert tr.check_japanese_draft("空はとても青い。", "天空とても蓝。") == "天空非常蓝。"
+    assert sent[0]["messages"][0]["content"].endswith("【源文】\nとても")
+    assert tr.quality_repairs == tr.quality_flagged == 1
+    assert tr.check_japanese_draft("空は青い。", "天空很蓝。") == "天空很蓝。"
+    tr.set_glossary([{"src": "とても", "dst": "とても"}])
+    assert tr.check_japanese_draft("空はとても青い。", "天空とても蓝。") == "天空とても蓝。"
+    tr.api_base_is_loopback = False
+    tr.set_glossary([])
+    assert tr.check_japanese_draft("空はとても青い。", "天空とても蓝。") == "天空とても蓝。"
+    assert len(sent) == 1

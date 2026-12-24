@@ -72,6 +72,20 @@ def terms_path_for(book_path):
     return glossary_path_for(book_path)
 
 
+def normalize_reading(value):
+    """Optional Japanese ruby, kept separate from the translation prompt."""
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    if len(value) > 80:
+        return ""
+    if re.fullmatch(r"[ぁ-ゖァ-ヶー・]+", value):
+        return "".join(chr(ord(c) - 96) if "ァ" <= c <= "ヶ" else c for c in value)
+    if re.fullmatch(r"[A-Za-zÀ-ÖØ-öø-ÿ][A-Za-zÀ-ÖØ-öø-ÿ0-9 .’'&-]*", value):
+        return value
+    return ""
+
+
 def _normalize_term(item):
     """Validate one raw term dict; return a normalized dict or None."""
     if not isinstance(item, dict):
@@ -82,6 +96,9 @@ def _normalize_term(item):
     if not src or not dst:
         return None
     term = {"src": src, "dst": dst}
+    reading = normalize_reading(item.get("reading"))
+    if reading:
+        term["reading"] = reading
     note = item.get("note")
     if note:
         note = str(note).strip()

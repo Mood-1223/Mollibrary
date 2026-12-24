@@ -105,7 +105,12 @@ Search by title, author, filename or language. The library shows 20 books per pa
 
 ### Japanese reading aids
 
-Open an EPUB or TXT book and expand **Japanese reading aids**. Toggle **Katakana readings** and **Loanword origins** independently and preview a chapter. For bilingual EPUBs, select the original side or the translation marked by Mollibrary. **Export study EPUB** downloads a full copy with existing ruby preserved. TXT supports UTF-8 and CP932 with sections of 100 lines each.
+Open **Japanese reading aids** in an EPUB or TXT book. Toggle **Hiragana readings** and **Loanword origins** separately. In a bilingual EPUB, choose the original or translated side. Export creates a complete copy and preserves existing ruby. TXT supports UTF-8 and CP932 with sections of 100 lines each.
+
+- Offline preview uses UniDic Lite. To use a compatible UniDic version, set `MOLLIBRARY_UNIDIC_DIR` to the dictionary directory containing `sys.dic` before starting the service.
+- In the translation glossary, enable **Japanese reading aids** to set a book-wide reading or original spelling for a source term. Saved readings apply to the original and the bilingual source side. Leave ambiguous words unset.
+- **Review chapter locally** sends short excerpts to the local model to choose among candidates. Review up to 120 choices at a time and repeat if needed. On failure, the dictionary preview remains available. Export before leaving the page or changing editions. Existing ruby, confirmed terms and grammatical rules take precedence. Names and sound effects still need review.
+- The local Index-Translate layered profile checks Japanese-to-Simplified-Chinese drafts for an isolated untranslated hiragana span inside Chinese prose. It retries the span once while keeping surrounding text intact. Cloud and custom prompts are unaffected.
 
 Fugashi and UniDic-lite run locally without a translation model. Readings follow word boundaries and leave okurigana in place, so only 食 in 食べる gets タ. Loanword labels use dictionary entries and a small supplementary list, including [パン → pão](https://kotobank.jp/word/%E3%81%B1%E3%82%93-362590) and [コーヒー → koffie](https://kotobank.jp/word/%E7%8F%88%E7%90%B2-498320). Unmatched words stay unchanged. Names, ambiguous readings and origins can be inaccurate.
 

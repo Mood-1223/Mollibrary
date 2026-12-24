@@ -68,6 +68,12 @@ def suggest(book: Path, request: DraftRequest, language: str, local: dict) -> di
             raise HTTPException(503, "本地模型请求失败，请检查服务状态 / Local model request failed") from exc
         except (IndexError, KeyError, TypeError, ValueError, RuntimeError) as exc:
             raise HTTPException(422, "本地模型未返回有效术语，请重试或手动填写 / Invalid glossary response") from exc
+        try:
+            from book_maker.japanese import suggest_readings
+            suggest_readings(rows, sample)
+        except (ImportError, RuntimeError, ValueError, OSError):
+            # Japanese dictionary support is optional for glossary extraction.
+            pass
         return {"terms": rows, "sample_chars": len(sample)}
     finally:
         _BUSY.release()
