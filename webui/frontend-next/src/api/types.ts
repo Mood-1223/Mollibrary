@@ -71,6 +71,7 @@ export interface TrashRow {
 }
 
 export interface JapanesePage {
+  added_pairs?: number
   decisions?: Record<string, number>
   remaining?: number
   chapters: string[]

@@ -69,9 +69,9 @@ export const api = {
   trash: () => get<TrashRow[]>('/api/books/trash'),
   restoreBook: (id: string) => post<{ ok: boolean; name: string }>(`/api/books/trash/${encodeURIComponent(id)}/restore`),
   purgeBook: (id: string) => del<{ ok: boolean }>(`/api/books/trash/${encodeURIComponent(id)}`),
-  japanese: (name: string, edition: string, chapter: number, decisions: Record<string, number> = {}, review = false) =>
-    review || Object.keys(decisions).length
-      ? post<JapanesePage>('/api/books/japanese', { name, edition, chapter, decisions, review })
+  japanese: (name: string, edition: string, chapter: number, decisions: Record<string, number> = {}, review = false, shortPairs = false) =>
+    review || shortPairs || Object.keys(decisions).length
+      ? post<JapanesePage>('/api/books/japanese', { name, edition, chapter, decisions, review, short_pairs: shortPairs })
       : get<JapanesePage>('/api/books/japanese', { name, edition, chapter }),
   progress: (name: string) => get<ResumeState>('/api/books/progress', { name }),
   saveVersion: (book: string, label: string, progress = false) =>

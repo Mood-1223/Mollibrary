@@ -25,6 +25,7 @@ class StudyRequest(BaseModel):
     loans: bool = True
     download: bool = False
     review: bool = False
+    short_pairs: bool = False
     decisions: dict[str, StrictInt] = Field(default_factory=dict, max_length=10000)
 
 
@@ -57,6 +58,7 @@ def study_router(source_book, local_profile=None) -> APIRouter:
         if not kana and not loans:
             raise HTTPException(400, "请至少选择一种标注 / Select an annotation")
         side = "translation" if edition == "translation" else "source"
+        short_pairs = request.short_pairs and edition == "bilingual"
         work = TemporaryDirectory(prefix="mollibrary-ja-")
         pending_download = False
         try:
@@ -65,7 +67,7 @@ def study_router(source_book, local_profile=None) -> APIRouter:
                 src = Path(work.name) / "text.epub"
                 japanese.text_epub(book, src)
             if not request.download:
-                page = japanese.preview(src, chapter, side, guide=guide)
+                page = japanese.preview(src, chapter, side, guide=guide, short_pairs=short_pairs)
                 if request.review:
                     decisions = {}
                     if guide.questions:
@@ -74,13 +76,14 @@ def study_router(source_book, local_profile=None) -> APIRouter:
                         decisions = local_readings.review(guide.questions, local_profile())
                         guide.decisions.update(decisions)
                         guide.collect = False
-                        page = japanese.preview(src, page["chapter"], side, guide=guide)
+                        page = japanese.preview(src, page["chapter"], side, guide=guide, short_pairs=short_pairs)
                     page.update(decisions=decisions, remaining=len(guide.questions) - len(decisions))
                 return page
             target = Path(work.name) / "reading.epub"
-            japanese.export(src, target, kana, loans, side, guide=guide)
+            japanese.export(src, target, kana, loans, side, guide=guide, short_pairs=short_pairs)
+            suffix = "ja-short" if short_pairs else "ja-reading"
             response = FileResponse(target, media_type="application/epub+zip",
-                                    filename=f"{book.stem}_ja-reading.epub",
+                                    filename=f"{book.stem}_{suffix}.epub",
                                     background=BackgroundTask(work.cleanup))
             pending_download = True
             return response

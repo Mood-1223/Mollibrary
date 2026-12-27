@@ -11,7 +11,9 @@ import { errorMessage } from '../stores/library'
 const props = defineProps<{ book: BookRow; chapters: ChapterInfo[] }>()
 const { t } = useI18n()
 const open = ref(/^(ja|jpn)(-|_|$)/i.test(props.book.language ?? ''))
-const edition = ref('source')
+const edition = ref(open.value && props.book.type === 'epub' && props.book.has_bilingual ? 'bilingual' : 'source')
+const shortPairs = ref(true)
+const reflow = computed(() => edition.value === 'bilingual' && shortPairs.value)
 const kana = ref(true)
 const loans = ref(true)
 const page = ref<JapanesePage | null>(null)
@@ -45,7 +47,7 @@ async function show(chapter = -1) {
   problem.value = ''
   exportError.value = ''
   try {
-    page.value = await api.japanese(props.book.name, edition.value, chapter, decisions.value)
+    page.value = await api.japanese(props.book.name, edition.value, chapter, decisions.value, false, reflow.value)
   } catch (err) {
     problem.value = errorMessage(err)
   } finally {
@@ -58,7 +60,7 @@ async function reviewChapter() {
   reviewing.value = true
   reviewNote.value = reviewError.value = ''
   try {
-    const result = await api.japanese(props.book.name, edition.value, page.value.chapter, decisions.value, true)
+    const result = await api.japanese(props.book.name, edition.value, page.value.chapter, decisions.value, true, reflow.value)
     page.value = result
     Object.assign(decisions.value, result.decisions)
     reviewNote.value = t('study.reviewed', { n: Object.keys(result.decisions ?? {}).length })
@@ -83,7 +85,7 @@ async function download() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: props.book.name, edition: edition.value, kana: kana.value,
-        loans: loans.value, download: true, decisions: decisions.value }),
+        loans: loans.value, download: true, short_pairs: reflow.value, decisions: decisions.value }),
     })
     if (!res.ok || !res.headers.get('content-type')?.includes('application/epub+zip')) {
       throw new Error(errorDetail(await res.json().catch(() => null), t('detail.exportFailed')))
@@ -91,7 +93,7 @@ async function download() {
     const link = document.createElement('a')
     link.href = URL.createObjectURL(await res.blob())
     const suffix = edition.value === 'source' ? '' : '_bilingual'
-    link.download = props.book.name.replace(/\.[^.]+$/, '') + suffix + '_ja-reading.epub'
+    link.download = props.book.name.replace(/\.[^.]+$/, '') + suffix + (reflow.value ? '_ja-short.epub' : '_ja-reading.epub')
     link.click()
     window.setTimeout(() => URL.revokeObjectURL(link.href), 60000)
   } catch (err) {
@@ -128,6 +130,19 @@ onMounted(() => { if (open.value) void show() })
           :aria-label="t('study.edition')" @change="page = null; decisions = {}; show()">
           <option v-for="v in ['source', 'bilingual', 'translation']" :key="v" :value="v">{{ t('study.' + v) }}</option>
         </select>
+      </div>
+      <div v-if="edition === 'bilingual'" class="space-y-1">
+        <label class="flex items-center gap-2 text-sm font-medium text-ink">
+          <input v-model="shortPairs" type="checkbox" class="size-4 accent-current"
+            :disabled="busy || reviewing || exporting" @change="show(page?.chapter ?? requested)" />
+          {{ t('study.shortPairs') }}
+        </label>
+        <p class="text-xs leading-relaxed text-ink-soft">
+          {{ t('study.shortHint') }}
+          <span v-if="shortPairs && page && !busy && !problem" role="status" class="text-pine">
+            {{ page.added_pairs ? t('study.addedPairs', { n: page.added_pairs }) : t('study.noSplit') }}
+          </span>
+        </p>
       </div>
       <div v-if="page" class="flex items-center gap-1">
         <Button size="icon-sm" variant="outline" :aria-label="t('shelf.prev')" :disabled="busy || reviewing || page.chapter === 0" @click="show(page.chapter - 1)"><ChevronLeft /></Button>

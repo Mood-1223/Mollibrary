@@ -15,6 +15,7 @@ from zipfile import ZipFile
 from lxml import etree
 
 from book_maker.glossary import normalize_reading
+from book_maker.japanese_layout import reflow
 from book_maker.epub_merge import _spine, _xml
 
 
@@ -366,23 +367,23 @@ def _preview(node):
         yield "\n", "", ""
 
 
-def _chapter(book, name, kana, loans, side, guide):
+def _chapter(book, name, kana, loans, side, guide, short_pairs):
     tree = _xml(book, name)
     body = tree.find(".//{*}body")
     if body is None:
         raise ValueError("缺少章节正文 / Missing chapter body")
     _mark(body, kana, loans, side, side == "source", guide)
-    return tree, body
+    return tree, body, reflow(body) if short_pairs else 0
 
 
-def preview(path: Path, chapter: int, side: str, *, guide=None) -> dict:
+def preview(path: Path, chapter: int, side: str, *, guide=None, short_pairs=False) -> dict:
     guide = guide or ReadingGuide()
     with ZipFile(path) as book:
         names = _spine(book)
         if not names or chapter >= len(names):
             raise ValueError("没有可用章节 / No readable chapters")
         for index in ([chapter] if chapter >= 0 else range(len(names))):
-            _, body = _chapter(book, names[index], True, True, side, guide)
+            _, body, added = _chapter(book, names[index], True, True, side, guide, short_pairs)
             tokens = []
             for token in _preview(body):
                 if token[0] == "\n" and (not tokens or tokens[-1][0].endswith("\n")):
@@ -392,10 +393,10 @@ def preview(path: Path, chapter: int, side: str, *, guide=None) -> dict:
                 tokens.pop()
             if any(base.strip() for base, _, _ in tokens):
                 break
-        return {"chapters": names, "chapter": index, "tokens": tokens}
+        return {"chapters": names, "chapter": index, "tokens": tokens, "added_pairs": added}
 
 
-def export(path: Path, target: Path, kana: bool, loans: bool, side: str, *, guide=None) -> None:
+def export(path: Path, target: Path, kana: bool, loans: bool, side: str, *, guide=None, short_pairs=False) -> None:
     guide = guide or ReadingGuide()
     with ZipFile(path) as book, ZipFile(target, "w") as output:
         names = set(_spine(book))
@@ -403,8 +404,8 @@ def export(path: Path, target: Path, kana: bool, loans: bool, side: str, *, guid
             raise ValueError("没有可用章节 / No readable chapters")
         for member in book.infolist():
             if member.filename in names:
-                tree, body = _chapter(book, member.filename, kana, loans, side, guide)
-                if body.xpath('.//*[@class="mollibrary-kana" or @class="mollibrary-loan"]'):
+                tree, body, added = _chapter(book, member.filename, kana, loans, side, guide, short_pairs)
+                if added or body.xpath('.//*[@class="mollibrary-kana" or @class="mollibrary-loan"]'):
                     data = etree.tostring(tree, encoding="utf-8", xml_declaration=True)
                     output.writestr(copy(member), data)
                     continue

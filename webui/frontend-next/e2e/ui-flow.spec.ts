@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, test, type Page } from '@playwright/test'
 import type { ScheduleStatus } from '../src/api'
@@ -1170,4 +1170,33 @@ test('saves and restores unfinished progress independently of the final translat
   expect(readFileSync(cp, 'utf8')).toBe('Uno\nDos')
   const clean = await page.request.delete('/api/cache', { params: { name: book } })
   expect(clean.ok()).toBeTruthy()
+})
+
+test('short Japanese pairs can be toggled and exported without retranslating', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('mollibrary.ui.v1', JSON.stringify({ theme: 'light', locale: 'en' }))
+  })
+  const sample = readFileSync(join(testRoot, 'short-reading.epub'))
+  const files = ['short-reading.epub', 'short-reading_bilingual.epub'].map(name => join(testRoot, 'books', name))
+  for (const file of files) writeFileSync(file, sample)
+  try {
+    await page.goto('/next/library')
+    await page.getByRole('button', { name: 'Rebuild index' }).click()
+    await page.getByRole('searchbox').fill('short-reading')
+    await page.getByRole('link', { name: /short.reading/i }).first().click()
+    const toggle = page.getByRole('checkbox', { name: /Short pairs/ })
+    await expect(toggle).toBeChecked()
+    await expect(page.getByText(/Additional pairs in this chapter · 1/)).toBeVisible()
+    await toggle.uncheck()
+    await expect(page.getByText(/Additional pairs in this chapter · 1/)).toHaveCount(0)
+    await toggle.check()
+    await expect(page.getByText(/Additional pairs in this chapter · 1/)).toBeVisible()
+    await expectNoHorizontalOverflow(page)
+    const event = page.waitForEvent('download')
+    await page.getByRole('button', { name: 'Export study EPUB' }).click()
+    expect((await event).suggestedFilename()).toBe('short-reading_bilingual_ja-short.epub')
+    expect(readFileSync(files[1]!)).toEqual(sample)
+  } finally {
+    for (const file of files) rmSync(file, { force: true })
+  }
 })

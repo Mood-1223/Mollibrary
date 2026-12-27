@@ -848,6 +848,10 @@ const en = {
     before_restore: 'Backup',
   },
   study: {
+    shortPairs: 'Short pairs · about 60–120 Japanese characters',
+    shortHint: 'Reflows preview and export without retranslating. Short dialogue stays intact. Check automatic alignment or uncheck for the original breaks.',
+    addedPairs: 'Additional pairs in this chapter · {n}',
+    noSplit: 'Original breaks retained in this chapter.',
     review: 'Review chapter locally',
     reviewing: 'Reviewing readings…',
     reviewHint: 'Only short excerpts go to your local model. Export before switching editions or leaving the page.',

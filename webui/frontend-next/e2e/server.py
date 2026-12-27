@@ -37,15 +37,22 @@ os.environ["MOL_DOC_DIR"] = str(DOCS)
 os.environ["BBM_LLM_CACHE"] = str(ROOT / "llm-cache")
 
 
-def make_epub(path: Path, *, bilingual: bool, title: str = "Browser Upload Sample") -> None:
+def make_epub(path: Path, *, bilingual: bool, title: str = "Browser Upload Sample", japanese: bool = False) -> None:
     book = epub.EpubBook()
     book.set_identifier(f"mollibrary-playwright-{path.stem}")
     book.set_title(title)
-    book.set_language("en")
+    book.set_language("ja" if japanese else "en")
     book.add_author("E2E Fixture Author")
 
     chapter = epub.EpubHtml(title="Chapter One", file_name="chapter.xhtml", lang="en")
-    if bilingual:
+    if japanese:
+        source = "小さな駅で電車を降りて、海の見える道を歩いた。" * 8
+        translation = "我在小站下车，沿着能看到海的道路走去。" * 8
+        chapter.content = (
+            f'<html><body><div class="bilingual-source"><p>{source}</p></div>'
+            f'<div class="bilingual-translation"><p>{translation}</p></div></body></html>'
+        )
+    elif bilingual:
         chapter.content = (
             '<html xmlns="http://www.w3.org/1999/xhtml" '
             'xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Chapter One</title>'
@@ -114,6 +121,7 @@ def make_epub(path: Path, *, bilingual: bool, title: str = "Browser Upload Sampl
 UPLOAD_FIXTURE = ROOT / "upload-sample.epub"
 PDF_FIXTURE = ROOT / "review-sample.pdf"
 make_epub(UPLOAD_FIXTURE, bilingual=False)
+make_epub(ROOT / "short-reading.epub", bilingual=True, japanese=True, title="Short reading")
 make_epub(BOOKS / "browser-flow_bilingual.epub", bilingual=True)
 make_epub(BOOKS / "Book One.epub", bilingual=False, title="Schedule Fixture One")
 make_epub(BOOKS / "Book Two.epub", bilingual=False, title="Schedule Fixture Two")

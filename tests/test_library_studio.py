@@ -336,3 +336,73 @@ def test_japanese_skips_explicit_chinese_metadata():
     japanese._mark(root, True, True, "source", True, japanese.ReadingGuide())
     assert etree.tostring(root[0], encoding="unicode") == '<p lang="zh-Hans">东京森林</p>'
     assert root[1].find("ruby/rt").text == "とうきょう"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_short_reading_pairs_keep_markup_order_and_anchors(reverse):
+    from book_maker.japanese_layout import _base, reflow
+
+    sentence = "海の見える小さな町で、ゆっくり道を歩いた。"
+    source = ('<div class="bilingual-source"><p id="original"><ruby>海<rt>うみ</rt></ruby>'
+              + sentence[1:] + sentence * 3 + '<a href="#note" id="link">海</a>'
+              + sentence[1:] + sentence * 3 + '</p></div>')
+    target = '<div class="bilingual-translation"><p>' + '在海边的小镇里，我慢慢走着。' * 8 + '</p></div>'
+    root = etree.fromstring(('<body><div class="pair" id="chapter">'
+                            + (target + source if reverse else source + target)
+                            + '</div><p id="note">注</p></body>').encode())
+    original = [_base(n) for n in root[0]]
+    assert reflow(root) == 1
+    assert len(root) == 3 and root[-1].text == "注"
+    assert len(root.xpath('//@id')) == len(set(root.xpath('//@id'))) == 4
+    assert root.find(".//rt").text == "うみ"
+    assert root.find(".//a").get("href") == "#note"
+    for i in range(2):
+        assert _base(root[0][i]) + _base(root[1][i]) == original[i]
+    assert all(60 <= len(_base(pair[int(reverse)])) <= 120 for pair in root[:2])
+    assert reflow(root) == 0
+
+
+def test_short_reading_skips_unaligned_or_indivisible_pairs():
+    from book_maker.japanese_layout import reflow
+
+    s = "海を見た。" * 40
+    t = "看到了海。" * 40
+    for a, b in ((s, "短い。"), ("短い。", "很短。"), (f'<a href="#all">{s}</a>', t),
+                 ("あ" * 140, "海" * 120), ("あ" * 4001, t)):
+        doc = etree.fromstring((f'<body><p class="bilingual-source">{a}</p>'
+                               f'<p class="bilingual-translation">{b}</p></body>').encode())
+        original = etree.tostring(doc)
+        assert reflow(doc) == 0
+        assert etree.tostring(doc) == original
+
+
+def test_short_reading_preview_and_download_agree(library):
+    books, client = library
+    make_book(books / "ja.epub")
+    translated = books / "ja_bilingual.epub"
+    source = "小さな駅で電車を降りて、海の見える道を歩いた。" * 8
+    target = "我在小站下车，沿着能看到海的道路走去。" * 8
+    with ZipFile(books / "ja.epub") as z, ZipFile(translated, "w") as out:
+        for member in z.infolist():
+            content = z.read(member)
+            if member.filename.endswith("story.xhtml"):
+                content = (f'<html xmlns="http://www.w3.org/1999/xhtml"><body><p class="bilingual-source">{source}</p>'
+                           f'<p class="bilingual-translation">{target}</p></body></html>').encode()
+            out.writestr(member, content)
+    original = translated.read_bytes()
+    url = "/api/books/japanese"
+    opts = {"name": "ja.epub", "edition": "bilingual"}
+    assert client.get(url, params=opts).json()["added_pairs"] == 0
+    opts["short_pairs"] = True
+    page = client.post(url, json=opts).json()
+    assert page["added_pairs"] == 1
+    tokens = "".join(t[0] for t in page["tokens"]).splitlines()
+    response = client.post(url, json={**opts, "download": True})
+    assert response.status_code == 200 and "ja-short" in response.headers["content-disposition"]
+    with ZipFile(BytesIO(response.content)) as z:
+        doc = etree.fromstring(z.read("EPUB/story.xhtml"))
+        for rt in doc.findall(".//{*}rt"):
+            rt.getparent().remove(rt)
+        assert tokens == ["".join(p.itertext()) for p in doc.findall(".//{*}p")]
+    assert "".join(tokens[::2]) == source and "".join(tokens[1::2]) == target
+    assert original == translated.read_bytes()

@@ -848,6 +848,10 @@ const zhCN = {
     before_restore: '恢复前备份',
   },
   study: {
+    shortPairs: '短段对照 · 日文每段约 60～120 字',
+    shortHint: '仅调整预览和导出排版，无需重译。保留短对白。自动对齐可能有偏差，可取消勾选查看原段落。',
+    addedPairs: '本章增加 {n} 组对照。',
+    noSplit: '本章保留原分段。',
     review: '本地 AI 校对本章',
     reviewing: '正在校对读音…',
     reviewHint: '只将歧义词附近的短句发给本机模型。导出包含本次校对，切换版本或离开页面后清除。',
