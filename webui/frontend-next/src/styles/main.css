@@ -450,9 +450,17 @@ textarea:focus-visible {
   }
 }
 
-/* 统一原生 select 在浅色/深色下的下拉框对比度与聚焦环 */
+/* 统一原生 select 在浅色/深色下的下拉框对比度、单行等高与聚焦环 */
 select {
   color-scheme: light;
+}
+
+select:not([multiple]) {
+  height: 2.375rem;
+  padding-right: 2rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .dark select {

@@ -185,6 +185,23 @@ export interface VersionRow {
   status: string
 }
 
+export type OutputNamingStyle = 'en' | 'mixed' | 'zh'
+
+export interface RenameOutputsResult {
+  ok: boolean
+  style: OutputNamingStyle
+  renamed: number
+  skipped: string[]
+  changes: Array<{ from: string; to: string }>
+}
+
+export interface TaskHistoryPoint {
+  t: number
+  done: number
+  pct: number
+  speed?: number | null
+}
+
 export interface TaskStatus {
   state: string
   pid: number | null
@@ -204,6 +221,13 @@ export interface TaskStatus {
   error_summary: string | null
   cause: string | null
   log_path: string | null
+  stage?: string
+  stage_detail?: string
+  plan?: {
+    trial?: boolean
+    ja_ruby?: boolean
+    auto_export_azw3?: boolean
+  }
 }
 
 export interface TaskProgressEvent {
@@ -211,6 +235,9 @@ export interface TaskProgressEvent {
   done: number
   total: number
   pct: number | null
+  rate?: number | null
+  speed?: number | null
+  eta?: string | null
 }
 
 export type ScheduleQueueTask = Omit<TaskStartPayload, 'api_key' | 'resume'> & {
@@ -410,6 +437,10 @@ export interface AppConfig {
   translation_style?: string
   prompt?: string
   proxy?: string
+  output_naming_style?: OutputNamingStyle
+  cloud_peak_avoidance?: boolean
+  cloud_peak_start?: string
+  cloud_peak_end?: string
 }
 
 /** POST /api/task/start 请求体：与后端 StartPayload 一一对应。
@@ -477,6 +508,11 @@ export interface ConfigUpdatePayload {
   translation_first?: boolean
   translate_tags?: string
   translation_style?: string
+  proxy?: string
+  output_naming_style?: OutputNamingStyle
+  cloud_peak_avoidance?: boolean
+  cloud_peak_start?: string
+  cloud_peak_end?: string
 }
 
 export interface ModelsFetchResult {

@@ -68,7 +68,8 @@ def test_nightly_epub_flow(tmp_path, monkeypatch):
         await asyncio.wait_for(task._reader_task, timeout=30)
         assert task.state == "completed", list(task.logs)
         assert not server.book_row(book)["has_bilingual"]
-        preview = tmp_path / "双语样书_bilingual_preview.epub"
+        preview = server.find_preview_output(book)
+        assert preview is not None and preview.name == "[test][en-zh] 双语样书.epub"
         assert _read_chapter_paragraphs(preview)[:2] == [sentences[0], "ZH:" + sentences[0]]
         assert sum(p.startswith("ZH:") for p in _read_chapter_paragraphs(preview)) == 1
         assert checkpoint.read_bytes() == original_checkpoint
@@ -104,7 +105,8 @@ def test_nightly_epub_flow(tmp_path, monkeypatch):
         assert task.resume_used
         await asyncio.wait_for(task._reader_task, timeout=30)
         assert task.state == "completed", list(task.logs)
-        output = tmp_path / "双语样书_bilingual.epub"
+        output = server.find_canonical_output(book)
+        assert output is not None and output.name == "[en-zh] 双语样书.epub"
         expected = [paragraph for s in sentences for paragraph in (s, "ZH:" + s)]
         assert _read_chapter_paragraphs(output) == expected
         assert (await server.download(output.name)).path == output

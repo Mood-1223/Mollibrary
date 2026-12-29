@@ -16,6 +16,14 @@ from pydantic import BaseModel, Field, StrictInt
 from starlette.background import BackgroundTask
 
 from book_maker import japanese
+from book_maker.bilingual_outputs import (
+    DEFAULT_NAMING_STYLE,
+    build_output_filename,
+    build_source_study_filename,
+    find_canonical_output,
+    find_preview_output,
+    parse_bilingual_output,
+)
 from book_maker.glossary import load_terms, terms_path_for
 from book_maker.partial_export import build_partial_kindle_input, read_partial_selection
 from webui import local_readings
@@ -68,6 +76,8 @@ def study_router(
     source_book,
     local_profile=None,
     save_study: Optional[Callable[[Path, Path, str, str], Awaitable[dict]]] = None,
+    naming_style: Optional[Callable[[], str]] = None,
+    default_target_lang: Optional[Callable[[], str]] = None,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -100,18 +110,32 @@ def study_router(
             raise HTTPException(400, "请选择 EPUB 或 TXT / Select an EPUB or TXT")
         book = source
         if edition == "preview":
-            book = source.with_name(f"{source.stem}_bilingual_preview.epub")
-            if not book.is_file() or book.is_symlink() or not name.lower().endswith(".epub"):
+            found = find_preview_output(source) if name.lower().endswith(".epub") else None
+            if found is None or not found.is_file() or found.is_symlink():
                 raise HTTPException(404, "找不到双语试译版 / Trial preview unavailable")
+            book = found
         elif edition != "source":
-            book = source.with_name(f"{source.stem}_bilingual.epub")
-            if not book.is_file() or book.is_symlink() or not name.lower().endswith(".epub"):
+            found = find_canonical_output(source) if name.lower().endswith(".epub") else None
+            if found is None or not found.is_file() or found.is_symlink():
                 raise HTTPException(404, "找不到双语正本 / Bilingual edition unavailable")
+            book = found
         if not kana and not loans:
             raise HTTPException(400, "请至少选择一种标注 / Select an annotation")
         side = "translation" if edition == "translation" else "source"
         short_pairs = request.short_pairs and edition in {"bilingual", "preview"}
         suffix = japanese.study_suffix(short_pairs)
+        style = naming_style() if naming_style is not None else DEFAULT_NAMING_STYLE
+        parsed_book = parse_bilingual_output(book.name) if edition != "source" else None
+        tgt_lang = (
+            (str(parsed_book["tgt_lang"]) if parsed_book and parsed_book.get("tgt_lang") else None)
+            or (default_target_lang() if default_target_lang is not None else None)
+            or "zh"
+        )
+        src_lang = (
+            (str(parsed_book["src_lang"]) if parsed_book and parsed_book.get("src_lang") else None)
+            or ("ja" if side == "source" else None)
+        )
+        out_edition = "preview" if edition == "preview" else "canonical"
         work = TemporaryDirectory(prefix="mollibrary-ja-")
         pending_download = False
         try:
@@ -148,8 +172,30 @@ def study_router(
                     )
                 if save_study is None:
                     raise HTTPException(503, "当前服务不支持保存到书库 / Save to library unavailable")
-                target_name = f"{book.stem}_{suffix}.epub"
+                target_name = build_output_filename(
+                    source.stem,
+                    ".epub",
+                    style=style,
+                    edition=out_edition,
+                    src_lang=src_lang,
+                    tgt_lang=tgt_lang,
+                    study=suffix,
+                )
                 return await save_study(source, target, target_name, request.format)
+
+            download_name = (
+                build_source_study_filename(source.stem, f".{request.format}", style=style)
+                if edition == "source"
+                else build_output_filename(
+                    source.stem,
+                    f".{request.format}",
+                    style=style,
+                    edition=out_edition,
+                    src_lang=src_lang,
+                    tgt_lang=tgt_lang,
+                    study=suffix,
+                )
+            )
 
             if request.format == "azw3":
                 azw3_target = Path(work.name) / "reading.azw3"
@@ -157,7 +203,7 @@ def study_router(
                 response = FileResponse(
                     azw3_target,
                     media_type="application/vnd.amazon.ebook",
-                    filename=f"{book.stem}_{suffix}.azw3",
+                    filename=download_name,
                     background=BackgroundTask(work.cleanup),
                 )
                 pending_download = True
@@ -166,7 +212,7 @@ def study_router(
             response = FileResponse(
                 target,
                 media_type="application/epub+zip",
-                filename=f"{book.stem}_{suffix}.epub",
+                filename=download_name,
                 background=BackgroundTask(work.cleanup),
             )
             pending_download = True

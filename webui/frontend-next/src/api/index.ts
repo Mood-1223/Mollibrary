@@ -27,12 +27,15 @@ import type {
   ModelVerificationResult,
   ModelsFetchResult,
   OutputLocation,
+  OutputNamingStyle,
   OutputRow,
+  RenameOutputsResult,
   ScheduleStatus,
   ScheduleUpdatePayload,
   ServerInfo,
   SystemMetrics,
   TailscaleAccess,
+  TaskHistoryPoint,
   TaskLogsResult,
   TaskStartPayload,
   TaskStatus,
@@ -68,6 +71,8 @@ export const api = {
 
   listBooks: (reindex = false) => get<BookRow[]>('/api/books', reindex ? { reindex } : undefined),
   organizeBooks: () => post<{ ok: boolean; moved_books: number; moved_files: number; skipped: string[]; folders: string[]; loose_remaining: number }>('/api/books/organize'),
+  renameOutputs: (style?: OutputNamingStyle) =>
+    post<RenameOutputsResult>('/api/books/rename-outputs', style ? { style } : {}),
   trash: () => get<TrashRow[]>('/api/books/trash'),
   restoreBook: (id: string) => post<{ ok: boolean; name: string }>(`/api/books/trash/${encodeURIComponent(id)}/restore`),
   purgeBook: (id: string) => del<{ ok: boolean }>(`/api/books/trash/${encodeURIComponent(id)}`),
@@ -103,6 +108,7 @@ export const api = {
 
   taskStatus: () => get<TaskStatus>('/api/task/status'),
   taskLogs: (limit = 400) => get<TaskLogsResult>('/api/task/logs', { limit }),
+  taskHistory: () => get<{ points: TaskHistoryPoint[] }>('/api/task/history'),
   startTask: (payload: TaskStartPayload) => post<TaskStatus>('/api/task/start', payload),
   stopTask: () => post<TaskStatus>('/api/task/stop'),
   config: () => get<AppConfig>('/api/config'),

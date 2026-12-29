@@ -398,7 +398,8 @@ def test_short_reading_preview_and_download_agree(library):
     assert page["added_pairs"] == 1
     tokens = "".join(t[0] for t in page["tokens"]).splitlines()
     response = client.post(url, json={**opts, "download": True})
-    assert response.status_code == 200 and "ja-short" in response.headers["content-disposition"]
+    disp = response.headers["content-disposition"]
+    assert response.status_code == 200 and ("ruby-s" in disp or "ja-short" in disp)
     with ZipFile(BytesIO(response.content)) as z:
         doc = etree.fromstring(z.read("EPUB/story.xhtml"))
         for rt in doc.findall(".//{*}rt"):

@@ -17,7 +17,12 @@ from ebooklib import ITEM_DOCUMENT, epub
 from lxml import etree
 
 from book_maker import epubcheck
-from book_maker.bilingual_outputs import classify_bilingual_output, strip_layout_tails
+from book_maker.bilingual_outputs import (
+    build_output_filename,
+    classify_bilingual_output,
+    parse_bilingual_output,
+    strip_layout_tails,
+)
 from book_maker.epub_validator import EpubValidationReport, validate_epub
 from book_maker.epubcheck import EpubcheckFailure
 from book_maker.loader.epub_loader import (
@@ -452,15 +457,23 @@ def _issue_payload(report: EpubValidationReport) -> list[dict[str, str]]:
     ]
 
 
-def export_layout_epub(source_path: str | Path, books_dir: str | Path,
-                       settings: dict[str, Any]) -> dict[str, Any]:
+def export_layout_epub(
+    source_path: str | Path,
+    books_dir: str | Path,
+    settings: dict[str, Any],
+    *,
+    naming_style: str | None = None,
+    src_lang: str | None = None,
+    tgt_lang: str | None = None,
+) -> dict[str, Any]:
     """Create and validate a sibling EPUB; never mutate the selected input."""
     source = Path(source_path).resolve()
     root = Path(books_dir).resolve()
     classified = classify_bilingual_output(source.name)
+    parsed = parse_bilingual_output(source.name)
     if (not source.is_relative_to(root) or not source.is_file()
             or source.suffix.lower() != ".epub"
-            or classified is None or classified["edition"] == "temp"):
+            or classified is None or parsed is None or classified["edition"] == "temp"):
         raise LayoutExportError("The selected EPUB is unavailable", cause="source_unavailable")
     base_stem = strip_layout_tails(source.stem)
     normalized = normalize_layout_settings(settings)
@@ -543,7 +556,20 @@ def export_layout_epub(source_path: str | Path, books_dir: str | Path,
             cause="unknown_layout",
         )
 
-    output_name = f"{base_stem}_layout_{uuid.uuid4().hex[:12]}.epub"
+    if naming_style:
+        output_name = build_output_filename(
+            str(parsed["src_stem"]),
+            ".epub",
+            style=naming_style,
+            edition=str(parsed["edition"]),
+            src_lang=src_lang or (str(parsed["src_lang"]) if parsed["src_lang"] else None),
+            tgt_lang=tgt_lang or (str(parsed["tgt_lang"]) if parsed["tgt_lang"] else "zh"),
+            study=str(parsed["study"]) if parsed["study"] else None,
+            locale=str(parsed["locale"]) if parsed["locale"] else None,
+            layout_id=uuid.uuid4().hex[:6],
+        )
+    else:
+        output_name = f"{base_stem}_layout_{uuid.uuid4().hex[:12]}.epub"
     output_path = (root / output_name).resolve()
     if not output_path.is_relative_to(root):
         raise LayoutExportError("Invalid generated output name", cause="invalid_output")

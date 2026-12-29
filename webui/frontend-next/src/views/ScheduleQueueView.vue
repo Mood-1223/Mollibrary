@@ -65,20 +65,22 @@ const newTask = reactive({
   language: 'zh-hans',
   jaRuby: false,
   jaShortPairs: true,
-  autoExportAzw3: false,
+  autoExportAzw3: true,
 })
 const selectedScheduleBook = computed(() => books.value.find((item) => item.name === newTask.book) ?? null)
 const selectedScheduleIsEpub = computed(() => selectedScheduleBook.value?.type.toLowerCase() === 'epub')
-const selectedScheduleIsJapanese = computed(() => {
-  const b = selectedScheduleBook.value
-  if (!b) return false
-  return !!b.is_japanese
-    || /^(ja|jpn)(-|_|$)/i.test(b.language ?? '')
-    || /[\u3040-\u309f\u30a0-\u30ff]/.test(`${b.title ?? ''} ${b.name}`)
-    || /^(ja|jpn)(-|_|$)/i.test(newTask.sourceLanguage)
-})
+const selectedScheduleSourceIsJa = computed(() => /^(ja|jpn)(-|_|$)/i.test(newTask.sourceLanguage))
 watch(() => newTask.book, () => {
-  newTask.jaRuby = selectedScheduleIsEpub.value && selectedScheduleIsJapanese.value
+  newTask.autoExportAzw3 = selectedScheduleIsEpub.value
+  newTask.jaRuby = selectedScheduleIsEpub.value && selectedScheduleSourceIsJa.value
+})
+watch(() => newTask.sourceLanguage, (lang) => {
+  if (selectedScheduleIsEpub.value && /^(ja|jpn)(-|_|$)/i.test(lang)) {
+    newTask.jaRuby = true
+    newTask.jaShortPairs = true
+  } else {
+    newTask.jaRuby = false
+  }
 })
 
 const running = computed(() => ['running', 'stopping'].includes(taskStore.status?.state ?? ''))
@@ -216,8 +218,8 @@ function taskPayloadForBook(book: string) {
   const profile: TranslationProfile = ['standard', 'inst_trans', 'hymt_fast', 'hymt_literary'].includes(defaults.translation_profile || '')
     ? defaults.translation_profile as TranslationProfile
     : 'standard'
-  const defaultSeg = defaults.max_segment_chars ?? 320
-  const isJaEpub = selectedScheduleIsEpub.value && selectedScheduleIsJapanese.value
+  const defaultSeg = defaults.max_segment_chars ?? 160
+  const isJaEpub = selectedScheduleIsEpub.value && selectedScheduleSourceIsJa.value
   const payload = buildTranslatePayload({
     book,
     modelSource: newTask.modelSource,
@@ -442,7 +444,7 @@ onBeforeUnmount(() => {
               <label class="block space-y-1.5 text-sm font-medium text-ink">
                 <span>{{ t('schedule.book') }}</span>
                 <select v-model="newTask.book" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm" :disabled="loading || queueLocked || !books.length">
-                  <option value="" disabled>{{ books.length ? t('schedule.chooseBook') : t('schedule.noBooks') }}</option>
+                  <option value="" disabled>{{ loading ? t('common.loading') : books.length ? t('schedule.chooseBook') : t('schedule.noBooks') }}</option>
                   <option v-for="book in books" :key="book.name" :value="book.name" :disabled="book.has_bilingual">
                     {{ book.name }}{{ book.has_bilingual ? ` · ${t('schedule.alreadyTranslated')}` : '' }}
                   </option>
@@ -470,11 +472,11 @@ onBeforeUnmount(() => {
               </label>
             </div>
             <div v-if="selectedScheduleIsEpub" class="flex flex-wrap gap-4 rounded-md border border-line/80 bg-panel-soft/60 px-3 py-2 text-xs text-ink">
-              <label class="inline-flex items-center gap-1.5 font-medium">
+              <label v-if="selectedScheduleSourceIsJa" class="inline-flex items-center gap-1.5 font-medium">
                 <input v-model="newTask.jaRuby" type="checkbox" class="size-3.5 accent-pine" :disabled="loading || queueLocked" />
                 {{ t('studio.jaRubyEnable') }}
               </label>
-              <label v-if="newTask.jaRuby" class="inline-flex items-center gap-1.5">
+              <label v-if="selectedScheduleSourceIsJa && newTask.jaRuby" class="inline-flex items-center gap-1.5">
                 <input v-model="newTask.jaShortPairs" type="checkbox" class="size-3.5 accent-pine" :disabled="loading || queueLocked" />
                 {{ t('study.shortPairs') }}
               </label>

@@ -176,7 +176,7 @@ async function revealOutputFolder(name: string): Promise<void> {
       </Button>
     </div>
 
-    <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
+    <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
       <!-- 书库 -->
       <Card class="studio-card-lift">
         <CardHeader>
@@ -238,13 +238,14 @@ async function revealOutputFolder(name: string): Promise<void> {
 
       <!-- PDF 任务 -->
       <Card class="studio-card-lift">
-        <CardHeader>
+        <CardHeader class="flex flex-row items-center justify-between gap-2">
           <CardTitle class="flex items-center gap-2.5 text-base">
             <span class="flex size-8 items-center justify-center rounded-lg bg-accent-soft text-pine ring-1 ring-pine/15">
               <FileText class="size-4" aria-hidden="true" />
             </span>
             {{ t('dashboard.cardDoc') }}
           </CardTitle>
+          <Badge v-if="docLoaded && docStatus?.state" :variant="docStateVariant(docStatus.state)">{{ stateLabel(docStatus.state) }}</Badge>
         </CardHeader>
         <CardContent class="space-y-2 text-sm">
           <template v-if="docLoaded && docStatus">
@@ -259,7 +260,6 @@ async function revealOutputFolder(name: string): Promise<void> {
               </p>
             </div>
             <p v-else class="text-ink-soft">{{ t('dashboard.docIdle') }}</p>
-            <Badge v-if="docStatus.state" :variant="docStateVariant(docStatus.state)">{{ stateLabel(docStatus.state) }}</Badge>
           </template>
           <p v-else-if="docLoaded" class="text-ink-soft">{{ t('dashboard.docUnavailable') }}</p>
           <p v-else class="text-ink-soft">{{ t('common.loading') }}</p>
@@ -269,24 +269,24 @@ async function revealOutputFolder(name: string): Promise<void> {
 
       <!-- 本地模型 -->
       <Card class="studio-card-lift">
-        <CardHeader>
+        <CardHeader class="flex flex-row items-center justify-between gap-2">
           <CardTitle class="flex items-center gap-2.5 text-base">
             <span class="flex size-8 items-center justify-center rounded-lg bg-accent-soft text-pine ring-1 ring-pine/15">
               <Cpu class="size-4" aria-hidden="true" />
             </span>
             {{ t('dashboard.cardModel') }}
           </CardTitle>
+          <Badge v-if="modelLoaded && modelHealth?.available" :tone="modelHealth.healthy ? 'green' : 'amber'">
+            {{ modelHealth.healthy ? t('dashboard.modelHealthy') : t('dashboard.modelUnhealthy') }}
+          </Badge>
         </CardHeader>
         <CardContent class="space-y-1.5 text-sm">
           <template v-if="modelLoaded && modelHealth">
             <p v-if="!modelHealth.available" class="text-ink-soft">{{ t('dashboard.modelNotConfigured') }}</p>
             <template v-else>
-              <div class="flex items-center gap-2">
-                <Badge :tone="modelHealth.healthy ? 'green' : 'amber'">
-                  {{ modelHealth.healthy ? t('dashboard.modelHealthy') : t('dashboard.modelUnhealthy') }}
-                </Badge>
-                <span v-if="modelHealth.model_label || modelHealth.model_name" class="truncate text-xs text-ink-soft">{{ modelHealth.model_label || modelHealth.model_key || modelHealth.model_name }}</span>
-              </div>
+              <p v-if="modelHealth.model_label || modelHealth.model_name" class="truncate text-ink" :title="modelHealth.model_label || modelHealth.model_key || modelHealth.model_name">
+                {{ modelHealth.model_label || modelHealth.model_key || modelHealth.model_name }}
+              </p>
               <p v-if="!modelHealth.healthy && modelHealth.hint" class="text-xs leading-relaxed text-warn">{{ modelHealth.hint }}</p>
             </template>
           </template>
@@ -328,7 +328,7 @@ async function revealOutputFolder(name: string): Promise<void> {
       </Card>
 
       <!-- 近期成品 -->
-      <Card class="studio-card-lift sm:col-span-2 xl:col-span-1">
+      <Card class="studio-card-lift sm:col-span-2 lg:col-span-1">
         <CardHeader>
           <CardTitle class="flex items-center gap-2.5 text-base">
             <span class="flex size-8 items-center justify-center rounded-lg bg-accent-soft text-pine ring-1 ring-pine/15">

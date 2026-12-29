@@ -2,18 +2,19 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { BookOpen, Cpu, Download, ExternalLink, FolderOpen, Languages, LoaderCircle, Play, Square, Wifi, WifiOff } from 'lucide-vue-next'
+import { BookOpen, Clock, Construction, Cpu, Download, ExternalLink, FolderOpen, Languages, LoaderCircle, Play, SlidersHorizontal, Square } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Progress } from '@/components/ui/progress'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import GlossaryEditor from '../components/GlossaryEditor.vue'
+import TaskProgressPanel from '../components/TaskProgressPanel.vue'
 import WorkspaceTabs from '../components/WorkspaceTabs.vue'
 import {
   api, downloadUrl, type ResumeState,
   type AppConfig, type BookMeta, type BookRow, type CloudProfile, type LanguageRow,
-  type LocalModelHealth, type OutputRow, type TaskStartPayload,
+  type LocalModelHealth, type OutputRow, type ScheduleQueueTask, type TaskStartPayload,
 } from '../api'
 import { isConvertibleOutput } from '../lib/bilingual-outputs'
 import { buildOnlyFilelist, buildTranslatePayload } from '../lib/translate-payload'
@@ -63,6 +64,7 @@ const progressSupported = ref(false)
 const progressLoading = ref(false)
 const progressError = ref('')
 const confirmRestart = ref(false)
+const scheduleNotice = ref('')
 let progressRequest = 0
 
 const form = reactive({
@@ -72,8 +74,8 @@ const form = reactive({
   source_language: 'auto',
   temperature: 1,
   translation_profile: 'standard' as ProfileChoice,
-  max_segment_chars: 320,
-  segment_choice: '320' as SegmentChoice,
+  max_segment_chars: 160,
+  segment_choice: '160' as SegmentChoice,
   order: 'original_first' as OrderChoice,
   use_context: false,
   translate_tags: 'p',
@@ -87,7 +89,10 @@ const form = reactive({
   ja_kana: true,
   ja_loans: true,
   ja_short_pairs: true,
-  auto_export_azw3: false,
+  auto_export_azw3: true,
+  cloud_peak_avoidance: false,
+  cloud_peak_start: '09:00',
+  cloud_peak_end: '23:00',
 })
 
 const selectedBook = computed(() => books.value.find((book) => book.name === form.book) ?? null)
@@ -97,35 +102,114 @@ const glossaryEnabled = computed({
   get: () => glossaryChoices.get(form.book) ?? !!config.value?.glossary,
   set: (enabled: boolean) => { glossaryChoices.set(form.book, enabled) },
 })
-const bookOutputs = computed(() => outputs.value.filter((output) =>
-  output.book === form.book && !output.temp))
+const bookOutputs = computed(() => outputs.value
+  .filter((output) => output.book === form.book && !output.temp)
+  .sort((a, b) => {
+    const rank = (o: OutputRow) => (o.study && !o.preview ? 0 : o.study ? 1 : o.canonical ? 2 : 3)
+    return rank(a) - rank(b) || b.mtime - a.mtime
+  }))
+const hasStudyOutput = computed(() => bookOutputs.value.some((output) => !!output.study))
 const isEpub = computed(() => selectedBook.value?.type.toLowerCase() === 'epub')
-const isJapaneseBook = computed(() => {
+const detectedJapaneseBook = computed(() => {
   const b = selectedBook.value
   if (!b) return false
   return !!b.is_japanese
     || /^(ja|jpn)(-|_|$)/i.test(b.language ?? '')
     || /[\u3040-\u309f\u30a0-\u30ff]/.test(`${b.title ?? ''} ${b.name}`)
-    || /^(ja|jpn)(-|_|$)/i.test(form.source_language)
 })
+const isSourceJapanese = computed(() => /^(ja|jpn)(-|_|$)/i.test(form.source_language))
+const isEnglishBook = computed(() => {
+  const b = selectedBook.value
+  if (!b || isSourceJapanese.value || (form.source_language === 'auto' && detectedJapaneseBook.value)) return false
+  return /^(en|eng)(-|_|$)/i.test(form.source_language)
+    || (form.source_language === 'auto' && /^(en|eng)(-|_|$)/i.test(b.language ?? ''))
+})
+const detectedLanguageLabel = computed(() => {
+  if (!selectedBook.value) return ''
+  if (detectedJapaneseBook.value) return t('studio.detectedJapanese')
+  if (/^(en|eng)(-|_|$)/i.test(selectedBook.value.language ?? '')) return t('studio.detectedEnglish')
+  const lang = (selectedBook.value.language || '').trim()
+  return lang ? lang : ''
+})
+const effectiveSourceLangLabel = computed(() => {
+  if (form.source_language !== 'auto') return form.source_language
+  return detectedLanguageLabel.value
+    ? `${t('studio.autoLanguage')} (${detectedLanguageLabel.value})`
+    : t('studio.autoLanguage')
+})
+const cloudPeakActive = computed(() =>
+  form.model_source === 'cloud' && form.cloud_peak_avoidance && !form.trial)
+const cloudPeakInvalid = computed(() =>
+  form.model_source === 'cloud' && form.cloud_peak_avoidance
+  && (!form.cloud_peak_start || !form.cloud_peak_end || form.cloud_peak_start === form.cloud_peak_end))
+
+function toMinutes(hm: string): number {
+  const [h, m] = hm.split(':').map(Number)
+  return (h || 0) * 60 + (m || 0)
+}
+
+const isCurrentlyInPeak = computed(() => {
+  if (cloudPeakInvalid.value) return false
+  const now = new Date()
+  const cur = now.getHours() * 60 + now.getMinutes()
+  const start = toMinutes(form.cloud_peak_start)
+  const end = toMinutes(form.cloud_peak_end)
+  if (start < end) return cur >= start && cur < end
+  return cur >= start || cur < end
+})
+
+function setPeakPreset(start: string, end: string): void {
+  form.cloud_peak_start = start
+  form.cloud_peak_end = end
+}
 const jaRubyDisabled = computed(() =>
   !isEpub.value || (form.order === 'single' && !/^(ja|jpn)(-|_|$)/i.test(form.language)))
 const jaRubyInvalid = computed(() =>
-  !jaRubyDisabled.value && form.ja_ruby && !form.ja_kana && !form.ja_loans)
+  isSourceJapanese.value && !jaRubyDisabled.value && form.ja_ruby && !form.ja_kana && !form.ja_loans)
 const running = computed(() => ['running', 'stopping'].includes(task.status?.state ?? ''))
-const taskPct = computed(() => {
-  if (task.status?.state === 'completed') return 100
-  if (task.status?.pct !== null && task.status?.pct !== undefined) return task.status.pct
-  const total = task.status?.total ?? 0
-  return total > 0 ? Math.min(100, (task.status?.done ?? 0) / total * 100) : 0
-})
-const stateLabel = computed(() => {
-  const keys: Record<string, string> = {
-    idle: 'studio.taskIdle', running: 'studio.taskRunning', stopping: 'studio.taskStopping',
-    completed: 'studio.taskCompleted', failed: 'studio.taskFailed',
+const profileLabel = computed(() => {
+  const keys: Record<ProfileChoice, string> = {
+    standard: 'studio.profileStandard',
+    inst_trans: 'studio.profileInstTrans',
+    hymt_fast: 'studio.profileFast',
+    hymt_literary: 'studio.profileLiterary',
   }
-  const state = task.status?.state ?? 'idle'
-  return t(keys[state] ?? 'common.unavailable')
+  return t(keys[form.translation_profile])
+})
+const orderLabel = computed(() => {
+  if (form.order === 'translation_first') return t('studio.translationFirst')
+  if (form.order === 'single') return t('studio.onlyTranslation')
+  return t('studio.originalFirst')
+})
+const segmentLabel = computed(() => {
+  if (isEpub.value && isSourceJapanese.value && form.ja_ruby && form.ja_short_pairs && form.segment_choice !== 'sentence') {
+    return t('studio.segmentModeJaDefault')
+  }
+  if (form.segment_choice === 'sentence') return t('studio.segmentSentence')
+  if (form.segment_choice === 'off') return t('studio.segmentOff')
+  if (isEpub.value && isEnglishBook.value && form.max_segment_chars === 160) {
+    return t('studio.segmentModeEnDefault')
+  }
+  return t('studio.segmentModeCustom', { n: form.max_segment_chars })
+})
+const namingPairPreview = computed(() => {
+  const style = config.value?.output_naming_style
+  const src = isSourceJapanese.value || detectedJapaneseBook.value ? 'ja'
+    : isEnglishBook.value ? 'en' : 'bi'
+  if (style === 'zh') {
+    if (src === 'ja') return '日中'
+    if (src === 'en') return '英中'
+    return '双语'
+  }
+  const tgt = (form.language || 'zh').split('-')[0] || 'zh'
+  return `${src}-${tgt}`
+})
+const namingLabel = computed(() => {
+  const style = config.value?.output_naming_style
+  const pair = namingPairPreview.value
+  if (style === 'mixed') return t('studio.namingBadgeMixed', { pair })
+  if (style === 'zh') return t('studio.namingBadgeZh', { pair })
+  return t('studio.namingBadgeEn', { pair })
 })
 const activeLocalModelKey = computed(() =>
   localHealth.value?.model_key || config.value?.local?.model_key || localCatalog.value?.current || '')
@@ -154,9 +238,10 @@ const localModelMismatch = computed(() =>
   && !!activeLocalModelKey.value
   && selectedLocalModelKey.value !== activeLocalModelKey.value)
 const startDisabled = computed(() =>
-  loading.value || busy.value || running.value || !form.book || progressLoading.value
+  loading.value || busy.value || (running.value && !cloudPeakActive.value) || !form.book || progressLoading.value
   || jaRubyInvalid.value
-  || (!form.trial && (!!progressError.value || !!resumeProblem.value))
+  || cloudPeakInvalid.value
+  || (!form.trial && !cloudPeakActive.value && (!!progressError.value || !!resumeProblem.value))
   || (form.model_source === 'cloud' && switchingCloudProfile.value)
   || (form.model_source === 'local' && (localHealthLoading.value || localSetupRunning.value
     || !localHealth.value?.available || !localHealth.value?.healthy || localModelMismatch.value)),
@@ -189,7 +274,7 @@ function applyConfig(value: Partial<AppConfig>): void {
   if (value.translation_profile && ['standard', 'inst_trans', 'hymt_fast', 'hymt_literary'].includes(value.translation_profile)) {
     form.translation_profile = value.translation_profile as ProfileChoice
   }
-  form.max_segment_chars = value.max_segment_chars ?? 320
+  form.max_segment_chars = value.max_segment_chars ?? 160
   form.segment_choice = value.single_sentence ? 'sentence'
     : [100, 160, 320, 640].includes(form.max_segment_chars)
       ? String(form.max_segment_chars) as SegmentChoice
@@ -200,6 +285,10 @@ function applyConfig(value: Partial<AppConfig>): void {
   form.translate_tags = value.translate_tags || 'p'
   form.prompt = value.prompt || ''
   form.translation_style = value.translation_style || ''
+  form.proxy = value.proxy || ''
+  if (value.cloud_peak_avoidance !== undefined) form.cloud_peak_avoidance = !!value.cloud_peak_avoidance
+  if (value.cloud_peak_start) form.cloud_peak_start = value.cloud_peak_start
+  if (value.cloud_peak_end) form.cloud_peak_end = value.cloud_peak_end
 }
 
 async function loadOutputs(): Promise<void> {
@@ -409,16 +498,26 @@ watch(() => task.status?.state, (state, prev) => {
 })
 watch(() => form.book, (name) => {
   applyConfig(config.value ?? {})
-  const jaEpub = isEpub.value && isJapaneseBook.value
-  if (jaEpub) {
-    if (!config.value?.single_sentence && (config.value?.max_segment_chars ?? 320) >= 320) {
-      setSegmentChoice('160')
+  scheduleNotice.value = ''
+  if (isEpub.value) {
+    // 默认导出 Kindle AZW3（所有 EPUB 书籍）
+    form.auto_export_azw3 = true
+    if (isSourceJapanese.value) {
+      if (!config.value?.single_sentence && (config.value?.max_segment_chars == null || config.value.max_segment_chars === 320)) {
+        setSegmentChoice('160')
+      }
+      form.ja_ruby = !jaRubyDisabled.value
+      form.ja_short_pairs = true
+    } else {
+      form.ja_ruby = false
+      form.ja_short_pairs = false
+      if (isEnglishBook.value && !config.value?.single_sentence && config.value?.max_segment_chars == null) {
+        setSegmentChoice('160')
+      }
     }
-    form.ja_ruby = !jaRubyDisabled.value
-    form.ja_short_pairs = true
-    if (calibreAvailable.value === true) form.auto_export_azw3 = true
   } else {
     form.ja_ruby = false
+    form.ja_short_pairs = false
     form.auto_export_azw3 = false
   }
   exportNotice.value = null
@@ -428,6 +527,18 @@ watch(() => form.book, (name) => {
     form.segment_choice = [100, 160, 320, 640].includes(form.max_segment_chars)
       ? String(form.max_segment_chars) as SegmentChoice
       : form.max_segment_chars > 0 ? 'custom' : 'off'
+  }
+})
+watch(() => form.source_language, (lang) => {
+  if (isEpub.value && /^(ja|jpn)(-|_|$)/i.test(lang)) {
+    if (!config.value?.single_sentence && (config.value?.max_segment_chars == null || config.value.max_segment_chars === 320)) {
+      setSegmentChoice('160')
+    }
+    form.ja_ruby = !jaRubyDisabled.value
+    form.ja_short_pairs = true
+  } else {
+    form.ja_ruby = false
+    form.ja_short_pairs = false
   }
 })
 watch(() => route.query.book, (name) => {
@@ -485,7 +596,7 @@ function buildPayload(): TaskStartPayload {
     trialNum: form.test_num,
     resume: form.resume === 'auto' ? null : form.resume === 'force',
     onlyFilelist: onlyFilelist.value,
-    jaRuby: isEpub.value && !jaRubyDisabled.value && form.ja_ruby,
+    jaRuby: isEpub.value && isSourceJapanese.value && !jaRubyDisabled.value && form.ja_ruby,
     jaKana: form.ja_kana,
     jaLoans: form.ja_loans,
     jaShortPairs: form.ja_short_pairs,
@@ -506,6 +617,51 @@ function buildPayload(): TaskStartPayload {
 
 async function startTask(confirmed = false): Promise<void> {
   if (!form.book || startDisabled.value) return
+  if (cloudPeakActive.value) {
+    busy.value = true
+    pageError.value = null
+    scheduleNotice.value = ''
+    try {
+      if (typeof api.saveConfig === 'function') {
+        config.value = await api.saveConfig({
+          cloud_peak_avoidance: true,
+          cloud_peak_start: form.cloud_peak_start,
+          cloud_peak_end: form.cloud_peak_end,
+        })
+      }
+      const raw = buildPayload()
+      const { api_key: _ak, resume: _r, restart: _rs, progress_revision: _pr, ...queueItem } = raw
+      let weekdays = [1, 2, 3, 4, 5, 6, 7]
+      let existingQueue: ScheduleQueueTask[] = []
+      if (typeof api.schedule === 'function') {
+        try {
+          const cur = await api.schedule()
+          if (Array.isArray(cur.weekdays) && cur.weekdays.length) weekdays = cur.weekdays
+          existingQueue = (cur.queue || [])
+            .filter((item) => item.state !== 'completed' && item.book !== form.book)
+            .map(({ state: _s, ...rest }) => rest)
+        } catch {
+          /* ignore schedule read error; save fresh queue */
+        }
+      }
+      await api.saveSchedule({
+        enabled: true,
+        auto_resume: true,
+        weekdays,
+        windows: [{ start: form.cloud_peak_end, end: form.cloud_peak_start }],
+        queue: [queueItem as ScheduleQueueTask, ...existingQueue],
+      })
+      scheduleNotice.value = t(
+        isCurrentlyInPeak.value ? 'studio.offPeakScheduledInPeak' : 'studio.offPeakScheduledOffPeak',
+        { peakStart: form.cloud_peak_start, peakEnd: form.cloud_peak_end },
+      )
+    } catch (err) {
+      pageError.value = errorMessage(err)
+    } finally {
+      busy.value = false
+    }
+    return
+  }
   if (restartNeeded.value && !confirmed) {
     confirmRestart.value = true
     return
@@ -513,11 +669,16 @@ async function startTask(confirmed = false): Promise<void> {
   confirmRestart.value = false
   busy.value = true
   pageError.value = null
+  scheduleNotice.value = ''
   task.clearLogs()
   try {
+    if (form.model_source === 'cloud' && config.value?.cloud_peak_avoidance && typeof api.saveConfig === 'function') {
+      config.value = await api.saveConfig({ cloud_peak_avoidance: false })
+    }
     const status = await api.startTask(buildPayload())
     task.status = status
     void task.hydrateLogs()
+    void task.hydrateHistory()
   } catch (err) {
     pageError.value = errorMessage(err)
   } finally {
@@ -537,10 +698,6 @@ async function stopTask(): Promise<void> {
   } finally {
     busy.value = false
   }
-}
-
-function statusTime(value: number | null | undefined): string {
-  return value ? formatTimestamp(value) : '—'
 }
 
 async function openOutputFile(name: string): Promise<void> {
@@ -601,7 +758,7 @@ async function exportOutput(output: OutputRow, fmt: string): Promise<void> {
       {{ pageError }}
     </div>
 
-    <div class="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1.35fr)_minmax(280px,0.9fr)]">
+    <div class="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1.05fr)_minmax(340px,1fr)]">
       <div class="min-w-0 space-y-4">
         <Card>
           <CardHeader>
@@ -612,7 +769,7 @@ async function exportOutput(output: OutputRow, fmt: string): Promise<void> {
             <label class="block space-y-1.5 text-sm font-medium text-ink">
               <span>{{ t('studio.book') }}</span>
               <select v-model="form.book" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm" :disabled="loading || books.length === 0">
-                <option value="" disabled>{{ books.length ? t('studio.chooseBook') : t('studio.noBooks') }}</option>
+                <option value="" disabled>{{ loading ? t('common.loading') : books.length ? t('studio.chooseBook') : t('studio.noBooks') }}</option>
                 <option v-for="book in books" :key="book.name" :value="book.name">{{ book.name }}</option>
               </select>
             </label>
@@ -668,6 +825,55 @@ async function exportOutput(output: OutputRow, fmt: string): Promise<void> {
                 </div>
                 <p>{{ t(config?.cloud?.api_key_set ? 'studio.cloudKeyReady' : 'studio.cloudKeyMissing') }}</p>
                 <p v-if="config?.cloud?.api_base" class="break-all">{{ config.cloud.api_base }}</p>
+
+                <!-- Cloud peak-hour avoidance / off-peak scheduling -->
+                <div class="space-y-2.5 border-t border-line/70 pt-2.5 text-ink">
+                  <label class="flex items-start gap-2 text-xs font-medium sm:text-sm">
+                    <input v-model="form.cloud_peak_avoidance" type="checkbox" class="mt-0.5 size-4 accent-pine" />
+                    <span>
+                      <span class="inline-flex items-center gap-1.5">
+                        <Clock class="size-3.5 text-pine" />{{ t('studio.cloudPeakEnable') }}
+                      </span>
+                      <span class="mt-0.5 block text-xs font-normal text-ink-soft">{{ t('studio.cloudPeakHint') }}</span>
+                    </span>
+                  </label>
+
+                  <div v-if="form.cloud_peak_avoidance" class="space-y-2.5 rounded-md border border-pine/25 bg-panel/80 p-2.5">
+                    <div class="flex flex-wrap gap-1.5">
+                      <Button type="button" size="xs" :variant="form.cloud_peak_start === '09:00' && form.cloud_peak_end === '23:00' ? 'default' : 'outline'" @click="setPeakPreset('09:00', '23:00')">
+                        {{ t('studio.cloudPeakPresetNight') }}
+                      </Button>
+                      <Button type="button" size="xs" :variant="form.cloud_peak_start === '08:30' && form.cloud_peak_end === '00:30' ? 'default' : 'outline'" @click="setPeakPreset('08:30', '00:30')">
+                        {{ t('studio.cloudPeakPresetLate') }}
+                      </Button>
+                      <Button type="button" size="xs" :variant="form.cloud_peak_start === '14:00' && form.cloud_peak_end === '22:00' ? 'default' : 'outline'" @click="setPeakPreset('14:00', '22:00')">
+                        {{ t('studio.cloudPeakPresetEvening') }}
+                      </Button>
+                    </div>
+                    <div class="grid grid-cols-2 gap-2">
+                      <label class="block space-y-1 text-xs font-medium text-ink">
+                        <span>{{ t('studio.cloudPeakStart') }}</span>
+                        <input v-model="form.cloud_peak_start" type="time" class="w-full rounded-md border border-line bg-panel px-2 py-1 text-xs" />
+                      </label>
+                      <label class="block space-y-1 text-xs font-medium text-ink">
+                        <span>{{ t('studio.cloudPeakEnd') }}</span>
+                        <input v-model="form.cloud_peak_end" type="time" class="w-full rounded-md border border-line bg-panel px-2 py-1 text-xs" />
+                      </label>
+                    </div>
+                    <p v-if="cloudPeakInvalid" class="text-xs text-danger" role="alert">{{ t('studio.cloudPeakSameTimeError') }}</p>
+                    <div v-else class="space-y-1 text-xs">
+                      <p class="font-medium text-pine">
+                        {{ t('studio.cloudPeakOffWindow', { start: form.cloud_peak_end, end: form.cloud_peak_start }) }}
+                      </p>
+                      <p :class="isCurrentlyInPeak ? 'text-warn' : 'text-emerald-700 dark:text-emerald-400'">
+                        {{ isCurrentlyInPeak
+                          ? t('studio.cloudPeakStatusInPeak', { time: form.cloud_peak_end })
+                          : t('studio.cloudPeakStatusOffPeak', { time: form.cloud_peak_start }) }}
+                      </p>
+                      <p v-if="form.trial" class="text-ink-soft">{{ t('studio.cloudPeakTrialNote') }}</p>
+                    </div>
+                  </div>
+                </div>
               </div>
               <div v-else class="space-y-2 rounded-md border border-line bg-panel-soft px-3 py-2 text-xs text-ink-soft" role="status">
                 <div class="flex flex-wrap items-center justify-between gap-2">
@@ -721,7 +927,7 @@ async function exportOutput(output: OutputRow, fmt: string): Promise<void> {
               <label class="block space-y-1.5 text-sm font-medium text-ink">
                 <span>{{ t('studio.sourceLanguage') }}</span>
                 <select v-model="form.source_language" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm">
-                  <option value="auto">{{ t('studio.autoLanguage') }}</option>
+                  <option value="auto">{{ detectedLanguageLabel ? t('studio.autoLanguageDetected', { lang: detectedLanguageLabel }) : t('studio.autoLanguage') }}</option>
                   <option v-for="lang in languages" :key="`source-${lang.code}`" :value="lang.code">{{ lang.code }} · {{ lang.name }}</option>
                 </select>
               </label>
@@ -740,54 +946,6 @@ async function exportOutput(output: OutputRow, fmt: string): Promise<void> {
             <CardTitle class="flex items-center gap-2 text-base"><Languages class="size-4 text-pine" />{{ t('studio.translationOptions') }}</CardTitle>
           </CardHeader>
           <CardContent class="space-y-4">
-            <div class="grid gap-3 sm:grid-cols-2">
-              <label class="block space-y-1.5 text-sm font-medium text-ink">
-                <span>{{ t('studio.profile') }}</span>
-                <select v-model="form.translation_profile" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm">
-                  <option value="standard">{{ t('studio.profileStandard') }}</option>
-                  <option value="inst_trans">{{ t('studio.profileInstTrans') }}</option>
-                  <option v-if="form.model_source === 'local'" value="hymt_fast">{{ t('studio.profileFast') }}</option>
-                  <option v-if="form.model_source === 'local'" value="hymt_literary">{{ t('studio.profileLiterary') }}</option>
-                </select>
-                <span v-if="form.translation_profile === 'inst_trans'" class="block text-xs font-normal text-ink-soft">{{ t('studio.instTransHint') }}</span>
-                <span v-else-if="form.model_source === 'local'" class="block text-xs font-normal text-ink-soft">{{ t('studio.localProfilesHint') }}</span>
-              </label>
-              <label class="block space-y-1.5 text-sm font-medium text-ink">
-                <span>{{ t('studio.order') }}</span>
-                <select v-model="form.order" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm">
-                  <option value="original_first">{{ t('studio.originalFirst') }}</option>
-                  <option value="translation_first">{{ t('studio.translationFirst') }}</option>
-                  <option value="single">{{ t('studio.onlyTranslation') }}</option>
-                </select>
-              </label>
-            </div>
-
-            <div class="space-y-2">
-              <label class="block text-sm font-medium text-ink">{{ t('studio.segmentation') }}</label>
-              <div class="flex flex-wrap gap-2">
-                <Button v-for="choice in ['100','160','320','640','custom','off','sentence'] as SegmentChoice[]" :key="choice" type="button" size="sm" :variant="form.segment_choice === choice ? 'default' : 'outline'" :disabled="choice === 'sentence' && !isEpub" @click="setSegmentChoice(choice)">
-                  {{ choice === 'sentence' ? t('studio.segmentSentence') : choice === 'off' ? t('studio.segmentOff') : choice === 'custom' ? t('studio.segmentCustom') : `${choice}` }}
-                </Button>
-              </div>
-              <label v-if="form.segment_choice === 'custom'" class="block max-w-56 space-y-1.5 text-sm text-ink">
-                <span>{{ t('studio.segmentLength') }}</span>
-                <input v-model.number="form.max_segment_chars" type="number" min="1" max="5000" class="w-full rounded-md border border-line bg-panel px-3 py-2" />
-              </label>
-              <p class="text-xs text-ink-soft">{{ t('studio.segmentHint') }}</p>
-              <p v-if="form.segment_choice === 'sentence'" class="text-xs text-ink-soft">{{ t('studio.segmentSentenceHint') }}</p>
-            </div>
-
-            <div class="grid gap-3 sm:grid-cols-2">
-              <label class="block space-y-1.5 text-sm text-ink">
-                <span>{{ t('studio.temperature') }} · {{ form.temperature.toFixed(1) }}</span>
-                <input v-model.number="form.temperature" type="range" min="0" max="2" step="0.1" class="w-full accent-pine" />
-              </label>
-              <label class="block space-y-1.5 text-sm font-medium text-ink">
-                <span>{{ t('studio.translateTags') }}</span>
-                <input v-model="form.translate_tags" type="text" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm" placeholder="p,blockquote" />
-              </label>
-            </div>
-
             <GlossaryEditor
               v-if="selectedBook" :key="JSON.stringify([form.book, form.language])"
               v-model="glossaryEnabled" :book="selectedBook" :language="form.language" :target-name="targetName"
@@ -796,17 +954,31 @@ async function exportOutput(output: OutputRow, fmt: string): Promise<void> {
               :mismatch="glossaryMismatch" :locked="running || busy || loading"
               @saved="glossarySaved"
             />
-            <label class="inline-flex items-center gap-2 text-sm text-ink"><input v-model="form.use_context" type="checkbox" class="accent-pine" />{{ t('studio.context') }}</label>
 
-            <details v-if="isEpub" :open="isJapaneseBook || form.ja_ruby || form.auto_export_azw3"
-              class="rounded-lg border px-3 py-2.5"
-              :class="isJapaneseBook ? 'border-pine/35 bg-accent-soft/45' : 'border-line'">
-              <summary class="cursor-pointer text-sm font-medium text-ink">
-                {{ t('studio.jaPostTitle') }}
-              </summary>
-              <div class="mt-2.5 space-y-2.5 text-sm">
-                <p class="text-xs leading-relaxed text-ink-soft">{{ t('studio.jaPostHint') }}</p>
-                <p class="rounded-md bg-panel/70 px-2.5 py-1.5 text-xs leading-relaxed text-ink-soft">{{ t('studio.jaSegmentRelation') }}</p>
+            <!-- Japanese book exclusive options: shown only when source language is Japanese -->
+            <div v-if="isEpub && isSourceJapanese" class="space-y-3 rounded-lg border border-pine/35 bg-accent-soft/45 p-3 text-sm">
+              <div>
+                <p class="font-medium text-ink">{{ t('studio.jaPostTitle') }}</p>
+                <p class="mt-0.5 text-xs leading-relaxed text-ink-soft">{{ t('studio.jaPostHint') }}</p>
+              </div>
+              <p class="rounded-md bg-panel/75 px-2.5 py-1.5 text-xs leading-relaxed text-ink-soft">{{ t('studio.jaSegmentRelation') }}</p>
+
+              <!-- Vertical to horizontal (disabled / under construction) -->
+              <label class="flex cursor-not-allowed items-start gap-2 rounded-md border border-dashed border-line bg-panel/60 p-2.5 opacity-75">
+                <input type="checkbox" disabled class="mt-0.5 size-4 cursor-not-allowed" />
+                <span class="min-w-0 flex-1">
+                  <span class="flex flex-wrap items-center gap-2 font-medium text-ink">
+                    <span>{{ t('studio.jaVerticalToHorizontal') }}</span>
+                    <Badge variant="outline" class="inline-flex items-center gap-1 border-warn/50 bg-warn/10 px-1.5 py-0 text-[11px] text-warn">
+                      <Construction class="size-3" />{{ t('studio.underConstruction') }}
+                    </Badge>
+                  </span>
+                  <span class="mt-0.5 block text-xs font-normal text-ink-soft">{{ t('studio.jaVerticalToHorizontalHint') }}</span>
+                </span>
+              </label>
+
+              <!-- Japanese Ruby annotation -->
+              <div class="space-y-2">
                 <label class="flex items-start gap-2 font-medium text-ink">
                   <input v-model="form.ja_ruby" type="checkbox" class="mt-0.5 size-4 accent-pine" :disabled="jaRubyDisabled" />
                   <span>{{ t('studio.jaRubyEnable') }}</span>
@@ -814,11 +986,11 @@ async function exportOutput(output: OutputRow, fmt: string): Promise<void> {
                 <p v-if="jaRubyDisabled" class="pl-6 text-xs text-warn">{{ t('studio.jaRubySingleDisabled') }}</p>
                 <div v-else-if="form.ja_ruby" class="space-y-2 pl-6">
                   <div class="flex flex-wrap gap-4 text-xs sm:text-sm">
-                    <label class="inline-flex items-center gap-1.5 font-medium text-pine">
-                      <input v-model="form.ja_kana" type="checkbox" class="size-4 accent-current" />{{ t('study.kana') }}
+                    <label class="inline-flex items-center gap-1.5 font-medium text-ink">
+                      <input v-model="form.ja_kana" type="checkbox" class="size-4 accent-pine" />{{ t('study.kana') }}
                     </label>
-                    <label class="inline-flex items-center gap-1.5 font-medium text-indigo-700 dark:text-indigo-300">
-                      <input v-model="form.ja_loans" type="checkbox" class="size-4 accent-current" />{{ t('study.loans') }}
+                    <label class="inline-flex items-center gap-1.5 font-medium text-ink">
+                      <input v-model="form.ja_loans" type="checkbox" class="size-4 accent-pine" />{{ t('study.loans') }}
                     </label>
                   </div>
                   <label class="flex items-center gap-2 text-xs text-ink sm:text-sm">
@@ -826,42 +998,48 @@ async function exportOutput(output: OutputRow, fmt: string): Promise<void> {
                   </label>
                   <p v-if="jaRubyInvalid" class="text-xs text-danger" role="alert">{{ t('studio.jaRubyNeedOne') }}</p>
                 </div>
-                <div class="border-t border-line/60 pt-2">
-                  <label class="flex items-start gap-2 font-medium text-ink">
-                    <input v-model="form.auto_export_azw3" type="checkbox" class="mt-0.5 size-4 accent-pine" />
-                    <span>
-                      {{ t('studio.autoExportAzw3') }}
-                      <span class="mt-0.5 block text-xs font-normal text-ink-soft">{{ t('studio.autoExportAzw3Hint') }}</span>
-                    </span>
-                  </label>
-                  <p v-if="form.auto_export_azw3 && form.trial && !form.ja_ruby" class="mt-1 pl-6 text-xs text-warn">
-                    {{ t('studio.autoExportAzw3PreviewHint') }}
-                  </p>
-                  <p v-else-if="calibreAvailable === false" class="mt-1 pl-6 text-xs text-warn">
-                    {{ t('studio.autoExportAzw3MissingCalibre') }}
-                  </p>
-                </div>
               </div>
-            </details>
+            </div>
 
-            <details class="rounded-md border border-line px-3 py-2">
-              <summary class="cursor-pointer text-sm font-medium text-ink">{{ t('studio.advanced') }}</summary>
-              <div class="mt-3 space-y-3">
-                <label class="block space-y-1.5 text-sm font-medium text-ink">
-                  <span>{{ t('studio.translationStyle') }}</span>
-                  <input v-model="form.translation_style" type="text" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm" placeholder="color:#808080;font-style:italic" />
-                </label>
-                <label class="block space-y-1.5 text-sm font-medium text-ink">
-                  <span>{{ t('studio.proxy') }}</span>
-                  <input v-model="form.proxy" type="url" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm" placeholder="http://127.0.0.1:7890" />
-                </label>
-                <label class="block space-y-1.5 text-sm font-medium text-ink">
-                  <span>{{ t('studio.prompt') }}</span>
-                  <textarea v-model="form.prompt" rows="4" class="w-full rounded-md border border-line bg-panel px-3 py-2 font-mono text-xs" placeholder="{text} · {language}" />
-                </label>
-                <p class="text-xs text-ink-soft">{{ t('studio.promptHint') }}</p>
+            <!-- Default Kindle AZW3 export for all EPUB books -->
+            <div v-if="isEpub" class="rounded-lg border border-line bg-panel-soft/45 p-3 text-sm">
+              <p class="mb-2 text-xs font-medium text-ink-soft">{{ t('studio.exportSectionTitle') }}</p>
+              <label class="flex items-start gap-2 font-medium text-ink">
+                <input v-model="form.auto_export_azw3" type="checkbox" class="mt-0.5 size-4 accent-pine" />
+                <span>
+                  {{ t('studio.autoExportAzw3') }}
+                  <span class="mt-0.5 block text-xs font-normal text-ink-soft">{{ t('studio.exportAzw3DefaultHint') }}</span>
+                </span>
+              </label>
+              <p v-if="form.auto_export_azw3 && form.trial && !form.ja_ruby" class="mt-1 pl-6 text-xs text-warn">
+                {{ t('studio.autoExportAzw3PreviewHint') }}
+              </p>
+              <p v-else-if="calibreAvailable === false" class="mt-1 pl-6 text-xs text-warn">
+                {{ t('studio.autoExportAzw3MissingCalibre') }}
+              </p>
+            </div>
+
+            <!-- Compact read-only summary of segmentation & advanced parameters (configured in Settings) -->
+            <div class="rounded-lg border border-line bg-panel-soft/60 p-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="text-xs font-medium text-ink">{{ t('studio.paramsSummaryTitle') }}</span>
+                <RouterLink
+                  to="/settings#translation"
+                  class="inline-flex items-center gap-1 text-xs font-medium text-pine hover:underline"
+                >
+                  <SlidersHorizontal class="size-3.5" />{{ t('studio.moreSegmentSettings') }}
+                </RouterLink>
               </div>
-            </details>
+              <div class="mt-2 flex flex-wrap gap-1.5 text-xs">
+                <Badge variant="default">{{ segmentLabel }}</Badge>
+                <Badge variant="outline">{{ profileLabel }}</Badge>
+                <Badge variant="outline">{{ orderLabel }}</Badge>
+                <Badge variant="outline">Temp {{ form.temperature.toFixed(1) }}</Badge>
+                <Badge variant="outline">{{ t('studio.translateTags') }}: {{ form.translate_tags }}</Badge>
+                <Badge v-if="form.use_context" variant="outline">{{ t('studio.context') }}</Badge>
+                <Badge variant="outline">{{ namingLabel }}</Badge>
+              </div>
+            </div>
           </CardContent>
         </Card>
       </div>
@@ -905,15 +1083,24 @@ async function exportOutput(output: OutputRow, fmt: string): Promise<void> {
 
             <div class="rounded-md bg-panel-soft p-3 text-xs text-ink-soft">
               <p>{{ t('studio.model') }}: <span class="text-ink">{{ modelSummary }}</span></p>
-              <p>{{ t('studio.languagePair') }}: {{ form.source_language === 'auto' ? t('studio.autoLanguage') : form.source_language }} → {{ form.language }}</p>
-              <p>{{ t('studio.output') }}: {{ form.trial ? t('studio.previewOutput') : t('studio.fullOutput') }}</p>
+              <p>{{ t('studio.languagePair') }}: <span class="text-ink">{{ effectiveSourceLangLabel }} → {{ form.language }}</span></p>
+              <p>{{ t('studio.output') }}: {{ form.trial ? t('studio.previewOutput') : t('studio.fullOutput') }}<span v-if="isEpub && form.auto_export_azw3"> + AZW3</span></p>
+              <p v-if="cloudPeakActive" class="text-pine">
+                {{ t('studio.cloudPeakOffWindow', { start: form.cloud_peak_end, end: form.cloud_peak_start }) }}
+              </p>
             </div>
 
-            <p v-if="resumeProblem" role="alert" class="rounded-lg border border-warn/40 p-3 text-sm text-warn">{{ resumeProblem }}</p>
-            <p v-else-if="restartNeeded" class="text-xs text-ink-soft">{{ t('resumePlan.protect') }}</p>
+            <div v-if="scheduleNotice" role="status" class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-pine/40 bg-accent-soft px-3 py-2 text-xs text-pine">
+              <span>{{ scheduleNotice }}</span>
+              <RouterLink to="/schedule" class="font-medium underline">{{ t('studio.viewScheduleQueue') }}</RouterLink>
+            </div>
+            <p v-if="resumeProblem && !cloudPeakActive" role="alert" class="rounded-lg border border-warn/40 p-3 text-sm text-warn">{{ resumeProblem }}</p>
+            <p v-else-if="restartNeeded && !cloudPeakActive" class="text-xs text-ink-soft">{{ t('resumePlan.protect') }}</p>
             <div class="flex flex-wrap gap-2">
               <Button class="flex-1" :disabled="startDisabled" @click="void startTask()">
-                <Play class="size-4" />{{ t(busy ? 'studio.starting' : continuing ? 'resumePlan.resume' : restartNeeded ? 'resumePlan.restart' : 'studio.start') }}
+                <Clock v-if="cloudPeakActive" class="size-4" />
+                <Play v-else class="size-4" />
+                {{ t(busy ? 'studio.starting' : cloudPeakActive ? 'studio.startOffPeak' : continuing ? 'resumePlan.resume' : restartNeeded ? 'resumePlan.restart' : 'studio.start') }}
               </Button>
               <Button variant="outline" :disabled="!running || busy" @click="void stopTask()">
                 <Square class="size-4" />{{ t('studio.stop') }}
@@ -946,42 +1133,24 @@ async function exportOutput(output: OutputRow, fmt: string): Promise<void> {
           </CardContent>
         </Card>
 
-        <Card>
-          <CardHeader>
-            <CardTitle class="flex items-center justify-between gap-2 text-base">
-              <span>{{ t('studio.taskStatus') }}</span>
-              <Badge :variant="running ? 'default' : task.status?.state === 'failed' ? 'destructive' : 'secondary'">{{ stateLabel }}</Badge>
-            </CardTitle>
-            <CardDescription class="flex items-center gap-1.5">
-              <Wifi v-if="task.connected" class="size-3.5" aria-hidden="true" />
-              <WifiOff v-else class="size-3.5" aria-hidden="true" />
-              {{ task.connected ? t('studio.streamConnected') : t('studio.streamDisconnected') }}
-            </CardDescription>
-          </CardHeader>
-          <CardContent class="space-y-3 text-sm">
-            <div class="flex items-center justify-between text-xs text-ink-soft"><span>{{ t('studio.progress') }}</span><span>{{ Math.round(taskPct) }}%</span></div>
-            <Progress :model-value="taskPct" aria-label="Task progress" />
-            <div class="grid grid-cols-2 gap-2 text-xs">
-              <p>{{ t('studio.done') }}: {{ task.status?.done ?? 0 }} / {{ task.status?.total ?? '—' }}</p>
-              <p>{{ t('studio.speed') }}: {{ task.status?.speed != null ? `${task.status.speed} ${t('studio.speedUnit')}` : '—' }}</p>
-              <p>{{ t('studio.eta') }}: {{ task.status?.eta || '—' }}</p>
-              <p>{{ t('studio.startedAt') }}: {{ statusTime(task.status?.started_at) }}</p>
-            </div>
-            <p v-if="task.status?.error_summary" class="rounded-md border border-danger/30 bg-danger/10 p-2 text-xs text-danger" role="alert">
-              {{ task.status.error_summary }}
-            </p>
-          </CardContent>
-        </Card>
+        <TaskProgressPanel
+          :status="task.status"
+          :history="task.history"
+          :logs="task.logs"
+          :connected="task.connected"
+          :planned-ruby="isEpub && isSourceJapanese && !jaRubyDisabled && form.ja_ruby"
+          :planned-azw3="isEpub && form.auto_export_azw3"
+        />
       </div>
     </div>
 
     <Card>
-      <CardHeader class="flex-row items-center justify-between">
+      <CardHeader class="flex flex-row items-center justify-between gap-3">
         <CardTitle class="text-base">{{ t('studio.outputsTitle') }}</CardTitle>
         <RouterLink
           v-if="form.book"
           :to="`/books/${encodeURIComponent(form.book)}`"
-          class="inline-flex items-center gap-1 text-sm font-medium text-pine hover:underline"
+          class="inline-flex shrink-0 items-center gap-1 text-sm font-medium text-pine hover:underline"
         >{{ t('studio.bookDetail') }}</RouterLink>
       </CardHeader>
       <CardContent class="space-y-3">
@@ -995,17 +1164,31 @@ async function exportOutput(output: OutputRow, fmt: string): Promise<void> {
         </div>
         <p v-if="outputsError" class="text-sm text-danger" role="alert">{{ outputsError }}</p>
         <p v-else-if="!bookOutputs.length" class="text-sm text-ink-soft">{{ t('studio.outputsEmpty') }}</p>
-        <div v-for="output in bookOutputs" :key="output.name" class="flex flex-wrap items-center gap-2 rounded-md border border-line bg-panel-soft/50 px-3 py-2">
-          <div class="min-w-0 flex-1">
-            <p class="truncate text-sm font-medium text-ink" :title="output.name">{{ output.name }}</p>
-            <p class="text-xs text-ink-soft">{{ formatSize(output.size) }} · {{ formatTimestamp(output.mtime) }}</p>
+        <p v-if="hasStudyOutput" class="rounded-md border border-pine/25 bg-accent-soft/45 px-3 py-2 text-xs leading-relaxed text-ink">
+          {{ t('studio.studyOutputHint') }}
+        </p>
+        <div
+          v-for="output in bookOutputs"
+          :key="output.name"
+          class="space-y-2 rounded-lg border px-3.5 py-2.5"
+          :class="output.study && !output.preview ? 'border-pine/35 bg-accent-soft/30' : 'border-line bg-panel-soft/50'"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+            <div class="flex min-w-0 flex-1 items-center gap-2">
+              <p class="min-w-0 truncate text-sm font-medium text-ink" :title="output.name">{{ output.name }}</p>
+            </div>
+            <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+              <Badge v-if="output.canonical" :variant="hasStudyOutput ? 'outline' : 'default'">
+                {{ t(hasStudyOutput ? 'studio.badgeCanonicalPlain' : 'studio.badgeCanonical') }}
+              </Badge>
+              <Badge v-if="output.preview" variant="outline">{{ t('studio.badgePreview') }}</Badge>
+              <Badge v-if="output.study" :variant="output.preview ? 'secondary' : 'default'">{{ t(output.study === 'ja-short' ? 'studio.badgeStudyShort' : 'studio.badgeStudyReading') }}</Badge>
+              <Badge v-if="output.layout" variant="secondary">{{ t('studio.badgeLayout') }}</Badge>
+              <Badge v-if="output.locale" variant="outline">{{ t('studio.badgeLocale', { locale: output.locale }) }}</Badge>
+              <span class="whitespace-nowrap text-xs text-ink-soft">{{ formatSize(output.size) }} · {{ formatTimestamp(output.mtime) }}</span>
+            </div>
           </div>
-          <div class="flex flex-wrap items-center gap-1.5">
-            <Badge v-if="output.canonical">{{ t('studio.badgeCanonical') }}</Badge>
-            <Badge v-if="output.preview" variant="outline">{{ t('studio.badgePreview') }}</Badge>
-            <Badge v-if="output.study" variant="secondary">{{ t(output.study === 'ja-short' ? 'studio.badgeStudyShort' : 'studio.badgeStudyReading') }}</Badge>
-            <Badge v-if="output.layout" variant="secondary">{{ t('studio.badgeLayout') }}</Badge>
-            <Badge v-if="output.locale" variant="outline">{{ t('studio.badgeLocale', { locale: output.locale }) }}</Badge>
+          <div class="flex flex-wrap items-center gap-1.5 border-t border-line/50 pt-2">
             <a
               :href="downloadUrl('/api/download', { name: output.name })"
               class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-pine hover:bg-accent-soft"
@@ -1032,6 +1215,14 @@ async function exportOutput(output: OutputRow, fmt: string): Promise<void> {
             >
               <FolderOpen class="size-3.5" />{{ t('common.revealFolder') }}
             </Button>
+            <RouterLink
+              v-if="output.format.toLowerCase() === 'epub'"
+              :to="{ path: '/layout', query: { source: output.name } }"
+              class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-pine hover:bg-accent-soft"
+            >
+              <BookOpen class="size-3.5" />{{ t('studio.openLayout') }}
+            </RouterLink>
+            <span v-if="isConvertibleOutput(output) && output.format.toLowerCase() === 'epub'" class="mx-1 hidden h-3.5 w-px bg-line sm:inline-block" aria-hidden="true" />
             <Button
               v-for="fmt in isConvertibleOutput(output) && output.format.toLowerCase() === 'epub' ? ['azw3', 'mobi', 'pdf', 'txt'] : []"
               :key="fmt"
@@ -1045,13 +1236,6 @@ async function exportOutput(output: OutputRow, fmt: string): Promise<void> {
               <LoaderCircle v-if="exportingOutput === `${output.name}:${fmt}`" class="size-3 animate-spin" />
               <ExternalLink v-else class="size-3" />{{ fmt.toUpperCase() }}
             </Button>
-            <RouterLink
-              v-if="output.format.toLowerCase() === 'epub'"
-              :to="{ path: '/layout', query: { source: output.name } }"
-              class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-pine hover:bg-accent-soft"
-            >
-              <BookOpen class="size-3.5" />{{ t('studio.openLayout') }}
-            </RouterLink>
           </div>
         </div>
       </CardContent>

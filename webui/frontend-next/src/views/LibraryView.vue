@@ -521,7 +521,7 @@ async function confirmDelete(): Promise<void> {
           <p class="truncate text-xs text-ink-soft">{{ lib.displayAuthor(b) || formatSize(b.size) }}</p>
         </div>
         <div class="flex flex-wrap gap-1">
-          <Badge v-if="b.language" variant="outline" class="max-w-full truncate uppercase">{{ b.language }}</Badge>
+          <Badge v-if="b.is_japanese || b.language" variant="outline" class="max-w-full truncate uppercase">{{ b.is_japanese ? 'JA' : b.language }}</Badge>
           <Badge v-if="b.has_bilingual">{{ t('library.badgeBilingual') }}</Badge>
           <Badge v-if="b.has_preview" variant="outline">{{ t('library.badgePreview') }}</Badge>
           <Badge v-if="b.bin_corrupted" variant="destructive">{{ t('library.checkpointCorrupted') }}</Badge>
@@ -541,35 +541,36 @@ async function confirmDelete(): Promise<void> {
 
     <!-- 列表 -->
     <div v-else class="overflow-x-auto rounded-lg border border-line bg-panel" @dragover.prevent="dragging = true" @dragleave.self="dragging = false" @drop.prevent="onDrop">
-      <table class="w-full text-sm">
+      <table class="w-full table-fixed text-sm">
         <thead>
           <tr class="border-b border-line text-left text-xs text-ink-soft">
-            <th scope="col" class="px-3 py-2 font-medium">{{ t('library.colTitle') }}</th>
-            <th scope="col" class="px-3 py-2 font-medium">{{ t('common.size') }}</th>
-            <th scope="col" class="px-3 py-2 font-medium">{{ t('common.modifiedAt') }}</th>
-            <th scope="col" class="px-3 py-2 font-medium">{{ t('library.colStatus') }}</th>
-            <th scope="col" class="px-3 py-2 font-medium">{{ t('common.actions') }}</th>
+            <th scope="col" class="w-[44%] px-3 py-2 font-medium">{{ t('library.colTitle') }}</th>
+            <th scope="col" class="w-[11%] px-3 py-2 font-medium">{{ t('common.size') }}</th>
+            <th scope="col" class="w-[17%] px-3 py-2 font-medium">{{ t('common.modifiedAt') }}</th>
+            <th scope="col" class="w-[21%] px-3 py-2 font-medium">{{ t('library.colStatus') }}</th>
+            <th scope="col" class="w-[7%] px-3 py-2 text-right font-medium">{{ t('common.actions') }}</th>
           </tr>
         </thead>
         <tbody>
           <tr v-for="b in visible" :key="b.name" class="border-b border-line/60 last:border-b-0 hover:bg-panel-soft/60">
             <td class="min-w-0 px-3 py-2">
-              <RouterLink :to="`/books/${encodeURIComponent(b.name)}`" class="block max-w-60 truncate font-medium text-ink hover:text-pine">
+              <RouterLink :to="`/books/${encodeURIComponent(b.name)}`" class="block truncate font-medium text-ink hover:text-pine" :title="lib.displayTitle(b)">
                 {{ lib.displayTitle(b) }}
               </RouterLink>
-              <p class="truncate text-xs text-ink-soft">{{ lib.displayAuthor(b) || b.name }} · {{ b.type.toUpperCase() }}</p>
+              <p class="truncate text-xs text-ink-soft" :title="lib.displayAuthor(b) || b.name">{{ lib.displayAuthor(b) || b.name }} · {{ b.type.toUpperCase() }}</p>
             </td>
             <td class="whitespace-nowrap px-3 py-2 text-ink-soft">{{ formatSize(b.size) }}</td>
             <td class="whitespace-nowrap px-3 py-2 text-ink-soft">{{ formatTimestamp(b.mtime) }}</td>
             <td class="px-3 py-2">
               <div class="flex flex-wrap gap-1">
-                <Badge v-if="b.language" variant="outline" class="max-w-full truncate uppercase">{{ b.language }}</Badge>
+                <Badge v-if="b.is_japanese || b.language" variant="outline" class="max-w-full truncate uppercase">{{ b.is_japanese ? 'JA' : b.language }}</Badge>
                 <Badge v-if="b.has_bilingual">{{ t('library.badgeBilingual') }}</Badge>
                 <Badge v-if="b.has_preview" variant="outline">{{ t('library.badgePreview') }}</Badge>
                 <Badge v-if="b.bin_corrupted" variant="destructive">{{ t('library.checkpointCorrupted') }}</Badge>
+                <Badge v-else-if="b.bin_done !== null && b.bin_done > 0" variant="secondary">{{ t('library.badgeCheckpoint') }}</Badge>
               </div>
             </td>
-            <td class="px-3 py-2">
+            <td class="px-3 py-2 text-right">
               <Button variant="ghost" size="icon-sm" v-if="!outdated" :aria-label="`${t('shelf.move')} ${lib.displayTitle(b)}`" @click="askDelete(b)">
                 <Trash2 />
               </Button>

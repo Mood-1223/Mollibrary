@@ -25,14 +25,40 @@ const { mockApi, outputRows } = vi.hoisted(() => {
           bin_error: null, terms_count: 0,
         },
       ]),
-      languages: vi.fn(async () => [{ code: 'zh-hans', name: 'Chinese (Simplified)' }]),
+      languages: vi.fn(async () => [
+        { code: 'zh-hans', name: 'Chinese (Simplified)' },
+        { code: 'ja', name: 'Japanese' },
+        { code: 'en', name: 'English' },
+      ]),
       config: vi.fn(async () => ({
         model_source: 'cloud', api_key: '', api_key_set: false, api_style: 'auto',
         language: 'zh-hans', source_language: 'auto', temperature: 1,
-        translation_profile: 'standard', max_segment_chars: 320, single_sentence: false,
+        translation_profile: 'standard', single_sentence: false,
         single_translate: false, translation_first: false, glossary: false,
         use_context: true, translate_tags: 'p', translation_style: '', prompt: '', proxy: '',
+        output_naming_style: 'en',
+        cloud_peak_avoidance: false, cloud_peak_start: '09:00', cloud_peak_end: '23:00',
       })),
+      saveConfig: vi.fn(async (patch: Record<string, unknown>) => ({
+        model_source: 'cloud', api_key: '', api_key_set: false, api_style: 'auto',
+        language: 'zh-hans', source_language: 'auto', temperature: 1,
+        translation_profile: 'standard', single_sentence: false,
+        single_translate: false, translation_first: false, glossary: false,
+        use_context: true, translate_tags: 'p', translation_style: '', prompt: '', proxy: '',
+        output_naming_style: 'en',
+        cloud_peak_avoidance: false, cloud_peak_start: '09:00', cloud_peak_end: '23:00',
+        ...patch,
+      })),
+      schedule: vi.fn(async () => ({
+        enabled: false, start: '23:00', end: '09:00', weekdays: [1, 2, 3, 4, 5, 6, 7],
+        windows: [{ start: '23:00', end: '09:00' }], auto_resume: true, manual_stop: false,
+        has_task: false, completed: false, task_book: null, task_model_source: 'cloud',
+        task_source_language: 'auto', task_language: null, in_window: false,
+        next_action: 'start', next_at: '', countdown: 0,
+        timezone: { name: 'UTC', offset: '+00:00', label: 'UTC' },
+        queue_index: 0, queue_length: 0, queue: [], events: [],
+      })),
+      saveSchedule: vi.fn(async () => ({ ok: true })),
       bookMeta: vi.fn(async () => ({
         title: 'Book A', author: '', language: 'en', toc: [],
         chapters: [{ file_name: 'chapter.xhtml', title: 'Chapter One', paragraphs: 3 }],
@@ -209,7 +235,7 @@ describe('TranslationStudioView output presentation', () => {
     expect(wrapper.text()).toContain('book-a_bilingual_ja-short.azw3')
   })
 
-  it('defaults Japanese EPUBs to 160-char segmentation with ruby short pairs enabled', async () => {
+  it('shows Japanese book options only after selecting Japanese as source language, with disabled vertical-to-horizontal placeholder, ruby short pairs, and AZW3 export', async () => {
     mockApi.listBooks.mockResolvedValueOnce([
       {
         name: 'norwegian.epub', title: 'ノルウェーの森', language: 'en', is_japanese: true,
@@ -218,14 +244,100 @@ describe('TranslationStudioView output presentation', () => {
       },
     ])
     const wrapper = await makeWrapper()
-    const seg100 = wrapper.findAll('button').find((b) => b.text().trim() === '100')
-    expect(seg100).toBeTruthy()
+
+    // While source_language is still 'auto', Japanese options must NOT appear yet
+    expect(wrapper.text()).toContain('Auto detect (Japanese (ja))')
+    expect(wrapper.text()).not.toContain('Convert vertical Japanese layout to horizontal')
+    expect(wrapper.text()).not.toContain('Add Japanese ruby annotations after translation')
+
+    // Select Japanese ('ja') as source language -> Japanese exclusive options appear
+    const sourceSelect = wrapper.findAll('select').find((s) => s.text().includes('Auto detect'))
+    expect(sourceSelect).toBeTruthy()
+    await sourceSelect!.setValue('ja')
+    await flushPromises()
+
+    const text = wrapper.text()
+    expect(text).toContain('Japanese default · Short pairs (160)')
+    expect(text).toContain('Convert vertical Japanese layout to horizontal')
+    expect(text).toContain('Under construction')
+    expect(wrapper.find('a[href="/settings#translation"]').exists()).toBe(true)
+
+    // Complex segmentation buttons are moved to SettingsView, not in TranslationStudioView
+    expect(wrapper.findAll('button').find((b) => b.text().trim() === '640')).toBeUndefined()
+
     const checkboxes = wrapper.findAll('input[type="checkbox"]')
+    const verticalInput = checkboxes.find((input) =>
+      (input.element.closest('label')?.textContent ?? '').includes('Convert vertical Japanese layout'))
+    expect(verticalInput).toBeTruthy()
+    expect((verticalInput!.element as HTMLInputElement).disabled).toBe(true)
+
     const checkedLabels = checkboxes
       .filter((input) => (input.element as HTMLInputElement).checked)
       .map((input) => input.element.closest('label')?.textContent ?? '')
-    expect(checkedLabels.some((text) => text.includes('Japanese ruby'))).toBe(true)
-    expect(checkedLabels.some((text) => text.includes('Short pairs'))).toBe(true)
+    expect(checkedLabels.some((label) => label.includes('Japanese ruby'))).toBe(true)
+    expect(checkedLabels.some((label) => label.includes('Short pairs'))).toBe(true)
+    expect(checkedLabels.some((label) => label.includes('AZW3'))).toBe(true)
+
+    // Switching source language away from Japanese hides the Japanese options again
+    await sourceSelect!.setValue('en')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('Convert vertical Japanese layout to horizontal')
+  })
+
+  it('defaults English EPUBs to 160-char smart segmentation and AZW3 export, and supports cloud off-peak scheduling', async () => {
+    mockApi.listBooks.mockResolvedValueOnce([
+      {
+        name: 'alice.epub', title: 'Alice in Wonderland', language: 'en', is_japanese: false,
+        type: 'epub', size: 2000, mtime: 1, has_bilingual: false, has_temp: false,
+        has_preview: false, bin_done: null, bin_corrupted: false, bin_error: null, terms_count: 0,
+      },
+    ])
+    const wrapper = await makeWrapper()
+    expect(wrapper.text()).toContain('Auto detect (English (en))')
+    expect(wrapper.text()).toContain('English default · Smart 160')
+    expect(wrapper.text()).toContain('Plan B [en-zh]')
+    expect(wrapper.text()).not.toContain('Convert vertical Japanese layout')
+
+    // Default AZW3 export is checked even for English EPUBs
+    const azw3Input = wrapper.findAll('input[type="checkbox"]').find((input) =>
+      (input.element.closest('label')?.textContent ?? '').includes('AZW3'))
+    expect(azw3Input).toBeTruthy()
+    expect((azw3Input!.element as HTMLInputElement).checked).toBe(true)
+
+    // Enable cloud peak-hour avoidance and submit off-peak schedule
+    const peakInput = wrapper.findAll('input[type="checkbox"]').find((input) =>
+      (input.element.closest('label')?.textContent ?? '').includes('Avoid peak hours'))
+    expect(peakInput).toBeTruthy()
+    await peakInput!.setValue(true)
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('Off-peak window: 23:00 → 09:00')
+    const lateBtn = wrapper.findAll('button').find((b) => b.text().includes('08:30–00:30'))
+    expect(lateBtn).toBeTruthy()
+    await lateBtn!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Off-peak window: 00:30 → 08:30')
+
+    const startOffPeakBtn = wrapper.findAll('button').find((b) => b.text().includes('Schedule off-peak run'))
+    expect(startOffPeakBtn).toBeTruthy()
+    await startOffPeakBtn!.trigger('click')
+    await flushPromises()
+
+    expect(mockApi.saveConfig).toHaveBeenCalledWith({
+      cloud_peak_avoidance: true,
+      cloud_peak_start: '08:30',
+      cloud_peak_end: '00:30',
+    })
+    expect(mockApi.saveSchedule).toHaveBeenCalledWith(expect.objectContaining({
+      enabled: true,
+      auto_resume: true,
+      windows: [{ start: '00:30', end: '08:30' }],
+      queue: [expect.objectContaining({
+        book: 'alice.epub',
+        max_segment_chars: 160,
+        auto_export_azw3: true,
+      })],
+    }))
   })
 
   it('shows the empty state when no outputs exist yet', async () => {

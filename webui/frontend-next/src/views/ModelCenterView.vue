@@ -2,8 +2,8 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
-  Check, ChevronDown, CircleAlert, Cloud, Cpu, KeyRound, LoaderCircle, Plus, RefreshCw,
-  Save, ShieldCheck, Trash2, Wifi, WifiOff,
+  ArrowRight, Check, ChevronDown, CircleAlert, Cloud, Cpu, KeyRound, LoaderCircle, Plus, RefreshCw,
+  Save, ShieldCheck, SlidersHorizontal, Trash2, Wifi, WifiOff,
 } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -20,7 +20,6 @@ import {
   type ModelVerificationResult,
 } from '../api'
 import {
-  buildConfigUpdate,
   buildVerificationPayload,
   effectiveApiStyle,
   keyForModelRequest,
@@ -61,7 +60,6 @@ const verifying = ref(false)
 const pageError = ref('')
 const modelError = ref('')
 const notice = ref('')
-const segmentChoice = ref<'160' | '320' | '640' | 'custom' | 'off' | 'sentence'>('320')
 
 const form = reactive<ModelSettingsForm>({
   modelSource: 'cloud',
@@ -72,7 +70,7 @@ const form = reactive<ModelSettingsForm>({
   apiStyle: 'auto',
   temperature: 1,
   profile: 'standard',
-  segmentChars: 320,
+  segmentChars: 160,
   singleSentence: false,
   glossary: false,
   useContext: false,
@@ -148,12 +146,8 @@ function readConfig(value: AppConfig): void {
     || value.translation_profile === 'hymt_literary'
     ? value.translation_profile
     : 'standard'
-  form.segmentChars = Math.max(0, Math.min(5000, Math.trunc(value.max_segment_chars ?? 320)))
+  form.segmentChars = Math.max(0, Math.min(5000, Math.trunc(value.max_segment_chars ?? 160)))
   form.singleSentence = !!value.single_sentence
-  segmentChoice.value = form.singleSentence ? 'sentence'
-    : [160, 320, 640].includes(form.segmentChars)
-      ? String(form.segmentChars) as typeof segmentChoice.value
-      : form.segmentChars > 0 ? 'custom' : 'off'
   form.glossary = !!value.glossary
   form.useContext = !!value.use_context
   form.prompt = value.prompt || ''
@@ -199,15 +193,6 @@ async function load(): Promise<void> {
   loading.value = false
 }
 
-function setSegmentChoice(choice: typeof segmentChoice.value): void {
-  segmentChoice.value = choice
-  form.singleSentence = choice === 'sentence'
-  if (choice === 'sentence') return
-  if (choice === 'off') form.segmentChars = 0
-  else if (choice !== 'custom') form.segmentChars = Number(choice)
-  else if (form.segmentChars === 0 || [160, 320, 640].includes(form.segmentChars)) form.segmentChars = 480
-}
-
 watch(() => form.modelSource, (source) => {
   verification.value = null
   if (source === 'cloud' && form.profile !== 'standard' && form.profile !== 'inst_trans') form.profile = 'standard'
@@ -247,7 +232,19 @@ async function save(): Promise<void> {
       readCloudProfiles(activated)
       profileId = next.id
     }
-    const updated = await api.saveConfig(buildConfigUpdate(form))
+    const cloudPatch: NonNullable<import('../api').ConfigUpdatePayload['cloud']> = {
+      api_base: form.apiBase.trim(),
+      model_name: form.modelName.trim(),
+      api_style: form.apiStyle,
+    }
+    const enteredKey = form.apiKeyInput.trim()
+    if (enteredKey) cloudPatch.api_key = enteredKey
+    else if (form.clearSavedKey) cloudPatch.api_key = ''
+
+    const updated = await api.saveConfig({
+      model_source: form.modelSource,
+      cloud: cloudPatch,
+    })
     const profileResult = await api.updateCloudProfile(profileId, { name: cloudProfileName.value.trim() })
     readCloudProfiles(profileResult)
     form.apiKeyInput = ''
@@ -692,6 +689,10 @@ onMounted(load)
               <datalist id="available-models"><option v-for="model in models" :key="model" :value="model" /></datalist>
             </label>
             <div class="flex flex-wrap gap-2">
+              <Button type="button" :disabled="loading || busy || !config" @click="void save()">
+                <LoaderCircle v-if="busy" class="size-4 animate-spin" />
+                <Save v-else class="size-4" />{{ t('models.saveModelConfig') }}
+              </Button>
               <Button type="button" variant="outline" :disabled="loading || busy || fetchingModels" @click="void fetchModels()">
                 <LoaderCircle v-if="fetchingModels" class="size-4 animate-spin" />
                 <RefreshCw v-else class="size-4" />{{ t('models.fetchModels') }}
@@ -713,45 +714,29 @@ onMounted(load)
       <div class="min-w-0 space-y-4">
         <Card>
           <CardHeader>
-            <CardTitle class="text-base">{{ t('models.defaults') }}</CardTitle>
-            <CardDescription>{{ t('models.defaultsHint') }}</CardDescription>
+            <CardTitle class="flex items-center gap-2 text-base">
+              <SlidersHorizontal class="size-4 text-pine" />{{ t('models.defaultsMovedTitle') }}
+            </CardTitle>
+            <CardDescription>{{ t('models.defaultsMovedHint') }}</CardDescription>
           </CardHeader>
-          <CardContent class="space-y-4">
-            <label class="block space-y-1.5 text-sm font-medium text-ink">
-              <span>{{ t('models.profile') }}</span>
-              <select v-model="form.profile" class="w-full rounded-md border border-line bg-panel px-3 py-2 text-sm" :disabled="loading || busy">
-                <option value="standard">{{ t('models.profileStandard') }}</option>
-                <option value="inst_trans">{{ t('models.profileInstTrans') }}</option>
-                <option v-if="form.modelSource === 'local'" value="hymt_fast">{{ t('models.profileFast') }}</option>
-                <option v-if="form.modelSource === 'local'" value="hymt_literary">{{ t('models.profileLiterary') }}</option>
-              </select>
-            </label>
-            <div class="space-y-2">
-              <label class="block text-sm font-medium text-ink">{{ t('models.segmentation') }}</label>
-              <div class="flex flex-wrap gap-2">
-                <Button v-for="choice in ['160','320','640','custom','off','sentence'] as const" :key="choice" type="button" size="sm" :variant="segmentChoice === choice ? 'default' : 'outline'" :disabled="loading || busy" @click="setSegmentChoice(choice)">
-                  {{ choice === 'sentence' ? t('models.segmentSentence') : choice === 'off' ? t('models.segmentOff') : choice === 'custom' ? t('models.segmentCustom') : choice }}
-                </Button>
-              </div>
-              <input v-if="segmentChoice === 'custom'" v-model.number="form.segmentChars" type="number" min="1" max="5000" class="w-full max-w-56 rounded-md border border-line bg-panel px-3 py-2 text-sm" :aria-label="t('models.segmentLength')" :disabled="loading || busy" />
-              <p v-if="segmentChoice === 'sentence'" class="text-xs text-ink-soft">{{ t('models.segmentSentenceHint') }}</p>
+          <CardContent class="space-y-3">
+            <div class="flex flex-wrap gap-1.5 text-xs">
+              <Badge variant="outline">{{ form.singleSentence ? t('studio.segmentSentence') : form.segmentChars > 0 ? t('studio.segmentModeCustom', { n: form.segmentChars }) : t('studio.segmentOff') }}</Badge>
+              <Badge variant="outline">Temp {{ form.temperature.toFixed(1) }}</Badge>
+              <Badge v-if="form.useContext" variant="outline">{{ t('studio.context') }}</Badge>
+              <Badge v-if="form.glossary" variant="outline">{{ t('studio.glossary') }}</Badge>
             </div>
-            <label class="block space-y-1.5 text-sm text-ink">
-              <span>{{ t('models.temperature') }} · {{ form.temperature.toFixed(1) }}</span>
-              <input v-model.number="form.temperature" type="range" min="0" max="2" step="0.1" class="w-full accent-pine" :disabled="loading || busy" />
-            </label>
-            <div class="flex flex-wrap gap-x-6 gap-y-3 text-sm text-ink">
-              <label class="inline-flex items-center gap-2"><input v-model="form.glossary" type="checkbox" class="accent-pine" :disabled="loading || busy" />{{ t('models.glossary') }}</label>
-              <label class="inline-flex items-center gap-2"><input v-model="form.useContext" type="checkbox" class="accent-pine" :disabled="loading || busy" />{{ t('models.context') }}</label>
+            <div class="flex flex-wrap gap-2">
+              <Button v-if="form.modelSource === 'local'" type="button" :disabled="loading || busy || !config" @click="void save()">
+                <LoaderCircle v-if="busy" class="size-4 animate-spin" />
+                <Save v-else class="size-4" />{{ t('models.saveModelConfig') }}
+              </Button>
+              <Button variant="outline" as-child>
+                <RouterLink to="/settings#translation" class="inline-flex items-center gap-1.5">
+                  {{ t('models.openTranslationSettings') }}<ArrowRight class="size-4" />
+                </RouterLink>
+              </Button>
             </div>
-            <label class="block space-y-1.5 text-sm font-medium text-ink">
-              <span>{{ t('models.prompt') }}</span>
-              <textarea v-model="form.prompt" rows="4" class="w-full rounded-md border border-line bg-panel px-3 py-2 font-mono text-xs" :disabled="loading || busy" />
-            </label>
-            <Button class="w-full" :disabled="loading || busy || !config" @click="void save()">
-              <LoaderCircle v-if="busy" class="size-4 animate-spin" />
-              <Save v-else class="size-4" />{{ t('models.save') }}
-            </Button>
           </CardContent>
         </Card>
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import inspect
 import ipaddress
 import json
 import logging
@@ -109,7 +110,18 @@ from book_maker.utils import (  # noqa: E402
     safe_httpx_kwargs,
     safe_proxy_desc,
 )
-from book_maker.bilingual_outputs import classify_bilingual_output  # noqa: E402
+from book_maker.bilingual_outputs import (  # noqa: E402
+    DEFAULT_NAMING_STYLE,
+    NAMING_STYLES,
+    build_output_filename,
+    classify_bilingual_output,
+    find_canonical_output,
+    find_edition_outputs,
+    find_preview_output,
+    normalize_lang_code,
+    normalize_naming_style,
+    parse_bilingual_output,
+)
 from book_maker.layout_export import LayoutExportError, export_layout_epub  # noqa: E402
 from book_maker import epub_merge, japanese, reference_align, reference_merge  # noqa: E402
 from book_maker.epubcheck import probe as _epubcheck_probe_impl  # noqa: E402
@@ -250,17 +262,91 @@ def safe_book_path(name: str) -> Path:
 
 
 RICH_TAG = re.compile(r"\[/?[a-zA-Z0-9_ #:;.,()\-]*\]")
+_KEEP_PREFIX_TAG = re.compile(
+    r"^\[(?:test|ruby|ruby-s|bi|layout-[0-9a-f]{4,12}|[a-z]{2,3}-[a-z]{2,3})\]$",
+    re.IGNORECASE,
+)
 TQDM_RE = re.compile(
     r"(\d+)%\|[^|]*\|\s*(\d+)/(\d+)\s*\[(?P<elapsed>[^\],]*)(?:,\s*(?P<rate>[^\]]*))?\]"
 )
 
 
 def strip_markup(s: str) -> str:
-    return RICH_TAG.sub("", s)
+    return RICH_TAG.sub(lambda m: m.group(0) if _KEEP_PREFIX_TAG.match(m.group(0)) else "", s)
 
 
 def _temp_output(book: Path) -> Path:
     return book.with_name(f"{book.stem}_bilingual_temp{book.suffix.lower()}")
+
+
+def _current_naming_style() -> str:
+    cfg = load_json(CONFIG_PATH, {})
+    return normalize_naming_style(cfg.get("output_naming_style") if isinstance(cfg, dict) else None)
+
+
+def _default_target_lang() -> str:
+    cfg = load_json(CONFIG_PATH, {})
+    raw = str(cfg.get("language") or "").strip() if isinstance(cfg, dict) else ""
+    return raw or "zh-hans"
+
+
+def _infer_book_src_lang(book: Path, explicit: Optional[str] = None, *, ja_hint: bool = False) -> Optional[str]:
+    code = normalize_lang_code(explicit)
+    if code is not None:
+        return code
+    if ja_hint:
+        return "ja"
+    if book.is_file() and book.suffix.lower() in {".epub", ".txt"}:
+        try:
+            meta = library_storage.metadata(book)
+            if meta.get("is_japanese"):
+                return "ja"
+            return normalize_lang_code(str(meta.get("language") or ""))
+        except Exception:
+            return None
+    return None
+
+
+def _canonical_output_path(
+    book: Path,
+    *,
+    src_lang: Optional[str] = None,
+    tgt_lang: Optional[str] = None,
+    style: Optional[str] = None,
+    ja_hint: bool = False,
+) -> Path:
+    resolved_src = _infer_book_src_lang(book, src_lang, ja_hint=ja_hint)
+    resolved_tgt = tgt_lang or _default_target_lang()
+    name = build_output_filename(
+        book.stem,
+        book.suffix.lower(),
+        style=style or _current_naming_style(),
+        edition="canonical",
+        src_lang=resolved_src,
+        tgt_lang=resolved_tgt,
+    )
+    return book.with_name(name)
+
+
+def _preview_output_path(
+    book: Path,
+    *,
+    src_lang: Optional[str] = None,
+    tgt_lang: Optional[str] = None,
+    style: Optional[str] = None,
+    ja_hint: bool = False,
+) -> Path:
+    resolved_src = _infer_book_src_lang(book, src_lang, ja_hint=ja_hint)
+    resolved_tgt = tgt_lang or _default_target_lang()
+    name = build_output_filename(
+        book.stem,
+        book.suffix.lower(),
+        style=style or _current_naming_style(),
+        edition="preview",
+        src_lang=resolved_src,
+        tgt_lang=resolved_tgt,
+    )
+    return book.with_name(name)
 
 
 def inspect_bin(book: Path) -> dict[str, Any]:
@@ -763,8 +849,8 @@ def save_versions_index(rows: list[dict]) -> None:
 def snapshot_version(book: Path, run_id: Optional[str], status: str = "completed", label: str = "") -> Optional[dict]:
     """把该书现存正本输出复制进版本目录并登记索引；没有正本时返回 None。
     run_id=None 表示手动快照（如从头重译前），前缀 manual-<时间戳>。"""
-    out = book.parent / f"{book.stem}_bilingual{book.suffix.lower()}"
-    if not out.is_file() or out.is_symlink():
+    out = find_canonical_output(book)
+    if out is None or not out.is_file() or out.is_symlink():
         return None
     key = version_key_for(book.stem)
     vdir = _versions_root() / key
@@ -820,7 +906,7 @@ def _register_version(entry: dict, dest: Path) -> dict:
 
 
 def _progress(book: Path, info=None):
-    out = book.with_name(f"{book.stem}_bilingual{book.suffix.lower()}")
+    out = find_canonical_output(book) or book.with_name(f"{book.stem}_bilingual{book.suffix.lower()}")
     return resume_state.describe(book, out, _temp_output(book), info or inspect_bin(book), load_runs_index)
 
 
@@ -1288,6 +1374,11 @@ class TaskManager:
         self._run_log_fh = None
         self._run_entry_base: dict = {}
         self._extra_outputs: list[Path] = []
+        self._produced_output: Optional[Path] = None
+        self._raw_pre_stat: Optional[tuple[int, int]] = None
+        self.stage = "idle"  # idle | preparing | translating | ruby | azw3 | stopping | completed | failed
+        self.stage_detail = ""
+        self.plan: dict[str, bool] = {"trial": False, "ja_ruby": False, "auto_export_azw3": False}
 
     # ---- 广播 ----
     def emit(self, type_: str, **data: Any) -> None:
@@ -1515,6 +1606,20 @@ class TaskManager:
         self.logs.clear()
         self._pbar_seen.clear()
         self._extra_outputs = []
+        self._produced_output = None
+        raw_out = book.with_name(f"{book.stem}_bilingual{book.suffix.lower()}")
+        if preview_dir is None and raw_out.is_file():
+            st = raw_out.stat()
+            self._raw_pre_stat = (st.st_mtime_ns, st.st_size)
+        else:
+            self._raw_pre_stat = None
+        self.stage = "preparing"
+        self.stage_detail = ""
+        self.plan = {
+            "trial": preview_dir is not None,
+            "ja_ruby": bool(payload.get("ja_ruby")),
+            "auto_export_azw3": bool(payload.get("auto_export_azw3")),
+        }
         self.started_by_scheduler = on_complete is not None
         self.stop_requested = False
         with _LOCAL_MODEL_SETUP_LOCK:
@@ -1619,10 +1724,11 @@ class TaskManager:
         if not self.book:
             return []
         book = Path(self.book)
-        candidates: list[Path] = [
-            book.with_name(f"{book.stem}{edition}{book.suffix.lower()}")
-            for edition in ("_bilingual", "_bilingual_preview")
-        ]
+        candidates: list[Path] = []
+        if self._produced_output is not None:
+            candidates.append(self._produced_output)
+        candidates.extend(find_edition_outputs(book, "canonical"))
+        candidates.extend(find_edition_outputs(book, "preview"))
         candidates.extend(self._extra_outputs)
         seen: set[str] = set()
         rows = []
@@ -1634,22 +1740,25 @@ class TaskManager:
                          "size": p.stat().st_size})
         return rows
 
-    async def _run_post_process(self, book: Path, preview: bool, payload: dict) -> None:
+    async def _run_post_process(
+        self, book: Path, preview: bool, payload: dict, produced: Optional[Path] = None,
+    ) -> None:
         """翻译成功后可选执行：离线日语注音 + Calibre AZW3 导出（失败不影响已完成的译本）。"""
         if book.suffix.lower() != ".epub":
             return
-        produced = book.with_name(
-            f"{book.stem}{'_bilingual_preview' if preview else '_bilingual'}.epub"
-        )
-        if not produced.is_file():
+        if produced is None:
+            produced = find_preview_output(book) if preview else find_canonical_output(book)
+        if produced is None or not produced.is_file():
             return
         export_source = produced
+        naming_style = _current_naming_style()
+        tgt_lang = str(payload.get("language") or _default_target_lang())
         if payload.get("ja_ruby"):
             kana = bool(payload.get("ja_kana", True))
             loans = bool(payload.get("ja_loans", True))
             short_pairs = bool(payload.get("ja_short_pairs", False))
             single = bool(payload.get("single_translate"))
-            target_lang = str(payload.get("language") or "").lower()
+            target_lang = tgt_lang.lower()
             if not kana and not loans:
                 self.push_log("[webui] 日语注音已启用但未勾选假名或外来词，已跳过注音")
             elif single and not re.match(r"^(?:ja|jpn)(?:[-_]|$)", target_lang):
@@ -1658,8 +1767,23 @@ class TaskManager:
                 side = "translation" if single else "source"
                 use_short = short_pairs and not single
                 suffix = japanese.study_suffix(use_short)
-                study_target = produced.with_name(f"{produced.stem}_{suffix}.epub")
+                src_lang = _infer_book_src_lang(
+                    book, str(payload.get("source_language") or ""), ja_hint=(side == "source")
+                )
+                study_name = build_output_filename(
+                    book.stem,
+                    ".epub",
+                    style=naming_style,
+                    edition="preview" if preview else "canonical",
+                    src_lang=src_lang,
+                    tgt_lang=tgt_lang,
+                    study=suffix,
+                )
+                study_target = book.with_name(study_name)
                 mode_label = "短段对照" if use_short else "原段落"
+                self.stage = "ruby"
+                self.stage_detail = study_target.name
+                self.emit("status", **self.status())
                 self.push_log(f"[webui] 正在添加日语注音（{mode_label}）：{study_target.name} …")
                 try:
                     def _build_study() -> None:
@@ -1691,6 +1815,9 @@ class TaskManager:
             if preview and export_source == produced:
                 self.push_log("[webui] 试译模式未启用日语注音，已跳过自动 AZW3 导出")
             else:
+                self.stage = "azw3"
+                self.stage_detail = export_source.name
+                self.emit("status", **self.status())
                 self.push_log(f"[webui] 正在导出 Kindle AZW3：{export_source.name} …")
                 try:
                     with _publishing(export_source.name):
@@ -1763,11 +1890,23 @@ class TaskManager:
             code = await loop.run_in_executor(None, proc.wait)
             with contextlib.suppress(Exception):
                 proc.stdout.close()
+            start_payload = dict(self._run_entry_base.get("start_payload") or {})
             if preview_dir is not None:
                 try:
                     if code == 0 and not self.stop_requested:
                         result = input_book.with_name(f"{input_book.stem}_bilingual{input_book.suffix.lower()}")
-                        result.replace(book.with_name(f"{book.stem}_bilingual_preview{book.suffix.lower()}"))
+                        target_preview = _preview_output_path(
+                            book,
+                            src_lang=str(start_payload.get("source_language") or ""),
+                            tgt_lang=str(start_payload.get("language") or _default_target_lang()),
+                            ja_hint=bool(start_payload.get("ja_ruby")),
+                        )
+                        result.replace(target_preview)
+                        for stale in find_edition_outputs(book, "preview"):
+                            if stale != target_preview:
+                                with contextlib.suppress(OSError):
+                                    stale.unlink(missing_ok=True)
+                        self._produced_output = target_preview
                 except OSError as exc:
                     self.push_log(f"[webui] 试译导出失败：{exc}")
                     code = 1
@@ -1792,14 +1931,48 @@ class TaskManager:
             if self.stop_requested:
                 # 用户/调度器主动停止：无论退出码如何都视为正常停止
                 self.state = "idle"
+                self.stage = "idle"
+                self.stage_detail = ""
                 self.push_log("[webui] ■ 试译已停止" if preview_dir is not None
                               else f"[webui] ■ 已停止，已保存 {done or 0} 段进度")
                 self._finish_run_record("stopped", code)
             elif code == 0:
-                start_payload = dict(self._run_entry_base.get("start_payload") or {})
+                if preview_dir is None:
+                    raw_out = book.with_name(f"{book.stem}_bilingual{book.suffix.lower()}")
+                    raw_fresh = False
+                    if raw_out.is_file():
+                        st = raw_out.stat()
+                        raw_fresh = self._raw_pre_stat is None or (st.st_mtime_ns, st.st_size) != self._raw_pre_stat
+                    if raw_fresh:
+                        target_out = _canonical_output_path(
+                            book,
+                            src_lang=str(start_payload.get("source_language") or ""),
+                            tgt_lang=str(start_payload.get("language") or _default_target_lang()),
+                            ja_hint=bool(start_payload.get("ja_ruby")),
+                        )
+                        try:
+                            if target_out != raw_out:
+                                raw_out.replace(target_out)
+                            for stale in find_edition_outputs(book, "canonical"):
+                                if stale != target_out:
+                                    with contextlib.suppress(OSError):
+                                        stale.unlink(missing_ok=True)
+                            self._produced_output = target_out
+                        except OSError as exc:
+                            self.push_log(f"[webui] ⚠ 输出重命名失败，保留原文件名：{exc}")
+                            self._produced_output = raw_out
+                    else:
+                        self._produced_output = find_canonical_output(book)
+                    if self._produced_output is not None and self._produced_output.is_file():
+                        with contextlib.suppress(OSError):
+                            _temp_output(book).unlink(missing_ok=True)
                 if start_payload.get("ja_ruby") or start_payload.get("auto_export_azw3"):
-                    await self._run_post_process(book, preview_dir is not None, start_payload)
+                    await self._run_post_process(
+                        book, preview_dir is not None, start_payload, produced=self._produced_output
+                    )
                 self.state = "completed"
+                self.stage = "completed"
+                self.stage_detail = ""
                 self.push_log("[webui] ✓ 任务完成")
                 self._finish_run_record("completed", code)
                 if preview_dir is None:
@@ -1811,6 +1984,8 @@ class TaskManager:
                     on_complete()
             else:
                 self.state = "failed"
+                self.stage = "failed"
+                self.stage_detail = ""
                 # 失败文案给出人可读的下一步 + 日志路径（先归因再推送，
                 # _finish_run_record 里已有 error_summary 时不会重复归因）
                 if self.error_summary is None:
@@ -1822,12 +1997,15 @@ class TaskManager:
             # 进程已回收：先归零 pid/proc 再发出终态事件，避免 /api/task/status 持续暴露已退出 PID
             self.pid = None
             self.proc = None
-            self._sample()
+            self._sample(force=True)
             self.emit("status", **self.status())
 
     def _ingest(self, line: str) -> None:
         m = TQDM_RE.search(line)
         if m:
+            if self.stage == "preparing":
+                self.stage = "translating"
+                self.emit("status", **self.status())
             pct, cur, total = int(m.group(1)), int(m.group(2)), int(m.group(3))
             self.total = total or self.total
             self.done = max(self.done, cur)
@@ -1842,18 +2020,23 @@ class TaskManager:
                 self.push_log(f"[进度] {pct}%  ({cur}/{total})")
         else:
             self.push_log(line)
-        self._sample()
+        self._sample(force=bool(m))
 
-    def _sample(self) -> None:
+    def _sample(self, force: bool = False) -> None:
         if self.total:
+            now = time.time()
             pct = round(self.done / self.total * 100, 1)
-            self.history.append({"t": time.time(), "done": self.done, "pct": pct})
+            if not force and self.history:
+                last = self.history[-1]
+                if last["done"] == self.done and (now - last["t"]) < 2.0:
+                    return
             if self.rate and self.rate > 0 and self.done < self.total:
                 secs = (self.total - self.done) / self.rate
                 self.eta = str(timedelta(seconds=int(secs))).rjust(8, "0")
+            speed = self._speed()
+            self.history.append({"t": now, "done": self.done, "pct": pct, "speed": speed})
             self.emit("progress", done=self.done, total=self.total, pct=pct,
-                      rate=self.rate, eta=self.eta,
-                      speed=self._speed())
+                      rate=self.rate, eta=self.eta, speed=speed)
 
     def _speed(self) -> Optional[float]:
         """近 60 秒实测速度（段/分钟），比 tqdm 瞬时值更稳。"""
@@ -1870,6 +2053,8 @@ class TaskManager:
         if self.state != "running" or not proc:
             return self.status()
         self.state = "stopping"
+        self.stage = "stopping"
+        self.stage_detail = ""
         self.stop_requested = True
         LOG.info("task stop requested book=%s pid=%s", self.book_name, self.pid)
         self.emit("status", **self.status())
@@ -1919,6 +2104,9 @@ class TaskManager:
             "error_summary": self.error_summary,
             "cause": self.cause,
             "log_path": str(RUNS_DIR / self.run_id / "task.log") if self.run_id else None,
+            "stage": self.stage,
+            "stage_detail": self.stage_detail,
+            "plan": dict(self.plan),
         }
 
 
@@ -2215,8 +2403,8 @@ class ScheduleManager:
         try:
             task = self.queue[self.queue_index] if self.queue else self.task
             book = safe_book_path(task["book"])
-            existing_output = book.with_name(f"{book.stem}_bilingual{book.suffix.lower()}")
-            if existing_output.is_file() and not (self.auto_resume and _progress(book)["active"]):
+            existing_output = find_canonical_output(book)
+            if existing_output is not None and existing_output.is_file() and not (self.auto_resume and _progress(book)["active"]):
                 self.log(f"跳过已有双语成品的书籍：{book.name}")
                 self._mark_queue_item_complete(book.name)
                 return
@@ -2472,7 +2660,8 @@ def _book_has_cover(p: Path) -> bool:
 
 
 def book_row(p: Path, indexed: dict | None = None) -> dict:
-    out = p.parent / f"{p.stem}_bilingual{p.suffix.lower()}"
+    out = find_canonical_output(p)
+    prev = find_preview_output(p)
     tmp = _temp_output(p)
     bin_info = inspect_bin(p)
     bin_done = bin_info["count"] if bin_info["status"] == "ok" else None
@@ -2480,8 +2669,8 @@ def book_row(p: Path, indexed: dict | None = None) -> dict:
         "name": p.name, "type": p.suffix.lower().lstrip("."),
         "folder": book_workspace.relative_folder(BOOKS_DIR, p),
         "size": p.stat().st_size, "mtime": p.stat().st_mtime,
-        "has_bilingual": out.exists(), "has_temp": tmp.exists(),
-        "has_preview": p.with_name(f"{p.stem}_bilingual_preview{p.suffix.lower()}").is_file(),
+        "has_bilingual": out is not None and out.exists(), "has_temp": tmp.exists(),
+        "has_preview": prev is not None and prev.is_file(),
         **(indexed or {**library_storage.metadata(p), "has_cover": _book_has_cover(p)}),
         "bin_done": bin_done,
         "bin_corrupted": bin_info["status"] == "corrupted",
@@ -2522,6 +2711,129 @@ async def organize_books() -> dict:
     return result
 
 
+class RenameOutputsPayload(BaseModel):
+    style: Optional[str] = None
+
+
+def _rename_library_outputs(style: str) -> dict[str, Any]:
+    """按指定命名方案（en / mixed / zh）批量重命名书库内现有非 temp 成品文件。"""
+    resolved_style = normalize_naming_style(style)
+    files = book_workspace.iter_library_files(BOOKS_DIR)
+    sources_by_stem: dict[tuple[Path, str], list[Path]] = {}
+    outputs_by_group: dict[tuple[Path, str], list[tuple[Path, dict[str, object]]]] = {}
+
+    for p in files:
+        if p.name.startswith("."):
+            continue
+        parsed = parse_bilingual_output(p.name)
+        if parsed is None:
+            if p.suffix.lower().lstrip(".") in SUPPORTED_EXT:
+                sources_by_stem.setdefault((p.parent.resolve(), p.stem), []).append(p)
+            continue
+        if parsed["edition"] == "temp":
+            continue
+        key = (p.parent.resolve(), str(parsed["src_stem"]))
+        outputs_by_group.setdefault(key, []).append((p, parsed))
+
+    default_tgt = _default_target_lang()
+    changes: list[dict[str, str]] = []
+    skipped: list[str] = []
+    rename_map: dict[str, str] = {}
+
+    for (folder, src_stem), items in sorted(outputs_by_group.items(), key=lambda kv: (str(kv[0][0]), kv[0][1].casefold())):
+        sources = sources_by_stem.get((folder, src_stem), [])
+        if any(_is_path_busy(src) for src in sources) or any(_is_path_busy(p) for p, _ in items):
+            skipped.append(src_stem)
+            continue
+
+        inferred_src: Optional[str] = None
+        if sources:
+            inferred_src = _infer_book_src_lang(sources[0])
+        if inferred_src is None:
+            epub_sample = next((p for p, _ in items if p.suffix.lower() == ".epub"), None)
+            if epub_sample is not None:
+                inferred_src = _infer_book_src_lang(epub_sample)
+        if inferred_src is None and any(parsed.get("study") for _, parsed in items):
+            inferred_src = "ja"
+
+        # 检查同组内是否存在 6 位 layout_id 碰撞，若碰撞保留完整 layout_id
+        layout_ids = [str(parsed["layout_id"]) for _, parsed in items if parsed.get("layout_id")]
+        short_counts = Counter(lid[:6] for lid in layout_ids)
+
+        for src_path, parsed in items:
+            raw_lid = str(parsed["layout_id"]) if parsed.get("layout_id") else None
+            use_lid = None
+            if raw_lid:
+                use_lid = raw_lid if short_counts[raw_lid[:6]] > 1 else raw_lid[:6]
+            src_lang = str(parsed["src_lang"]) if parsed.get("src_lang") else inferred_src
+            tgt_lang = str(parsed["tgt_lang"]) if parsed.get("tgt_lang") else default_tgt
+            target_name = build_output_filename(
+                src_stem,
+                src_path.suffix.lower(),
+                style=resolved_style,
+                edition=str(parsed["edition"]),
+                src_lang=src_lang,
+                tgt_lang=tgt_lang,
+                study=str(parsed["study"]) if parsed.get("study") else None,
+                locale=str(parsed["locale"]) if parsed.get("locale") else None,
+                layout_id=use_lid,
+            )
+            dest_path = src_path.with_name(target_name)
+            if dest_path == src_path:
+                continue
+            if dest_path.exists() or dest_path.is_symlink():
+                skipped.append(src_path.name)
+                continue
+            try:
+                src_path.rename(dest_path)
+            except OSError:
+                skipped.append(src_path.name)
+                continue
+            old_origin = _export_origin_path(src_path)
+            if old_origin.is_file():
+                with contextlib.suppress(OSError):
+                    old_origin.replace(_export_origin_path(dest_path))
+            rename_map[src_path.name] = dest_path.name
+            changes.append({"from": src_path.name, "to": dest_path.name})
+
+    if rename_map:
+        runs = load_runs_index()
+        changed_runs = False
+        for row in runs:
+            for out in row.get("outputs") or []:
+                old_name = str(out.get("file") or "")
+                if old_name in rename_map:
+                    out["file"] = rename_map[old_name]
+                    changed_runs = True
+        if changed_runs:
+            with contextlib.suppress(OSError):
+                save_runs_index(runs)
+
+    return {
+        "ok": True,
+        "style": resolved_style,
+        "renamed": len(changes),
+        "skipped": skipped,
+        "changes": changes,
+    }
+
+
+@app.post("/api/books/rename-outputs")
+async def rename_book_outputs(p: Optional[RenameOutputsPayload] = None) -> dict:
+    """将书库现有翻译成品重命名为当前（或指定）前缀命名方案。"""
+    requested = p.style if p is not None else None
+    if requested is not None:
+        raw = str(requested).strip().lower()
+        if raw not in NAMING_STYLES:
+            raise HTTPException(400, f"输出命名方案仅支持 {' / '.join(NAMING_STYLES)}")
+        style = raw
+    else:
+        style = _current_naming_style()
+    result = await asyncio.to_thread(_rename_library_outputs, style)
+    await asyncio.to_thread(_library_rows, True)
+    return result
+
+
 @app.get("/api/books")
 async def list_books(reindex: bool = False) -> list[dict]:
     return await asyncio.to_thread(_library_rows, reindex)
@@ -2537,7 +2849,7 @@ def _publish_book(tmp: Path, dest: Path) -> dict:
             raise HTTPException(409, "同名书籍已存在")
         if any(_task_targets(p) for p in siblings):
             raise HTTPException(409, "同名书籍正在翻译中，请在任务结束后导入")
-        if dest.with_name(f"{dest.stem}_bilingual{dest.suffix.lower()}").exists():
+        if find_canonical_output(dest) is not None:
             raise HTTPException(409, "该书名已有关联的导出文件，请改名后导入")
         separate_legacy_files(dest, owner=siblings[0] if len(siblings) == 1 else None)
     try:
@@ -2775,7 +3087,13 @@ async def _save_japanese_study(
     return {"ok": True, "name": dest.name, "epub_name": dest.name, "format": "epub", "size": size}
 
 
-app.include_router(study_router(_source_book, _reading_profile, _save_japanese_study))
+app.include_router(study_router(
+    _source_book,
+    _reading_profile,
+    _save_japanese_study,
+    naming_style=_current_naming_style,
+    default_target_lang=_default_target_lang,
+))
 
 
 @app.get("/api/books/toc")
@@ -2800,9 +3118,8 @@ def read_translation(name: str, preview: bool = False, chapter: Optional[str] = 
     source = safe_book_path(name)
     if source.suffix.lower() != ".epub":
         raise HTTPException(400, "网页阅读支持 EPUB")
-    edition = "_bilingual_preview" if preview else "_bilingual"
-    output = safe_book_path(f"{source.stem}{edition}.epub")
-    if not output.is_file():
+    output = find_preview_output(source) if preview else find_canonical_output(source)
+    if output is None or not output.is_file():
         raise HTTPException(404, "没有可阅读的译本")
     try:
         book = epub.read_epub(output, options={"ignore_ncx": True})
@@ -2981,7 +3298,8 @@ async def delete_book_terms(name: str) -> dict:
 # 「选择本地推理」仅保存 model_source，绝不动云端字段（根治旧版覆盖/清 Key 问题）。
 
 _CONFIG_STRUCTURED_KEYS = {"api_key", "api_key_set", "local", "cloud", "model_source", "local_model",
-                           "source_language", "api_style"}
+                           "source_language", "api_style", "output_naming_style",
+                           "cloud_peak_avoidance", "cloud_peak_start", "cloud_peak_end"}
 
 
 @app.get("/api/config")
@@ -3002,6 +3320,10 @@ async def get_config() -> dict:
     }
     out["local"] = local_model_state()
     out["model_source"] = derive_model_source(cfg)
+    out["output_naming_style"] = normalize_naming_style(cfg.get("output_naming_style"))
+    out["cloud_peak_avoidance"] = bool(cfg.get("cloud_peak_avoidance", False))
+    out["cloud_peak_start"] = str(cfg.get("cloud_peak_start") or "09:00")
+    out["cloud_peak_end"] = str(cfg.get("cloud_peak_end") or "23:00")
     out.pop("local_model", None)  # 旧版字段不再返回（本地状态在 out["local"]，实时读取）
     return out
 
@@ -3063,6 +3385,35 @@ async def put_config(cfg: dict) -> dict:
     # 源语言：空/None 归一为 auto；只接受 auto 或 LANGUAGES 代码，非法值 400 不落盘
     if "source_language" in cfg:
         cur["source_language"] = normalize_source_language(cfg["source_language"])
+
+    # 输出文件命名方案：en（方案 B，默认）/ mixed（方案 A）/ zh（方案 C）；非法值 400
+    if "output_naming_style" in cfg:
+        raw_naming = cfg["output_naming_style"]
+        if raw_naming is None or str(raw_naming).strip() == "":
+            cur["output_naming_style"] = DEFAULT_NAMING_STYLE
+        else:
+            naming = str(raw_naming).strip().lower()
+            if naming not in NAMING_STYLES:
+                raise HTTPException(400, f"输出命名方案只支持 {' / '.join(NAMING_STYLES)}")
+            cur["output_naming_style"] = naming
+
+    # 云端高峰期错峰运行默认设置
+    if "cloud_peak_avoidance" in cfg:
+        cur["cloud_peak_avoidance"] = bool(cfg["cloud_peak_avoidance"])
+    peak_start_in = cfg.get("cloud_peak_start") if "cloud_peak_start" in cfg else None
+    peak_end_in = cfg.get("cloud_peak_end") if "cloud_peak_end" in cfg else None
+    if peak_start_in is not None or peak_end_in is not None:
+        ps = str(peak_start_in if peak_start_in is not None else cur.get("cloud_peak_start") or "09:00").strip()
+        pe = str(peak_end_in if peak_end_in is not None else cur.get("cloud_peak_end") or "23:00").strip()
+        try:
+            parse_hm(ps)
+            parse_hm(pe)
+        except ValueError as exc:
+            raise HTTPException(400, f"高峰期时间格式应为 HH:MM：{exc}") from exc
+        if ps == pe:
+            raise HTTPException(400, "高峰期开始与结束时间不能相同")
+        cur["cloud_peak_start"] = ps
+        cur["cloud_peak_end"] = pe
 
     # 其余平铺设置沿用旧语义（None/"" 删除，其余写入）
     for k, v in cfg.items():
@@ -3831,8 +4182,8 @@ async def put_schedule(p: SchedulePayload) -> dict:
                 and any(Path(item.get("book", "")).name.casefold() == book.name.casefold()
                         for item in SCHEDULER.queue)
             )
-            existing_output = book.with_name(f"{book.stem}_bilingual{book.suffix.lower()}")
-            if existing_output.is_file() and not has_saved_completion:
+            existing_output = find_canonical_output(book)
+            if existing_output is not None and existing_output.is_file() and not has_saved_completion:
                 raise HTTPException(409, "这本书已有双语成品，不能加入定时队列")
             seen_books.add(book.name.casefold())
             task["book"] = book.name
@@ -4553,9 +4904,23 @@ async def outputs_layout(p: LayoutExportPayload) -> JSONResponse:
 
     loop = asyncio.get_running_loop()
     try:
+        def _run_layout():
+            params = inspect.signature(export_layout_epub).parameters
+            if "naming_style" in params:
+                src_book = src.with_name(f"{classified['src_stem']}.epub")
+                inferred_src = _infer_book_src_lang(src_book if src_book.is_file() else src)
+                return export_layout_epub(
+                    src,
+                    src.parent,
+                    p.settings,
+                    naming_style=_current_naming_style(),
+                    src_lang=inferred_src,
+                    tgt_lang=_default_target_lang(),
+                )
+            return export_layout_epub(src, src.parent, p.settings)
+
         with _publishing(p.name):
-            result = await loop.run_in_executor(
-                None, lambda: export_layout_epub(src, src.parent, p.settings))
+            result = await loop.run_in_executor(None, _run_layout)
     except LayoutExportError as exc:
         status = {
             "source_unavailable": 404,
@@ -5077,7 +5442,19 @@ async def restore_version(version_id: str, payload: SnapshotRequest) -> dict:
     if entry.get("book") != book.name or entry.get("format") != book.suffix.lower()[1:]:
         raise HTTPException(409, "不能跨书恢复版本 / Version belongs to another book")
     src = _version_path(entry)
-    out = book.with_name(f"{book.stem}_bilingual{book.suffix.lower()}")
+    out = find_canonical_output(book)
+    if out is None:
+        raw_entry_name = str(entry.get("file_name") or "")
+        saved_name = raw_entry_name.split("__", 1)[1] if "__" in raw_entry_name else ""
+        saved_cls = classify_bilingual_output(saved_name) if saved_name else None
+        if (saved_cls is not None
+                and saved_cls["src_stem"] == book.stem
+                and saved_cls["edition"] == "canonical"
+                and not saved_cls["layout"]
+                and not saved_cls.get("study")):
+            out = book.with_name(saved_name)
+        else:
+            out = _canonical_output_path(book)
     if out.is_symlink() or src.stat().st_size != entry.get("size") or not src.stat().st_size:
         raise HTTPException(409, "版本文件异常 / Invalid snapshot")
     if entry.get("status") == "progress":

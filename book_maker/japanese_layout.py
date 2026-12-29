@@ -204,26 +204,47 @@ def _split(box, leaf, ends):
     return parts
 
 
+def _first_bilingual_role(body):
+    """Detect whether this document uses source-first or translation-first pairs."""
+    for node in body.iter():
+        if not isinstance(node.tag, str):
+            continue
+        classes = node.get("class", "").split()
+        is_src = "bilingual-source" in classes
+        is_dst = "bilingual-translation" in classes
+        if is_src and not is_dst:
+            return "source"
+        if is_dst and not is_src:
+            return "translation"
+    return None
+
+
 def reflow(body):
     """Respect source-first and translation-first order. Skip unsafe or ambiguous markup."""
+    first_role = _first_bilingual_role(body)
+    if first_role is None:
+        return 0
+    second_role = "translation" if first_role == "source" else "source"
+    first_cls = "bilingual-" + first_role
+    second_cls = "bilingual-" + second_role
+
     count = 0
+    consumed = set()
     for first in list(body.iter()):
-        if not isinstance(first.tag, str) or first.getparent() is None:
+        if not isinstance(first.tag, str) or first.getparent() is None or first in consumed:
             continue
-        if "bilingual-" not in first.get("class", ""):
+        c0 = first.get("class", "").split()
+        if first_cls not in c0 or second_cls in c0:
             continue
         second = first.getnext()
-        if second is None or (first.tail or "").strip():
+        if second is None or second in consumed or (first.tail or "").strip():
             continue
-        classes = [node.get("class", "").split() for node in (first, second)]
-        if "bilingual-source" in classes[0] and "bilingual-translation" in classes[1]:
-            src, dst = first, second
-        elif "bilingual-translation" in classes[0] and "bilingual-source" in classes[1]:
-            src, dst = second, first
-        else:
+        c1 = second.get("class", "").split()
+        if second_cls not in c1 or first_cls in c1:
             continue
-        if any("bilingual-source" in c and "bilingual-translation" in c for c in classes):
-            continue
+        consumed.add(first)
+        consumed.add(second)
+        src, dst = (first, second) if first_role == "source" else (second, first)
         a, b = _leaf(src), _leaf(dst)
         if a is None or b is None:
             continue

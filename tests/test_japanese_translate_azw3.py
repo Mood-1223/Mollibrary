@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 from lxml import etree
 
 from book_maker import japanese
-from book_maker.bilingual_outputs import classify_bilingual_output
+from book_maker.bilingual_outputs import classify_bilingual_output, find_preview_output
 from book_maker.epub_validator import validate_epub
 from book_maker.glossary import save_terms, terms_path_for
 from webui import book_workspace, library_storage, server
@@ -152,6 +152,52 @@ def test_validator_accepts_mollibrary_ruby_without_relaxing_base_text(tmp_path):
     assert report.ok, report.summary()
 
 
+@pytest.mark.parametrize("translation_first", [False, True])
+def test_reflow_never_cross_pairs_short_translation_with_next_long_source(translation_first):
+    """Regression: an unsplit short pair followed by a >120-char pair must never
+    be mis-paired as (T0, S1) and cascade-scramble the chapter."""
+    from book_maker.japanese_layout import _base, reflow
+
+    s0 = "女とやりたかったらだな、とにかくものをプレゼントして酒を飲ませて酔払わせるんだよ。"
+    t0 = "如果真想跟女人上床，总之就是先送东西再不停灌酒。只要这样，剩下的就简单了。"
+    s1 = ("僕は混乱した頭を抱えたまま電車に乗って寮に戻った。部屋のカーテンを閉めて電灯を消し、"
+          "ベッドに横になると、今にも直子が隣りにもぐりこんでくるじゃないかという気がした。"
+          "目を閉じるとそのやわらかな感触がよみがえり、暗闇の中で静かに夜の雨音を聴いた。")
+    t1 = ("我带着混乱的思绪登上电车回到了宿舍。关上房间的窗帘，熄灭了电灯，"
+          "躺到床上时总觉得直子随时会从旁边钻进来。闭上眼那种柔软的触感重新浮现，"
+          "我在黑暗之中静静听着夜雨的声音。")
+    pair0 = (f'<div class="bilingual-translation"><p>{t0}</p></div><div class="bilingual-source"><p>{s0}</p></div>'
+             if translation_first else
+             f'<div class="bilingual-source"><p>{s0}</p></div><div class="bilingual-translation"><p>{t0}</p></div>')
+    pair1 = (f'<div class="bilingual-translation"><p>{t1}</p></div><div class="bilingual-source"><p>{s1}</p></div>'
+             if translation_first else
+             f'<div class="bilingual-source"><p>{s1}</p></div><div class="bilingual-translation"><p>{t1}</p></div>')
+    body = etree.fromstring(f"<body>{pair0}{pair1}</body>".encode("utf-8"))
+
+    added = reflow(body)
+    assert added >= 1
+
+    children = list(body)
+    assert len(children) % 2 == 0
+    expected_first = "bilingual-translation" if translation_first else "bilingual-source"
+    expected_second = "bilingual-source" if translation_first else "bilingual-translation"
+    for i in range(0, len(children), 2):
+        assert children[i].get("class") == expected_first
+        assert children[i + 1].get("class") == expected_second
+
+    # First pair (short) stayed completely intact and aligned with its own translation!
+    first_src = _base(children[1] if translation_first else children[0])
+    first_dst = _base(children[0] if translation_first else children[1])
+    assert first_src == s0
+    assert first_dst == t0
+
+    # Second pair was split ONLY with its own translation, preserving full text.
+    rest_src = "".join(_base(children[i + (1 if translation_first else 0)]) for i in range(2, len(children), 2))
+    rest_dst = "".join(_base(children[i + (0 if translation_first else 1)]) for i in range(2, len(children), 2))
+    assert rest_src == s1
+    assert rest_dst == t1
+
+
 def test_task_post_process_creates_ruby_epub_and_azw3_while_keeping_canonical_clean(isolated_env, monkeypatch):
     books = isolated_env
     source = books / "norwegian.epub"
@@ -196,10 +242,10 @@ def test_task_post_process_creates_ruby_epub_and_azw3_while_keeping_canonical_cl
 
     output_rows, book_rows = asyncio.run(scenario())
 
-    # Clean canonical bilingual EPUB stays untouched (no mollibrary ruby tags).
-    canonical = books / "norwegian_bilingual.epub"
-    study_epub = books / "norwegian_bilingual_ja-short.epub"
-    study_azw3 = books / "norwegian_bilingual_ja-short.azw3"
+    # Clean canonical bilingual EPUB stays untouched (no mollibrary ruby tags), using default Plan B prefix.
+    canonical = books / "[ja-zh] norwegian.epub"
+    study_epub = books / "[ja-zh][ruby-s] norwegian.epub"
+    study_azw3 = books / "[ja-zh][ruby-s] norwegian.azw3"
     assert canonical.is_file() and not japanese.has_mollibrary_ruby(canonical)
     assert study_epub.is_file() and japanese.has_mollibrary_ruby(study_epub)
     assert study_azw3.is_file() and study_azw3.read_bytes() == b"FAKE-AZW3-DATA"
@@ -221,11 +267,11 @@ def test_task_post_process_creates_ruby_epub_and_azw3_while_keeping_canonical_cl
 
     # Outputs include canonical, ruby EPUB (study='ja-short'), and AZW3.
     by_name = {r["name"]: r for r in output_rows}
-    assert by_name["norwegian_bilingual.epub"]["canonical"] is True
-    assert by_name["norwegian_bilingual_ja-short.epub"]["study"] == "ja-short"
-    assert by_name["norwegian_bilingual_ja-short.epub"]["canonical"] is False
-    assert by_name["norwegian_bilingual_ja-short.azw3"]["study"] == "ja-short"
-    assert by_name["norwegian_bilingual_ja-short.azw3"]["format"] == "azw3"
+    assert by_name["[ja-zh] norwegian.epub"]["canonical"] is True
+    assert by_name["[ja-zh][ruby-s] norwegian.epub"]["study"] == "ja-short"
+    assert by_name["[ja-zh][ruby-s] norwegian.epub"]["canonical"] is False
+    assert by_name["[ja-zh][ruby-s] norwegian.azw3"]["study"] == "ja-short"
+    assert by_name["[ja-zh][ruby-s] norwegian.azw3"]["format"] == "azw3"
 
 
 def test_study_router_preview_save_and_azw3_export(isolated_env, monkeypatch):
@@ -254,14 +300,14 @@ def test_study_router_preview_save_and_azw3_export(isolated_env, monkeypatch):
         }).json()
         assert any(kind == "kana" for _, _, kind in page["tokens"])
 
-        # Save trial study EPUB + AZW3 to library.
+        # Save trial study EPUB + AZW3 to library (default Plan B prefix).
         saved = client.post("/api/books/japanese", json={
             "name": source.name, "edition": "preview", "short_pairs": True,
             "save": True, "format": "azw3",
         }).json()
         assert saved["ok"] is True
-        assert saved["epub_name"] == "norwegian_bilingual_preview_ja-short.epub"
-        assert saved["name"] == "norwegian_bilingual_preview_ja-short.azw3"
+        assert saved["epub_name"] == "[test][ja-zh][ruby-s] norwegian.epub"
+        assert saved["name"] == "[test][ja-zh][ruby-s] norwegian.azw3"
         assert (books / saved["epub_name"]).is_file()
         assert (books / saved["name"]).is_file()
 
@@ -274,27 +320,17 @@ def test_study_router_preview_save_and_azw3_export(isolated_env, monkeypatch):
         assert dl.content == b"AZW3-STREAM"
 
 
-def test_real_norwegian_wood_epub_to_ruby_azw3_roundtrip(isolated_env):
-    """Real end-to-end verification using Norwegian Wood EPUB + Calibre ebook-convert."""
+def test_real_japanese_sample_epub_to_ruby_azw3_roundtrip(isolated_env):
+    """Real end-to-end verification using a Japanese EPUB fixture + Calibre ebook-convert."""
     exe = shutil.which("ebook-convert") or shutil.which("ebook-convert.exe")
     if not exe:
         pytest.skip("Calibre ebook-convert not installed")
-    sample_src = book_workspace.find_file(
-        Path("test_books"),
-        "ノルウェイの森 (村上 春樹) (z-library.sk, 1lib.sk, z-lib.sk).epub",
-    )
-    sample_bi = book_workspace.find_file(
-        Path("test_books"),
-        "ノルウェイの森 (村上 春樹) (z-library.sk, 1lib.sk, z-lib.sk)_bilingual_preview.epub",
-    )
-    if sample_src is None or sample_bi is None:
-        pytest.skip("Norwegian Wood sample EPUBs not present in test_books/")
 
     books = isolated_env
-    src_copy = books / sample_src.name
-    bi_copy = books / sample_bi.name
-    shutil.copyfile(sample_src, src_copy)
-    shutil.copyfile(sample_bi, bi_copy)
+    src_copy = books / "sample_ja.epub"
+    bi_copy = books / "[test][ja-zh] sample_ja.epub"
+    make_japanese_epub(src_copy, language="en", title="日本語のサンプル", bilingual=False)
+    make_japanese_epub(bi_copy, language="en", title="日本語のサンプル", bilingual=True)
 
     # 1. Mis-tagged OPF (dc:language=en) is still accurately detected as Japanese.
     meta = library_storage.metadata(src_copy)
@@ -319,9 +355,9 @@ def test_real_norwegian_wood_epub_to_ruby_azw3_roundtrip(isolated_env):
     epub_path = books / payload["epub_name"]
     azw3_path = books / payload["name"]
     assert epub_path.is_file() and azw3_path.is_file()
-    assert azw3_path.stat().st_size > 100_000
+    assert azw3_path.stat().st_size > 10_000
 
-    # 3. Structural + base-text validation passes against the original Norwegian Wood EPUB.
+    # 3. Structural + base-text validation passes against the original source EPUB.
     report = validate_epub(epub_path, source_epub_path=src_copy)
     assert report.ok, report.summary()
 
@@ -337,6 +373,6 @@ def test_real_norwegian_wood_epub_to_ruby_azw3_roundtrip(isolated_env):
                     for n in z.namelist() if n.endswith(".css")]
     all_html = "\n".join(html_docs)
     all_css = "\n".join(css_docs)
-    assert all_html.count("<rt") > 1000
+    assert all_html.count("<rt") >= 5
     assert "bilingual-source" in all_html and "bilingual-translation" in all_html
     assert "ruby-position" in all_css or "1.9" in all_css

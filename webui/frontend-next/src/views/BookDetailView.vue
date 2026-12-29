@@ -66,7 +66,13 @@ const notice = ref<{ kind: 'ok' | 'fail'; text: string } | null>(null)
 
 const book = computed(() => lib.books.find((b) => b.name === props.name) ?? null)
 const metaState = computed(() => lib.metaFor(props.name))
-const bookOutputs = computed(() => (outputs.value ?? []).filter((o) => o.book === props.name))
+const bookOutputs = computed(() => (outputs.value ?? [])
+  .filter((o) => o.book === props.name)
+  .sort((a, b) => {
+    const rank = (o: OutputRow) => (o.study && !o.preview ? 0 : o.study ? 1 : o.canonical ? 2 : o.temp ? 4 : 3)
+    return rank(a) - rank(b) || b.mtime - a.mtime
+  }))
+const hasStudyOutput = computed(() => bookOutputs.value.some((o) => !!o.study))
 
 async function load(): Promise<void> {
   if (lib.books.length === 0 && !lib.loading && !lib.loadError) {
@@ -325,7 +331,7 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
               <p class="text-lg font-semibold text-ink">{{ metaState.meta.title || lib.displayTitle({ name: props.name }) }}</p>
               <p class="text-ink-soft">
                 {{ t('detail.author') }}: {{ metaAuthor || t('detail.unknown') }}
-                · {{ t('detail.language') }}: {{ metaLanguage || t('detail.unknown') }}
+                · {{ t('detail.language') }}: {{ book?.is_japanese ? 'ja' : (metaLanguage || t('detail.unknown')) }}
               </p>
               <p v-if="metaParagraphs !== null" class="text-xs text-ink-soft">
                 {{ t('library.chapters', { n: metaState.meta.reading_chapters ?? metaChapters.length }) }} · {{ t('library.paragraphs', { n: metaParagraphs }) }}
@@ -359,7 +365,7 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
 
     <!-- 成品 -->
     <Card>
-      <CardHeader class="flex-row items-center justify-between">
+      <CardHeader class="flex flex-row items-center justify-between gap-3">
         <CardTitle class="text-base">{{ t('detail.outputsTitle') }}</CardTitle>
         <Button v-if="localOpen && bookOutputs.length" variant="outline" size="sm" :disabled="actionBusy" @click="void openFolder()">
           <FolderOpen class="size-3.5" />{{ t('common.openFolder') }}
@@ -372,23 +378,35 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
         </div>
         <UiEmptyState v-else-if="bookOutputs.length === 0" :icon="BookOpen" :title="t('detail.outputsEmpty')" />
         <template v-else>
-          <div v-for="o in bookOutputs" :key="o.name" class="flex flex-wrap items-center gap-2 rounded-md border border-line bg-panel-soft/50 px-3 py-2">
-            <div class="min-w-0 flex-1">
-              <p class="truncate text-sm font-medium text-ink" :title="o.name">{{ o.name }}</p>
-              <p class="text-xs text-ink-soft">{{ formatSize(o.size) }} · {{ formatTimestamp(o.mtime) }}</p>
+          <p v-if="hasStudyOutput" class="rounded-md border border-pine/25 bg-accent-soft/45 px-3 py-2 text-xs leading-relaxed text-ink">
+            {{ t('studio.studyOutputHint') }}
+          </p>
+          <div
+            v-for="o in bookOutputs"
+            :key="o.name"
+            class="space-y-2 rounded-lg border px-3.5 py-2.5"
+            :class="o.study && !o.preview ? 'border-pine/35 bg-accent-soft/30' : 'border-line bg-panel-soft/50'"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+              <p class="min-w-0 flex-1 truncate text-sm font-medium text-ink" :title="o.name">{{ o.name }}</p>
+              <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+                <Badge v-if="o.canonical" :variant="hasStudyOutput ? 'outline' : 'default'">
+                  {{ t(hasStudyOutput ? 'detail.badgeCanonicalPlain' : 'detail.badgeCanonical') }}
+                </Badge>
+                <Badge v-if="o.temp" variant="secondary">{{ t('detail.badgeTemp') }}</Badge>
+                <Badge v-if="o.preview" variant="outline">{{ t('detail.badgePreview') }}</Badge>
+                <Badge v-if="o.study" :variant="o.preview ? 'secondary' : 'default'">{{ t(o.study === 'ja-short' ? 'detail.badgeStudyShort' : 'detail.badgeStudyReading') }}</Badge>
+                <Badge v-if="o.layout" variant="secondary">{{ t('detail.badgeLayout') }}</Badge>
+                <Badge v-if="o.locale" variant="outline">{{ t('detail.badgeLocale', { locale: o.locale }) }}</Badge>
+                <span class="whitespace-nowrap text-xs text-ink-soft">{{ formatSize(o.size) }} · {{ formatTimestamp(o.mtime) }}</span>
+              </div>
             </div>
-            <div class="flex flex-wrap items-center gap-1.5">
-              <Badge v-if="o.canonical">{{ t('detail.badgeCanonical') }}</Badge>
-              <Badge v-if="o.temp" variant="secondary">{{ t('detail.badgeTemp') }}</Badge>
-              <Badge v-if="o.preview" variant="outline">{{ t('detail.badgePreview') }}</Badge>
-              <Badge v-if="o.study" variant="secondary">{{ t(o.study === 'ja-short' ? 'detail.badgeStudyShort' : 'detail.badgeStudyReading') }}</Badge>
-              <Badge v-if="o.layout" variant="secondary">{{ t('detail.badgeLayout') }}</Badge>
-              <Badge v-if="o.locale" variant="outline">{{ t('detail.badgeLocale', { locale: o.locale }) }}</Badge>
+            <div class="flex flex-wrap items-center gap-1.5 border-t border-line/50 pt-2">
               <a
                 :href="downloadUrl('/api/download', { name: o.name })"
                 class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-pine hover:bg-accent-soft"
               >
-                <Download class="size-3.5" />{{ o.format.toUpperCase() }}
+                <Download class="size-3.5" />{{ t('common.download') }} {{ o.format.toUpperCase() }}
               </a>
               <Button
                 v-if="localOpen"
@@ -410,16 +428,17 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
               >
                 <FolderOpen class="size-3" />{{ t('common.revealFolder') }}
               </Button>
+              <span v-if="canConvertOutput(o)" class="mx-1 hidden h-3.5 w-px bg-line sm:inline-block" aria-hidden="true" />
               <Button
                 v-for="fmt in canConvertOutput(o) ? ['azw3', 'pdf', 'mobi', 'txt'].filter((f) => f !== o.format) : []"
                 :key="fmt"
-                variant="ghost"
+                :variant="fmt === 'azw3' ? 'outline' : 'ghost'"
                 size="xs"
                 :disabled="actionBusy"
                 :title="t('detail.exportAs', { fmt })"
                 @click="void exportOutput(o, fmt)"
               >
-                <ExternalLink class="size-3" />{{ fmt.toUpperCase() }}
+                <ExternalLink class="size-3" />{{ t('studio.convertAction', { fmt: fmt.toUpperCase() }) }}
               </Button>
             </div>
           </div>

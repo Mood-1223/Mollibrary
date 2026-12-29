@@ -1,7 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router'
 export const router = createRouter({
   history: createWebHistory('/next/'),
-  scrollBehavior: to => to.hash === '#versions' ? { el: '#versions', top: 70 } : false,
+  scrollBehavior: to => (to.hash === '#versions' || to.hash === '#translation') ? { el: to.hash, top: 70 } : false,
   routes: [
     { path: '/', name: 'dashboard', component: () => import('../views/DashboardView.vue') },
     { path: '/library', name: 'library', component: () => import('../views/LibraryView.vue') },
