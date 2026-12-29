@@ -182,3 +182,7 @@ doc_library/
 /tmp/
 /webui/.llm-cache/
 *.chrome-profile/
+
+# Local agent instructions & internal prompt drafts
+AGENTS.md
+document_processing/prompts/
