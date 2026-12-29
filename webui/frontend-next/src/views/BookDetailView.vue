@@ -282,6 +282,10 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
         <Card v-if="book">
           <CardContent class="space-y-2 text-sm">
             <p class="truncate text-xs text-ink-soft" :title="book.name">{{ book.name }}</p>
+            <p v-if="book.folder" class="flex items-center gap-1 truncate text-xs text-pine" :title="book.folder">
+              <FolderOpen class="size-3 shrink-0" aria-hidden="true" />
+              <span class="truncate">{{ t('detail.folder') }}: {{ book.folder }}</span>
+            </p>
             <p class="text-ink-soft">{{ formatSize(book.size) }} · {{ formatTimestamp(book.mtime) }}</p>
             <div class="flex flex-wrap gap-1.5">
               <Badge v-if="book.has_bilingual">{{ t('library.badgeBilingual') }}</Badge>
@@ -338,7 +342,7 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
           </CardContent>
         </Card>
 
-        <JapaneseStudy v-if="!outdated && book && ['epub', 'txt'].includes(book.type)" :key="name + editionRevision" :book="book" :chapters="metaChapters" />
+        <JapaneseStudy v-if="!outdated && book && ['epub', 'txt'].includes(book.type)" :key="name + editionRevision" :book="book" :chapters="metaChapters" @saved="void load()" />
 
         <!-- 目录 -->
         <Card v-if="book?.type === 'epub'">
@@ -377,6 +381,7 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
               <Badge v-if="o.canonical">{{ t('detail.badgeCanonical') }}</Badge>
               <Badge v-if="o.temp" variant="secondary">{{ t('detail.badgeTemp') }}</Badge>
               <Badge v-if="o.preview" variant="outline">{{ t('detail.badgePreview') }}</Badge>
+              <Badge v-if="o.study" variant="secondary">{{ t(o.study === 'ja-short' ? 'detail.badgeStudyShort' : 'detail.badgeStudyReading') }}</Badge>
               <Badge v-if="o.layout" variant="secondary">{{ t('detail.badgeLayout') }}</Badge>
               <Badge v-if="o.locale" variant="outline">{{ t('detail.badgeLocale', { locale: o.locale }) }}</Badge>
               <a
@@ -406,7 +411,7 @@ const metaToc = computed(() => (metaState.value.status === 'loaded' ? metaState.
                 <FolderOpen class="size-3" />{{ t('common.revealFolder') }}
               </Button>
               <Button
-                v-for="fmt in canConvertOutput(o) ? ['pdf', 'mobi', 'azw3', 'txt'].filter((f) => f !== o.format) : []"
+                v-for="fmt in canConvertOutput(o) ? ['azw3', 'pdf', 'mobi', 'txt'].filter((f) => f !== o.format) : []"
                 :key="fmt"
                 variant="ghost"
                 size="xs"

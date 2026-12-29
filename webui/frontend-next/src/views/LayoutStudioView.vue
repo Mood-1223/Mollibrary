@@ -116,11 +116,13 @@ async function revealExportedFolder(): Promise<void> {
 function sourceLabel(output: OutputRow): string {
   const kind = output.layout
     ? t('layout.readerLayout')
-    : output.preview
-      ? t('layout.readerTrial')
-      : output.locale
-        ? t('layout.readerLocale', { locale: output.locale })
-        : t('layout.readerFinal')
+    : output.study
+      ? t(output.study === 'ja-short' ? 'studio.badgeStudyShort' : 'studio.badgeStudyReading')
+      : output.preview
+        ? t('layout.readerTrial')
+        : output.locale
+          ? t('layout.readerLocale', { locale: output.locale })
+          : t('layout.readerFinal')
   return `${output.book} · ${kind}`
 }
 

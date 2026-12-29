@@ -49,6 +49,13 @@ BILINGUAL_CSS = """\
 .bilingual-translation sub {
   line-height: 0;
 }
+.bilingual-source ruby {
+  ruby-position: over;
+}
+.bilingual-source rt {
+  font-size: 0.55em;
+  line-height: 1;
+}
 """
 
 

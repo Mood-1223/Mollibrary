@@ -21,7 +21,7 @@ FIELDS = (
     "max_segment_chars", "single_sentence", "single_translate", "translation_first",
     "glossary", "use_context", "temperature", "prompt", "translate_tags",
     "translation_style", "only_filelist", "exclude_filelist", "context_paragraph_limit",
-    "accumulated_num",
+    "accumulated_num", "ja_ruby", "ja_kana", "ja_loans", "ja_short_pairs", "auto_export_azw3",
 )
 LOCKED = (
     "language", "source_language", "translation_profile", "max_segment_chars",

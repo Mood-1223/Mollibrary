@@ -18,15 +18,66 @@ from zipfile import BadZipFile, ZipFile
 from fastapi import HTTPException
 
 from book_maker.checkpoint import atomic_write_text
-from book_maker.epub_merge import _package
+from book_maker.epub_merge import _package, _spine
+from webui import book_workspace
 
 LOG = logging.getLogger(__name__)
+_JA_LANG_RE = re.compile(r"^(?:ja|jpn)(?:[-_]|$)", re.IGNORECASE)
+_KANA_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff]")
+_HEAD_OR_STYLE_RE = re.compile(r"<(?:head|style|script)\b[^>]*>.*?</(?:head|style|script)>", re.IGNORECASE | re.DOTALL)
+_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _has_enough_kana(text: str, threshold: int = 8) -> bool:
+    count = 0
+    for _ in _KANA_RE.finditer(text):
+        count += 1
+        if count >= threshold:
+            return True
+    return False
+
+
+def _sample_epub_has_japanese(z: ZipFile) -> bool:
+    try:
+        names = _spine(z)
+    except Exception:
+        return False
+    found = 0
+    for name in names[:6]:
+        try:
+            raw = z.read(name)[:32768]
+        except Exception:
+            continue
+        text = raw.decode("utf-8", errors="ignore")
+        text = _TAG_RE.sub("", _HEAD_OR_STYLE_RE.sub("", text))
+        for _ in _KANA_RE.finditer(text):
+            found += 1
+            if found >= 8:
+                return True
+    return False
+
+
+def _sample_txt_has_japanese(path: Path) -> bool:
+    try:
+        with path.open("rb") as f:
+            raw = f.read(16384)
+    except OSError:
+        return False
+    for enc in ("utf-8-sig", "cp932"):
+        try:
+            if _has_enough_kana(raw.decode(enc)):
+                return True
+            return False
+        except UnicodeDecodeError:
+            continue
+    return _has_enough_kana(raw.decode("utf-8", errors="ignore"))
 
 
 def metadata(path: Path) -> dict:
-    """Read only the EPUB package. Chapter text is loaded on demand."""
-    info = {"title": path.stem, "author": "", "language": ""}
-    if path.suffix.lower() == ".epub":
+    """Read only the EPUB package (plus a small kana probe when needed)."""
+    info: dict[str, object] = {"title": path.stem, "author": "", "language": "", "is_japanese": False}
+    suffix = path.suffix.lower()
+    if suffix == ".epub":
         try:
             with ZipFile(path) as z:
                 _, package = _package(z)
@@ -34,8 +85,16 @@ def metadata(path: Path) -> dict:
                     value = package.findtext(f".//{{*}}metadata/{{*}}{field}")
                     if value and value.strip():
                         info[key] = value.strip()
+                if (_JA_LANG_RE.match(str(info["language"]))
+                        or _KANA_RE.search(str(info["title"]))
+                        or _KANA_RE.search(path.stem)):
+                    info["is_japanese"] = True
+                else:
+                    info["is_japanese"] = _sample_epub_has_japanese(z)
         except (OSError, BadZipFile, KeyError, ValueError, RuntimeError, etree.XMLSyntaxError):
             pass  # Keep a broken book visible so it can still be removed.
+    elif suffix == ".txt":
+        info["is_japanese"] = bool(_KANA_RE.search(path.stem)) or _sample_txt_has_japanese(path)
     return info
 
 
@@ -58,8 +117,9 @@ def catalogue(root: Path, sources: list[Path], cover, rebuild=False) -> dict:
                     continue
                 sig = f"{stat.st_size}:{stat.st_mtime_ns}:{stat.st_ctime_ns}"
                 old = cached.pop(path.name, None)
-                if old and not rebuild and old[0] == sig:
-                    result[path.name] = json.loads(old[1])
+                old_data = json.loads(old[1]) if (old and not rebuild and old[0] == sig) else None
+                if old_data is not None and "is_japanese" in old_data:
+                    result[path.name] = old_data
                 else:
                     data = {**metadata(path), "has_cover": cover(path), "revision": sig}
                     result[path.name] = data
@@ -84,9 +144,12 @@ def record(root: Path, key: str) -> dict:
     folder = _folder(root, key)
     try:
         data = json.loads((folder / "record.json").read_text(encoding="utf-8"))
+        rel_folder = data.get("folder", "")
         if (data["id"] != key or not isinstance(data["files"], list)
                 or not isinstance(data["deleted_at"], (int, float)) or not isinstance(data["size"], int)
                 or data["name"] not in data["files"] or (folder / "files").is_symlink()
+                or not isinstance(rel_folder, str)
+                or (rel_folder and (not book_workspace.is_safe_basename(rel_folder) or rel_folder.startswith(".")))
                 or any(not name or name in {".", ".."} or Path(name).name != name
                        for name in data["files"])):
             raise ValueError()
@@ -130,13 +193,19 @@ def _move_batch(pairs):
         raise
 
 
-def recycle(book: Path, paths: list[Path], update_versions) -> dict:
+def recycle(book: Path, paths: list[Path], update_versions, *, root: Path | None = None) -> dict:
+    books_root = (root or book.parent).resolve()
+    rel_folder = book_workspace.relative_folder(books_root, book)
     key = uuid4().hex
-    folder = _folder(book.parent, key)
+    folder = _folder(books_root, key)
     files = folder / "files"
     paths = list(dict.fromkeys([book, *paths]))
-    data = {"id": key, "name": book.name, "deleted_at": time.time(),
-            "size": sum(p.stat().st_size for p in paths), "files": [p.name for p in paths]}
+    data: dict[str, object] = {
+        "id": key, "name": book.name, "deleted_at": time.time(),
+        "size": sum(p.stat().st_size for p in paths), "files": [p.name for p in paths],
+    }
+    if rel_folder:
+        data["folder"] = rel_folder
     files.mkdir(parents=True)
     try:
         atomic_write_text(folder / "record.json", json.dumps(data, ensure_ascii=False))
@@ -146,14 +215,36 @@ def recycle(book: Path, paths: list[Path], update_versions) -> dict:
         if not any(files.iterdir()):
             shutil.rmtree(folder)
         raise
+    if rel_folder and book.parent.is_dir():
+        try:
+            if not any(book.parent.iterdir()):
+                book.parent.rmdir()
+        except OSError:
+            pass
     return data
 
 
 def restore(root: Path, key: str, update_versions) -> dict:
     item = record(root, key)
     folder = _folder(root, key)
-    with _move_batch([(folder / "files" / name, root / name) for name in item["files"]]):
-        update_versions(key)
+    rel_folder = str(item.get("folder") or "")
+    dest_dir = (root / rel_folder) if rel_folder else root
+    created = bool(rel_folder) and not dest_dir.exists()
+    if rel_folder:
+        dest_dir.mkdir(exist_ok=True)
+    try:
+        with _move_batch([(folder / "files" / name, dest_dir / name) for name in item["files"]]):
+            update_versions(key)
+    except Exception:
+        if created and dest_dir.is_dir():
+            try:
+                if not any(dest_dir.iterdir()):
+                    dest_dir.rmdir()
+            except OSError:
+                pass
+        raise
+    for name in item["files"]:
+        book_workspace.hide_on_windows(dest_dir / name)
     shutil.rmtree(folder)
     return item
 

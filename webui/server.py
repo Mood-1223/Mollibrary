@@ -111,13 +111,13 @@ from book_maker.utils import (  # noqa: E402
 )
 from book_maker.bilingual_outputs import classify_bilingual_output  # noqa: E402
 from book_maker.layout_export import LayoutExportError, export_layout_epub  # noqa: E402
-from book_maker import epub_merge, reference_align, reference_merge  # noqa: E402
+from book_maker import epub_merge, japanese, reference_align, reference_merge  # noqa: E402
 from book_maker.epubcheck import probe as _epubcheck_probe_impl  # noqa: E402
 from book_maker.partial_export import (  # noqa: E402
     build_partial_kindle_input,
     read_partial_selection,
 )
-from webui import library_storage, local_glossary, resume_state  # noqa: E402
+from webui import book_workspace, library_storage, local_glossary, resume_state  # noqa: E402
 from webui.routers.japanese import study_router  # noqa: E402
 from webui.routers.epub_cover import epub_cover_bytes  # noqa: E402
 from webui.routers.frontend_legacy import register_default_entry, register_frontend_legacy  # noqa: E402
@@ -166,7 +166,7 @@ def mask_secrets(text: str, *secrets: str) -> str:
 
 
 # 术语库（schema/读写逻辑在 book_maker.glossary，此处直接复用，不重复实现）
-from book_maker.glossary import TERMS_VERSION, normalize_reading, save_terms, terms_from_data, terms_path_for  # noqa: E402
+from book_maker.glossary import TERMS_VERSION, load_terms, normalize_reading, save_terms, terms_from_data, terms_path_for  # noqa: E402
 
 # 文档处理子系统（PDF → OCR → 人工校正 → EPUB/AZW3）：与上面的翻译侧完全独立。
 # 包 try/except 是为了「文档子系统依赖没装时，翻译侧照常起」；但异常必须打印出来，
@@ -231,8 +231,19 @@ def server_timezone() -> dict:
 # ---------------------------------------------------------------------------
 
 def safe_book_path(name: str) -> Path:
-    """把用户给的文件名限制在书库目录内，防止路径穿越。"""
-    p = (BOOKS_DIR / Path(name).name).resolve()
+    """把用户给的文件名限制在书库目录（含每本书子目录）内，防止路径穿越。"""
+    base = Path(name).name
+    if not base or base in {".", ".."}:
+        raise HTTPException(400, "非法路径")
+    direct = BOOKS_DIR / base
+    if direct.is_symlink():
+        resolved = direct.resolve()
+        if not resolved.is_relative_to(BOOKS_DIR.resolve()):
+            raise HTTPException(400, "非法路径")
+    try:
+        p = book_workspace.resolve_library_path(BOOKS_DIR, base)
+    except ValueError as exc:
+        raise HTTPException(400, "非法路径") from exc
     if not p.is_relative_to(BOOKS_DIR.resolve()):
         raise HTTPException(400, "非法路径")
     return p
@@ -1276,6 +1287,7 @@ class TaskManager:
         self.cause: Optional[str] = None
         self._run_log_fh = None
         self._run_entry_base: dict = {}
+        self._extra_outputs: list[Path] = []
 
     # ---- 广播 ----
     def emit(self, type_: str, **data: Any) -> None:
@@ -1463,7 +1475,7 @@ class TaskManager:
         preview_dir = None
         input_book = book
         if payload.get("test"):
-            preview_dir = tempfile.TemporaryDirectory(prefix=".preview-", dir=BOOKS_DIR)
+            preview_dir = tempfile.TemporaryDirectory(prefix=".preview-", dir=book.parent)
             input_book = Path(preview_dir.name).resolve() / book.name
             shutil.copyfile(book, input_book)
             resume = False
@@ -1502,6 +1514,7 @@ class TaskManager:
         self.history.clear()
         self.logs.clear()
         self._pbar_seen.clear()
+        self._extra_outputs = []
         self.started_by_scheduler = on_complete is not None
         self.stop_requested = False
         with _LOCAL_MODEL_SETUP_LOCK:
@@ -1602,18 +1615,98 @@ class TaskManager:
             self._run_log_fh = None
 
     def _collect_run_outputs(self) -> list[dict]:
-        """本次运行这本书在书库里的成品清单（正本/试译；不含 _bilingual_temp 中间文件）。"""
+        """本次运行这本书在书库里的成品清单（正本/试译/注音/AZW3；不含 _bilingual_temp）。"""
         if not self.book:
             return []
         book = Path(self.book)
+        candidates: list[Path] = [
+            book.with_name(f"{book.stem}{edition}{book.suffix.lower()}")
+            for edition in ("_bilingual", "_bilingual_preview")
+        ]
+        candidates.extend(self._extra_outputs)
+        seen: set[str] = set()
         rows = []
-        for edition in ("_bilingual", "_bilingual_preview"):
-            p = book.with_name(f"{book.stem}{edition}{book.suffix.lower()}")
-            if not p.is_file():
+        for p in candidates:
+            if p.name in seen or not p.is_file():
                 continue
+            seen.add(p.name)
             rows.append({"file": p.name, "format": p.suffix.lower().lstrip("."),
                          "size": p.stat().st_size})
         return rows
+
+    async def _run_post_process(self, book: Path, preview: bool, payload: dict) -> None:
+        """翻译成功后可选执行：离线日语注音 + Calibre AZW3 导出（失败不影响已完成的译本）。"""
+        if book.suffix.lower() != ".epub":
+            return
+        produced = book.with_name(
+            f"{book.stem}{'_bilingual_preview' if preview else '_bilingual'}.epub"
+        )
+        if not produced.is_file():
+            return
+        export_source = produced
+        if payload.get("ja_ruby"):
+            kana = bool(payload.get("ja_kana", True))
+            loans = bool(payload.get("ja_loans", True))
+            short_pairs = bool(payload.get("ja_short_pairs", False))
+            single = bool(payload.get("single_translate"))
+            target_lang = str(payload.get("language") or "").lower()
+            if not kana and not loans:
+                self.push_log("[webui] 日语注音已启用但未勾选假名或外来词，已跳过注音")
+            elif single and not re.match(r"^(?:ja|jpn)(?:[-_]|$)", target_lang):
+                self.push_log("[webui] 仅译文模式下不含日文原文，已跳过日语注音")
+            else:
+                side = "translation" if single else "source"
+                use_short = short_pairs and not single
+                suffix = japanese.study_suffix(use_short)
+                study_target = produced.with_name(f"{produced.stem}_{suffix}.epub")
+                mode_label = "短段对照" if use_short else "原段落"
+                self.push_log(f"[webui] 正在添加日语注音（{mode_label}）：{study_target.name} …")
+                try:
+                    def _build_study() -> None:
+                        terms_path = terms_path_for(book)
+                        terms = (load_terms(terms_path)
+                                 if terms_path.is_file() and not terms_path.is_symlink() and side != "translation"
+                                 else [])
+                        guide = japanese.ReadingGuide(terms)
+                        with tempfile.TemporaryDirectory(dir=book.parent, prefix=".ja-study-") as work:
+                            staged = Path(work) / study_target.name
+                            japanese.export(
+                                produced, staged, kana, loans, side,
+                                guide=guide, short_pairs=use_short,
+                            )
+                            staged.replace(study_target)
+
+                    with _publishing(study_target.name):
+                        await asyncio.to_thread(_build_study)
+                    self._extra_outputs.append(study_target)
+                    export_source = study_target
+                    self.push_log(f"[webui] ✓ 已生成日语注音版：{study_target.name}")
+                except ImportError:
+                    self.push_log("[webui] ⚠ 日语词典尚未安装，无法自动添加注音（双语 EPUB 已保留）")
+                except Exception as exc:  # noqa: BLE001
+                    LOG.exception("post-translation japanese ruby failed book=%s", book.name)
+                    self.push_log(f"[webui] ⚠ 日语注音生成失败（双语 EPUB 已保留）：{exc}")
+
+        if payload.get("auto_export_azw3"):
+            if preview and export_source == produced:
+                self.push_log("[webui] 试译模式未启用日语注音，已跳过自动 AZW3 导出")
+            else:
+                self.push_log(f"[webui] 正在导出 Kindle AZW3：{export_source.name} …")
+                try:
+                    with _publishing(export_source.name):
+                        resp = await _convert_output(ExportPayload(name=export_source.name, format="azw3"))
+                    data = json.loads(resp.body)
+                    if data.get("ok") and data.get("name"):
+                        azw3_path = safe_book_path(str(data["name"]))
+                        self._extra_outputs.append(azw3_path)
+                        self.push_log(f"[webui] ✓ 已导出 Kindle AZW3：{data['name']}")
+                    else:
+                        self.push_log(
+                            f"[webui] ⚠ AZW3 导出失败（EPUB 成品已保留）：{data.get('error') or '未知错误'}"
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    LOG.exception("post-translation azw3 export failed book=%s", book.name)
+                    self.push_log(f"[webui] ⚠ AZW3 导出失败（EPUB 成品已保留）：{exc}")
 
     def _finish_run_record(self, status: str, exit_code: Optional[int],
                            lines: Optional[list[str]] = None) -> None:
@@ -1703,6 +1796,9 @@ class TaskManager:
                               else f"[webui] ■ 已停止，已保存 {done or 0} 段进度")
                 self._finish_run_record("stopped", code)
             elif code == 0:
+                start_payload = dict(self._run_entry_base.get("start_payload") or {})
+                if start_payload.get("ja_ruby") or start_payload.get("auto_export_azw3"):
+                    await self._run_post_process(book, preview_dir is not None, start_payload)
                 self.state = "completed"
                 self.push_log("[webui] ✓ 任务完成")
                 self._finish_run_record("completed", code)
@@ -2283,6 +2379,7 @@ async def info(request: Request = None) -> dict:
     open_state = local_open_for_request(request)
     return {
         "version": "1.0.0", "books_dir": str(BOOKS_DIR),
+        "loose_books": book_workspace.count_loose_files(BOOKS_DIR, SUPPORTED_EXT),
         "runs_dir": str(RUNS_DIR),
         "providers": PROVIDERS,
         "python": sys.version.split()[0],
@@ -2381,6 +2478,7 @@ def book_row(p: Path, indexed: dict | None = None) -> dict:
     bin_done = bin_info["count"] if bin_info["status"] == "ok" else None
     return {
         "name": p.name, "type": p.suffix.lower().lstrip("."),
+        "folder": book_workspace.relative_folder(BOOKS_DIR, p),
         "size": p.stat().st_size, "mtime": p.stat().st_mtime,
         "has_bilingual": out.exists(), "has_temp": tmp.exists(),
         "has_preview": p.with_name(f"{p.stem}_bilingual_preview{p.suffix.lower()}").is_file(),
@@ -2393,14 +2491,35 @@ def book_row(p: Path, indexed: dict | None = None) -> dict:
 
 
 def _library_rows(reindex: bool) -> list[dict]:
-    paths = [p for p in BOOKS_DIR.iterdir() if p.is_file() and not p.is_symlink()
-             and p.suffix.lower()[1:] in SUPPORTED_EXT and classify_bilingual_output(p.name) is None]
+    paths = book_workspace.iter_source_books(BOOKS_DIR, SUPPORTED_EXT)
     catalogue = library_storage.catalogue(BOOKS_DIR, paths, _book_has_cover, reindex)
     rows = []
     for p in paths:
         with contextlib.suppress(FileNotFoundError):
             rows.append(book_row(p, catalogue.get(p.name)))
     return sorted(rows, key=lambda r: -r["mtime"])
+
+
+def _is_path_busy(path: Path) -> bool:
+    try:
+        _require_idle(path)
+        return False
+    except HTTPException:
+        return True
+
+
+@app.post("/api/books/organize")
+async def organize_books() -> dict:
+    """把散落在书库根目录的旧文件按书整理进各自的独立文件夹。"""
+    result = await asyncio.to_thread(
+        book_workspace.organize_library,
+        BOOKS_DIR,
+        is_busy=_is_path_busy,
+        supported_ext=SUPPORTED_EXT,
+    )
+    await asyncio.to_thread(_library_rows, True)
+    result["loose_remaining"] = book_workspace.count_loose_files(BOOKS_DIR, SUPPORTED_EXT)
+    return result
 
 
 @app.get("/api/books")
@@ -2436,43 +2555,59 @@ async def upload_book(file: UploadFile = File(...), source_only: bool = False) -
     name = Path(file.filename or "").name
     if ext in CONVERTIBLE_IMPORT_EXT:
         name = Path(name).with_suffix(".epub").name
-    dest = safe_book_path(name)
-    edition = classify_bilingual_output(dest.name)
-    if edition and (source_only or dest.suffix.lower() != ".epub" or edition["edition"] == "temp"):
+    if not book_workspace.is_safe_basename(name):
+        raise HTTPException(400, "非法路径")
+    edition = classify_bilingual_output(name)
+    if edition and (source_only or Path(name).suffix.lower() != ".epub" or edition["edition"] == "temp"):
         raise HTTPException(400, "文件名使用了双语成品后缀，请改名后作为源书上传。"
                             " / Rename this file to remove the bilingual output suffix before uploading it as a source.")
-    if _task_targets(dest):
-        raise HTTPException(409, "该书正在翻译中")
-    if dest.exists():
+    existing = book_workspace.find_file(BOOKS_DIR, name)
+    if existing is not None:
+        if _task_targets(existing):
+            raise HTTPException(409, "该书正在翻译中")
         raise HTTPException(409, "同名书籍已存在")
-    with tempfile.TemporaryDirectory(dir=BOOKS_DIR, prefix=".import-") as work:
-        tmp = Path(work) / f"source.{ext}"
-        with tmp.open("wb") as target:
-            await asyncio.to_thread(shutil.copyfileobj, file.file, target)
-        if ext in CONVERTIBLE_IMPORT_EXT:
-            exe = shutil.which("ebook-convert")
-            if not exe:
-                raise HTTPException(503, "导入 MOBI 或 AZW3 需要 Calibre。请在 WebUI 服务器安装 ebook-convert。")
-            converted = Path(work) / "converted.epub"
-            try:
-                result = await asyncio.to_thread(subprocess.run, [exe, str(tmp), str(converted)],
-                                                 capture_output=True, timeout=180)
-            except subprocess.TimeoutExpired:
-                raise HTTPException(504, "电子书转换超时，请检查原文件后重试。") from None
-            except OSError:
-                raise HTTPException(503, "无法启动 Calibre ebook-convert，请检查服务器安装。") from None
-            if result.returncode or not converted.is_file() or not converted.stat().st_size:
-                raise HTTPException(422, "无法转换为 EPUB。请确认文件完整、格式正确且无 DRM。")
-            tmp = converted
-        row = _publish_book(tmp, dest)
-        if edition:
-            row["layout_output"] = True
-        return row
+    dest, created_folder = book_workspace.allocate_upload_path(BOOKS_DIR, name)
+    if _task_targets(dest):
+        if created_folder and dest.parent.is_dir() and not any(dest.parent.iterdir()):
+            with contextlib.suppress(OSError):
+                dest.parent.rmdir()
+        raise HTTPException(409, "该书正在翻译中")
+    published = False
+    try:
+        with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".import-") as work:
+            tmp = Path(work) / f"source.{ext}"
+            with tmp.open("wb") as target:
+                await asyncio.to_thread(shutil.copyfileobj, file.file, target)
+            if ext in CONVERTIBLE_IMPORT_EXT:
+                exe = shutil.which("ebook-convert")
+                if not exe:
+                    raise HTTPException(503, "导入 MOBI 或 AZW3 需要 Calibre。请在 WebUI 服务器安装 ebook-convert。")
+                converted = Path(work) / "converted.epub"
+                try:
+                    result = await asyncio.to_thread(subprocess.run, [exe, str(tmp), str(converted)],
+                                                     capture_output=True, timeout=180)
+                except subprocess.TimeoutExpired:
+                    raise HTTPException(504, "电子书转换超时，请检查原文件后重试。") from None
+                except OSError:
+                    raise HTTPException(503, "无法启动 Calibre ebook-convert，请检查服务器安装。") from None
+                if result.returncode or not converted.is_file() or not converted.stat().st_size:
+                    raise HTTPException(422, "无法转换为 EPUB。请确认文件完整、格式正确且无 DRM。")
+                tmp = converted
+            row = _publish_book(tmp, dest)
+            published = True
+            if edition:
+                row["layout_output"] = True
+            return row
+    finally:
+        if not published and created_folder and dest.parent.is_dir():
+            with contextlib.suppress(OSError):
+                if not any(dest.parent.iterdir()):
+                    dest.parent.rmdir()
 
 
 def _source_book(name: str) -> Path:
     p = safe_book_path(name)
-    if (p.parent != BOOKS_DIR.resolve() or name != p.name or (BOOKS_DIR / name).is_symlink()
+    if (not book_workspace.is_library_path(BOOKS_DIR, p) or name != p.name or p.is_symlink()
             or not p.is_file() or p.suffix.lower()[1:] not in SUPPORTED_EXT
             or classify_bilingual_output(name) is not None):
         raise HTTPException(404, "源书不存在 / Source not found")
@@ -2550,8 +2685,8 @@ async def delete_book(name: str) -> dict:
     files = [p for p in sides if p.is_file()]
     for row in await outputs():
         if row["book"] == name and row["format"] in TRANSLATION_OUTPUT_EXT:
-            files.append(BOOKS_DIR / row["name"])
-    item = library_storage.recycle(book, files, lambda key: _mark_versions(name, key))
+            files.append(safe_book_path(row["name"]))
+    item = library_storage.recycle(book, files, lambda key: _mark_versions(name, key), root=BOOKS_DIR)
     return {"ok": True, "trash_id": item["id"]}
 
 
@@ -2563,9 +2698,13 @@ async def list_trash() -> list[dict]:
 @app.post("/api/books/trash/{key}/restore")
 async def restore_book(key: str) -> dict:
     item = library_storage.record(BOOKS_DIR, key)
-    book = BOOKS_DIR / item["name"]
+    rel_folder = str(item.get("folder") or "")
+    dest_dir = (BOOKS_DIR / rel_folder) if rel_folder else BOOKS_DIR
+    book = dest_dir / item["name"]
     _require_idle(book)
-    siblings = same_stem_sources(book)
+    if book_workspace.find_file(BOOKS_DIR, item["name"]) is not None:
+        raise HTTPException(409, "已有同名书籍，未覆盖 / Book already exists")
+    siblings = same_stem_sources(book) if dest_dir.is_dir() else []
     if any(p.suffix.lower() == book.suffix.lower() for p in siblings):
         raise HTTPException(409, "已有同名书籍，未覆盖 / Book already exists")
 
@@ -2597,7 +2736,46 @@ def _reading_profile():
     return resolve_model_profile("local")
 
 
-app.include_router(study_router(_source_book, _reading_profile))
+async def _save_japanese_study(
+    source_book: Path, produced_epub: Path, target_name: str, export_format: str,
+) -> dict:
+    if not book_workspace.is_safe_basename(target_name):
+        raise HTTPException(400, "无效的助读文件名 / Invalid study output name")
+    dest = (source_book.parent / target_name).resolve()
+    if (not dest.is_relative_to(BOOKS_DIR.resolve())
+            or classify_bilingual_output(dest.name) is None
+            or dest.suffix.lower() != ".epub"):
+        raise HTTPException(400, "无效的助读文件名 / Invalid study output name")
+    with _publishing(dest.name):
+        with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".ja-save-") as work:
+            staged = Path(work) / dest.name
+            await asyncio.to_thread(shutil.copyfile, produced_epub, staged)
+            staged.replace(dest)
+        size = dest.stat().st_size
+        if export_format == "azw3":
+            resp = await _convert_output(ExportPayload(name=dest.name, format="azw3"))
+            data = json.loads(resp.body)
+            if data.get("ok"):
+                return {
+                    "ok": True,
+                    "name": data["name"],
+                    "epub_name": dest.name,
+                    "format": "azw3",
+                    "size": data["size"],
+                    "duration_ms": data.get("duration_ms"),
+                }
+            return {
+                "ok": False,
+                "epub_name": dest.name,
+                "format": "azw3",
+                "error": data.get("error") or "AZW3 导出失败",
+                "cause": data.get("cause") or "conversion_failed",
+                "log_hint": data.get("log_hint") or "",
+            }
+    return {"ok": True, "name": dest.name, "epub_name": dest.name, "format": "epub", "size": size}
+
+
+app.include_router(study_router(_source_book, _reading_profile, _save_japanese_study))
 
 
 @app.get("/api/books/toc")
@@ -3403,6 +3581,11 @@ class StartPayload(BaseModel):
     exclude_filelist: Optional[str] = ""
     resume: Optional[bool] = None
     progress_revision: Optional[str] = None
+    ja_ruby: bool = False
+    ja_kana: bool = True
+    ja_loans: bool = True
+    ja_short_pairs: bool = False
+    auto_export_azw3: bool = False
 
 
 @app.post("/api/task/start")
@@ -4177,30 +4360,35 @@ async def outputs() -> list[dict]:
     run_map = _runs_output_map()
     rows = []
     sources: dict[str, list[Path]] = {}
-    files = [p for p in BOOKS_DIR.iterdir() if p.is_file()]
+    files = book_workspace.iter_library_files(BOOKS_DIR)
     for p in files:
-        if p.suffix.lower()[1:] in SUPPORTED_EXT and classify_bilingual_output(p.name) is None:
+        if not p.name.startswith(".") and p.suffix.lower()[1:] in SUPPORTED_EXT and classify_bilingual_output(p.name) is None:
             sources.setdefault(p.stem, []).append(p)
     for p in files:
+        if p.name.startswith("."):
+            continue
         classified = classify_bilingual_output(p.name)
         if classified is None:
             continue
         edition = str(classified["edition"])
         locale = classified["locale"]
         layout = bool(classified["layout"])
+        study = classified.get("study")
         temp = edition == "temp"
         preview = edition == "preview"
         src_stem = str(classified["src_stem"])
         owner = _output_owner(p, sources.get(src_stem, []))
         src_name = owner.name if owner else f"{src_stem}{p.suffix.lower()}"
-        canonical = (not layout and not temp and not preview and locale is None
+        canonical = (not layout and not study and not temp and not preview and locale is None
                      and (owner is None or p.suffix.lower() == owner.suffix.lower())
                      and p.suffix.lower()[1:] in SUPPORTED_EXT)
         rows.append({"name": p.name, "size": p.stat().st_size,
                      "mtime": p.stat().st_mtime,
+                     "folder": book_workspace.relative_folder(BOOKS_DIR, p),
                      "temp": temp,
                      "preview": preview,
                      "layout": layout,
+                     "study": study,
                      "locale": locale,
                      "book": src_name,
                      "format": p.suffix.lower().lstrip("."),
@@ -4250,9 +4438,10 @@ async def _convert_output(p: ExportPayload) -> JSONResponse:
     if not src.is_file():
         return _export_fail("成品文件不存在", "unsupported_conversion", 404)
     classified = classify_bilingual_output(src.name)
+    study = classified.get("study") if classified is not None else None
     if (classified is None or classified["edition"] == "temp"
-            or (classified["edition"] == "preview" and not classified["layout"])):
-        return _export_fail("只支持导出双语正本或排版版本；temp/preview 文件不可转换",
+            or (classified["edition"] == "preview" and not classified["layout"] and not study)):
+        return _export_fail("只支持导出双语正本、助读版或排版版本；temp/普通 preview 文件不可转换",
                             "unsupported_conversion", 400)
     src_fmt = src.suffix.lower().lstrip(".")
     if fmt == src_fmt:
@@ -4270,7 +4459,7 @@ async def _convert_output(p: ExportPayload) -> JSONResponse:
 
     def reserved_target() -> bool:
         books = same_stem_sources(source)
-        if not classified["layout"] and not classified["locale"] and any(
+        if not classified["layout"] and not classified["locale"] and not study and any(
                 book.suffix.lower() == "." + fmt for book in books):
             return True
         if target.exists() and books:
@@ -4310,9 +4499,16 @@ async def _convert_output(p: ExportPayload) -> JSONResponse:
                         LOG.exception("partial kindle input failed name=%s", src.name)
                         return failed(f"Kindle 转换输入准备失败：{exc}")
 
+            cmd = [exe, str(input_path), str(staged)]
+            if src_fmt == "epub" and (fmt in KINDLE_EXPORT_FORMATS or fmt == "pdf"):
+                needs_ruby_css = bool(study) or await asyncio.to_thread(japanese.has_mollibrary_ruby, src)
+                if needs_ruby_css:
+                    ruby_css = Path(work) / "mollibrary-ruby.css"
+                    ruby_css.write_text(japanese.RUBY_EXPORT_CSS, encoding="utf-8")
+                    cmd += ["--extra-css", str(ruby_css)]
             try:
                 proc = await asyncio.to_thread(
-                    subprocess.run, [exe, str(input_path), str(staged)],
+                    subprocess.run, cmd,
                     capture_output=True, text=True, errors="replace", timeout=120, check=False)
             except subprocess.TimeoutExpired:
                 return failed("转换超时（120s）：请重试或换一个格式")
@@ -4359,7 +4555,7 @@ async def outputs_layout(p: LayoutExportPayload) -> JSONResponse:
     try:
         with _publishing(p.name):
             result = await loop.run_in_executor(
-                None, lambda: export_layout_epub(src, BOOKS_DIR, p.settings))
+                None, lambda: export_layout_epub(src, src.parent, p.settings))
     except LayoutExportError as exc:
         status = {
             "source_unavailable": 404,
@@ -4898,7 +5094,7 @@ async def restore_version(version_id: str, payload: SnapshotRequest) -> dict:
             raise HTTPException(409, "无法恢复进度，请检查磁盘空间 / Cannot restore progress") from exc
         return {"ok": True, "backup": backup}
     # Stage first: saving the rollback copy may retire the oldest snapshot.
-    with tempfile.TemporaryDirectory(dir=BOOKS_DIR, prefix=".restore-") as work:
+    with tempfile.TemporaryDirectory(dir=out.parent, prefix=".restore-") as work:
         staged = Path(work) / out.name
         shutil.copyfile(src, staged)
         backup = snapshot_version(book, None, "before_restore")
@@ -4996,10 +5192,7 @@ def _cache_inventory() -> dict:
     不含任何缓存文件的书不出现在清单里；books 按 total 降序。"""
     rows = []
     grand = 0
-    for p in BOOKS_DIR.iterdir():
-        if not (p.is_file() and p.suffix.lower().lstrip(".") in SUPPORTED_EXT
-                and classify_bilingual_output(p.name) is None):
-            continue  # 与 list_books 相同的扩展名与成品过滤（含语言变体/排版版本）
+    for p in book_workspace.iter_source_books(BOOKS_DIR, SUPPORTED_EXT):
         bin_e = _cache_file_entry(bin_path_for(p))
         terms_e = _cache_file_entry(terms_path_for(p))
         temp_entry = _cache_file_entry(_temp_output(p))
@@ -5032,7 +5225,7 @@ async def cache_inventory() -> dict:
 async def clear_cache(name: Optional[str] = None, all: Optional[int] = None) -> dict:
     """清除缓存（bin/terms/temp；最终成品 _bilingual.* 永不删），返回最新同构清单。"""
     if all:
-        targets = [BOOKS_DIR / row["name"] for row in _cache_inventory()["books"]]
+        targets = [safe_book_path(row["name"]) for row in _cache_inventory()["books"]]
     elif name:
         targets = [safe_book_path(name)]
     else:

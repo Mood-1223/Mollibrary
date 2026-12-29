@@ -57,6 +57,18 @@ describe('translation task payload', () => {
     expect(buildTranslatePayload(form({ singleSentence: true })).single_sentence).toBe(true)
   })
 
+  it('sends Japanese ruby and AZW3 auto-export post-processing flags when enabled', () => {
+    const payload = buildTranslatePayload(form({
+      jaRuby: true, jaKana: true, jaLoans: false, jaShortPairs: true, autoExportAzw3: true,
+    }))
+    expect(payload).toMatchObject({
+      ja_ruby: true, ja_kana: true, ja_loans: false, ja_short_pairs: true, auto_export_azw3: true,
+    })
+    const plain = buildTranslatePayload(form())
+    expect(plain.ja_ruby).toBeUndefined()
+    expect(plain.auto_export_azw3).toBeUndefined()
+  })
+
   it('treats empty or complete chapter selection as all chapters and clamps segment size', () => {
     expect(buildOnlyFilelist([], 3)).toBe('')
     expect(buildOnlyFilelist(['a.xhtml', 'b.xhtml', 'c.xhtml'], 3)).toBe('')

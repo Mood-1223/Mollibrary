@@ -171,12 +171,17 @@ def compact_text(text: str) -> str:
     return _WHITESPACE_RE.sub("", text)
 
 
+_MOLLIBRARY_RUBY_CLASSES = frozenset({"mollibrary-kana", "mollibrary-loan"})
+
+
 def extract_source_chunks(root, *, translation_style: str = "") -> list[str]:
     """Extract normalized block-level original text chunks, excluding translations.
 
     Walks ``<body>`` (or ``root`` if no ``<body>`` exists), skips inserted
-    translation nodes (``.bilingual-translation`` or legacy ``translation_style``),
-    and groups inline text runs within block boundaries.
+    translation nodes (``.bilingual-translation`` or legacy ``translation_style``)
+    and Mollibrary-generated ruby annotations (``rt``/``rp``/``rtc`` inside
+    ``ruby.mollibrary-kana`` / ``ruby.mollibrary-loan``), and groups inline
+    text runs within block boundaries.
     """
     body = None
     for el in root.iter():
@@ -196,7 +201,7 @@ def extract_source_chunks(root, *, translation_style: str = "") -> list[str]:
         if joined:
             chunks.append(joined)
 
-    def _walk(node):
+    def _walk(node, in_mollibrary_ruby: bool = False):
         if not isinstance(node.tag, str):
             return
         if _is_translation_element(node, translation_style):
@@ -204,13 +209,19 @@ def extract_source_chunks(root, *, translation_style: str = "") -> list[str]:
         lname = _local_name(node.tag)
         if lname in ("script", "style"):
             return
+        if in_mollibrary_ruby and lname in ("rt", "rp", "rtc"):
+            return
+        next_in_ruby = in_mollibrary_ruby or (
+            lname == "ruby"
+            and bool(_MOLLIBRARY_RUBY_CLASSES.intersection((node.get("class") or "").split()))
+        )
         is_block = lname in _BLOCK_TAGS
         if is_block:
             _flush()
         if node.text:
             buf.append(node.text)
         for child in node:
-            _walk(child)
+            _walk(child, next_in_ruby)
             if child.tail:
                 buf.append(child.tail)
         if is_block:

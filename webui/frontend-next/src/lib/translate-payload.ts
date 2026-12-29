@@ -25,9 +25,14 @@ export interface TranslateFormState {
   resume: boolean | null
   /** 由 buildOnlyFilelist 从勾选章节生成；空串 = 全书翻译。 */
   onlyFilelist: string
+  jaRuby?: boolean
+  jaKana?: boolean
+  jaLoans?: boolean
+  jaShortPairs?: boolean
+  autoExportAzw3?: boolean
 }
 
-export const SEGMENT_PRESETS = [160, 320, 640] as const
+export const SEGMENT_PRESETS = [100, 160, 320, 640] as const
 export const SEGMENT_MAX = 5000
 
 /** 后端约束 max_segment_chars ∈ [0, 5000]，0 = 关闭。 */
@@ -52,7 +57,7 @@ export function buildOnlyFilelist(selected: readonly string[], total: number): s
  * - resume：null=自动 / true=强制续译 / false=从头开始。 */
 export function buildTranslatePayload(form: TranslateFormState): TaskStartPayload {
   const trialNum = Math.trunc(form.trialNum)
-  return {
+  const payload: TaskStartPayload = {
     book: form.book,
     model_source: form.modelSource,
     model_name: '',
@@ -78,4 +83,14 @@ export function buildTranslatePayload(form: TranslateFormState): TaskStartPayloa
     only_filelist: form.onlyFilelist,
     resume: form.resume,
   }
+  if (form.jaRuby) {
+    payload.ja_ruby = true
+    payload.ja_kana = form.jaKana ?? true
+    payload.ja_loans = form.jaLoans ?? true
+    payload.ja_short_pairs = form.jaShortPairs ?? false
+  }
+  if (form.autoExportAzw3) {
+    payload.auto_export_azw3 = true
+  }
+  return payload
 }

@@ -28,6 +28,13 @@ describe('bilingual output predicates', () => {
       canonical: false, locale: 'zh-hans', layout: true,
       name: 'book_bilingual_zh-hans_layout_a1b2c3d4e5f6.epub',
     }))).toBe(true)
+    expect(isConvertibleOutput(row({
+      canonical: false, study: 'ja-short', name: 'book_bilingual_ja-short.epub',
+    }))).toBe(true)
+    expect(isConvertibleOutput(row({
+      canonical: false, preview: true, study: 'ja-reading',
+      name: 'book_bilingual_preview_ja-reading.epub',
+    }))).toBe(true)
   })
 
   it('temp files and plain previews are never convertible', () => {

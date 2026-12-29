@@ -15,6 +15,7 @@ import {
   type AppConfig, type BookMeta, type BookRow, type CloudProfile, type LanguageRow,
   type LocalModelHealth, type OutputRow, type TaskStartPayload,
 } from '../api'
+import { isConvertibleOutput } from '../lib/bilingual-outputs'
 import { buildOnlyFilelist, buildTranslatePayload } from '../lib/translate-payload'
 import { errorMessage } from '../stores/library'
 import { useLocalModelStore } from '../stores/local-model'
@@ -22,7 +23,7 @@ import { useTaskStore } from '../stores/task'
 import { formatSize, formatTimestamp } from '../utils/format'
 
 type ResumeChoice = 'auto' | 'force' | 'fresh'
-type SegmentChoice = '160' | '320' | '640' | 'custom' | 'off' | 'sentence'
+type SegmentChoice = '100' | '160' | '320' | '640' | 'custom' | 'off' | 'sentence'
 type OrderChoice = 'original_first' | 'translation_first' | 'single'
 type ProfileChoice = 'standard' | 'inst_trans' | 'hymt_fast' | 'hymt_literary'
 
@@ -35,6 +36,9 @@ const books = ref<BookRow[]>([])
 const languages = ref<LanguageRow[]>([])
 const config = ref<AppConfig | null>(null)
 const localOpen = ref(false)
+const calibreAvailable = ref<boolean | null>(null)
+const exportingOutput = ref('')
+const exportNotice = ref<{ kind: 'ok' | 'fail'; text: string } | null>(null)
 const cloudProfiles = ref<CloudProfile[]>([])
 const selectedCloudProfileId = ref('')
 const switchingCloudProfile = ref(false)
@@ -79,6 +83,11 @@ const form = reactive({
   trial: false,
   test_num: 10,
   resume: 'auto' as ResumeChoice,
+  ja_ruby: false,
+  ja_kana: true,
+  ja_loans: true,
+  ja_short_pairs: true,
+  auto_export_azw3: false,
 })
 
 const selectedBook = computed(() => books.value.find((book) => book.name === form.book) ?? null)
@@ -91,6 +100,18 @@ const glossaryEnabled = computed({
 const bookOutputs = computed(() => outputs.value.filter((output) =>
   output.book === form.book && !output.temp))
 const isEpub = computed(() => selectedBook.value?.type.toLowerCase() === 'epub')
+const isJapaneseBook = computed(() => {
+  const b = selectedBook.value
+  if (!b) return false
+  return !!b.is_japanese
+    || /^(ja|jpn)(-|_|$)/i.test(b.language ?? '')
+    || /[\u3040-\u309f\u30a0-\u30ff]/.test(`${b.title ?? ''} ${b.name}`)
+    || /^(ja|jpn)(-|_|$)/i.test(form.source_language)
+})
+const jaRubyDisabled = computed(() =>
+  !isEpub.value || (form.order === 'single' && !/^(ja|jpn)(-|_|$)/i.test(form.language)))
+const jaRubyInvalid = computed(() =>
+  !jaRubyDisabled.value && form.ja_ruby && !form.ja_kana && !form.ja_loans)
 const running = computed(() => ['running', 'stopping'].includes(task.status?.state ?? ''))
 const taskPct = computed(() => {
   if (task.status?.state === 'completed') return 100
@@ -134,6 +155,7 @@ const localModelMismatch = computed(() =>
   && selectedLocalModelKey.value !== activeLocalModelKey.value)
 const startDisabled = computed(() =>
   loading.value || busy.value || running.value || !form.book || progressLoading.value
+  || jaRubyInvalid.value
   || (!form.trial && (!!progressError.value || !!resumeProblem.value))
   || (form.model_source === 'cloud' && switchingCloudProfile.value)
   || (form.model_source === 'local' && (localHealthLoading.value || localSetupRunning.value
@@ -154,7 +176,7 @@ function setSegmentChoice(choice: SegmentChoice): void {
   if (choice === 'sentence') return
   if (choice === 'off') form.max_segment_chars = 0
   else if (choice !== 'custom') form.max_segment_chars = Number(choice)
-  else if (form.max_segment_chars === 0 || [160, 320, 640].includes(form.max_segment_chars)) {
+  else if (form.max_segment_chars === 0 || [100, 160, 320, 640].includes(form.max_segment_chars)) {
     form.max_segment_chars = 480
   }
 }
@@ -169,7 +191,7 @@ function applyConfig(value: Partial<AppConfig>): void {
   }
   form.max_segment_chars = value.max_segment_chars ?? 320
   form.segment_choice = value.single_sentence ? 'sentence'
-    : [160, 320, 640].includes(form.max_segment_chars)
+    : [100, 160, 320, 640].includes(form.max_segment_chars)
       ? String(form.max_segment_chars) as SegmentChoice
       : form.max_segment_chars > 0 ? 'custom' : 'off'
   form.order = value.single_translate ? 'single'
@@ -199,7 +221,11 @@ async function loadData(): Promise<void> {
     api.config(),
     typeof api.info === 'function' ? api.info() : Promise.resolve(null),
   ])
-  if (infoResult.status === 'fulfilled' && infoResult.value) localOpen.value = Boolean(infoResult.value.local_open)
+  if (infoResult.status === 'fulfilled' && infoResult.value) {
+    localOpen.value = Boolean(infoResult.value.local_open)
+    const calibre = infoResult.value.calibre as { available?: unknown } | undefined
+    calibreAvailable.value = typeof calibre?.available === 'boolean' ? calibre.available : null
+  }
   if (bookResult.status === 'fulfilled') books.value = bookResult.value
   else pageError.value = errorMessage(bookResult.reason)
   if (languageResult.status === 'fulfilled') languages.value = languageResult.value
@@ -304,6 +330,11 @@ function applyProgress() {
   // Never change the selected provider or endpoint while switching books.
   applyConfig({ ...config.value, ...saved })
   if (saved.glossary !== undefined) glossaryEnabled.value = saved.glossary
+  if (saved.ja_ruby !== undefined) form.ja_ruby = !!saved.ja_ruby
+  if (saved.ja_kana !== undefined) form.ja_kana = !!saved.ja_kana
+  if (saved.ja_loans !== undefined) form.ja_loans = !!saved.ja_loans
+  if (saved.ja_short_pairs !== undefined) form.ja_short_pairs = !!saved.ja_short_pairs
+  if (saved.auto_export_azw3 !== undefined) form.auto_export_azw3 = !!saved.auto_export_azw3
   selectedChapters.value = saved.only_filelist?.split(',').filter(Boolean) ?? []
 }
 
@@ -377,11 +408,24 @@ watch(() => task.status?.state, (state, prev) => {
   }
 })
 watch(() => form.book, (name) => {
-  if (progress.value?.active) applyConfig(config.value ?? {})
+  applyConfig(config.value ?? {})
+  const jaEpub = isEpub.value && isJapaneseBook.value
+  if (jaEpub) {
+    if (!config.value?.single_sentence && (config.value?.max_segment_chars ?? 320) >= 320) {
+      setSegmentChoice('160')
+    }
+    form.ja_ruby = !jaRubyDisabled.value
+    form.ja_short_pairs = true
+    if (calibreAvailable.value === true) form.auto_export_azw3 = true
+  } else {
+    form.ja_ruby = false
+    form.auto_export_azw3 = false
+  }
+  exportNotice.value = null
   void loadMeta(name)
   void loadProgress()
   if (!isEpub.value && form.segment_choice === 'sentence') {
-    form.segment_choice = [160, 320, 640].includes(form.max_segment_chars)
+    form.segment_choice = [100, 160, 320, 640].includes(form.max_segment_chars)
       ? String(form.max_segment_chars) as SegmentChoice
       : form.max_segment_chars > 0 ? 'custom' : 'off'
   }
@@ -441,6 +485,11 @@ function buildPayload(): TaskStartPayload {
     trialNum: form.test_num,
     resume: form.resume === 'auto' ? null : form.resume === 'force',
     onlyFilelist: onlyFilelist.value,
+    jaRuby: isEpub.value && !jaRubyDisabled.value && form.ja_ruby,
+    jaKana: form.ja_kana,
+    jaLoans: form.ja_loans,
+    jaShortPairs: form.ja_short_pairs,
+    autoExportAzw3: isEpub.value && form.auto_export_azw3,
   })
   if (!form.trial && progress.value) {
     payload.progress_revision = progress.value.revision
@@ -507,6 +556,28 @@ async function revealOutputFolder(name: string): Promise<void> {
     await api.revealOutput(name)
   } catch (err) {
     pageError.value = errorMessage(err)
+  }
+}
+
+async function exportOutput(output: OutputRow, fmt: string): Promise<void> {
+  if (exportingOutput.value) return
+  exportingOutput.value = `${output.name}:${fmt}`
+  exportNotice.value = null
+  try {
+    const res = await api.exportOutput(output.name, fmt)
+    if (res.ok && res.name) {
+      exportNotice.value = { kind: 'ok', text: t('detail.exportOk', { name: res.name }) }
+      await loadOutputs()
+    } else {
+      exportNotice.value = {
+        kind: 'fail',
+        text: t('detail.exportFailed') + (res.error ? `: ${res.error}` : ''),
+      }
+    }
+  } catch (err) {
+    exportNotice.value = { kind: 'fail', text: `${t('detail.exportFailed')}: ${errorMessage(err)}` }
+  } finally {
+    exportingOutput.value = ''
   }
 }
 </script>
@@ -694,7 +765,7 @@ async function revealOutputFolder(name: string): Promise<void> {
             <div class="space-y-2">
               <label class="block text-sm font-medium text-ink">{{ t('studio.segmentation') }}</label>
               <div class="flex flex-wrap gap-2">
-                <Button v-for="choice in ['160','320','640','custom','off','sentence'] as SegmentChoice[]" :key="choice" type="button" size="sm" :variant="form.segment_choice === choice ? 'default' : 'outline'" :disabled="choice === 'sentence' && !isEpub" @click="setSegmentChoice(choice)">
+                <Button v-for="choice in ['100','160','320','640','custom','off','sentence'] as SegmentChoice[]" :key="choice" type="button" size="sm" :variant="form.segment_choice === choice ? 'default' : 'outline'" :disabled="choice === 'sentence' && !isEpub" @click="setSegmentChoice(choice)">
                   {{ choice === 'sentence' ? t('studio.segmentSentence') : choice === 'off' ? t('studio.segmentOff') : choice === 'custom' ? t('studio.segmentCustom') : `${choice}` }}
                 </Button>
               </div>
@@ -726,6 +797,52 @@ async function revealOutputFolder(name: string): Promise<void> {
               @saved="glossarySaved"
             />
             <label class="inline-flex items-center gap-2 text-sm text-ink"><input v-model="form.use_context" type="checkbox" class="accent-pine" />{{ t('studio.context') }}</label>
+
+            <details v-if="isEpub" :open="isJapaneseBook || form.ja_ruby || form.auto_export_azw3"
+              class="rounded-lg border px-3 py-2.5"
+              :class="isJapaneseBook ? 'border-pine/35 bg-accent-soft/45' : 'border-line'">
+              <summary class="cursor-pointer text-sm font-medium text-ink">
+                {{ t('studio.jaPostTitle') }}
+              </summary>
+              <div class="mt-2.5 space-y-2.5 text-sm">
+                <p class="text-xs leading-relaxed text-ink-soft">{{ t('studio.jaPostHint') }}</p>
+                <p class="rounded-md bg-panel/70 px-2.5 py-1.5 text-xs leading-relaxed text-ink-soft">{{ t('studio.jaSegmentRelation') }}</p>
+                <label class="flex items-start gap-2 font-medium text-ink">
+                  <input v-model="form.ja_ruby" type="checkbox" class="mt-0.5 size-4 accent-pine" :disabled="jaRubyDisabled" />
+                  <span>{{ t('studio.jaRubyEnable') }}</span>
+                </label>
+                <p v-if="jaRubyDisabled" class="pl-6 text-xs text-warn">{{ t('studio.jaRubySingleDisabled') }}</p>
+                <div v-else-if="form.ja_ruby" class="space-y-2 pl-6">
+                  <div class="flex flex-wrap gap-4 text-xs sm:text-sm">
+                    <label class="inline-flex items-center gap-1.5 font-medium text-pine">
+                      <input v-model="form.ja_kana" type="checkbox" class="size-4 accent-current" />{{ t('study.kana') }}
+                    </label>
+                    <label class="inline-flex items-center gap-1.5 font-medium text-indigo-700 dark:text-indigo-300">
+                      <input v-model="form.ja_loans" type="checkbox" class="size-4 accent-current" />{{ t('study.loans') }}
+                    </label>
+                  </div>
+                  <label class="flex items-center gap-2 text-xs text-ink sm:text-sm">
+                    <input v-model="form.ja_short_pairs" type="checkbox" class="size-4 accent-pine" />{{ t('study.shortPairs') }}
+                  </label>
+                  <p v-if="jaRubyInvalid" class="text-xs text-danger" role="alert">{{ t('studio.jaRubyNeedOne') }}</p>
+                </div>
+                <div class="border-t border-line/60 pt-2">
+                  <label class="flex items-start gap-2 font-medium text-ink">
+                    <input v-model="form.auto_export_azw3" type="checkbox" class="mt-0.5 size-4 accent-pine" />
+                    <span>
+                      {{ t('studio.autoExportAzw3') }}
+                      <span class="mt-0.5 block text-xs font-normal text-ink-soft">{{ t('studio.autoExportAzw3Hint') }}</span>
+                    </span>
+                  </label>
+                  <p v-if="form.auto_export_azw3 && form.trial && !form.ja_ruby" class="mt-1 pl-6 text-xs text-warn">
+                    {{ t('studio.autoExportAzw3PreviewHint') }}
+                  </p>
+                  <p v-else-if="calibreAvailable === false" class="mt-1 pl-6 text-xs text-warn">
+                    {{ t('studio.autoExportAzw3MissingCalibre') }}
+                  </p>
+                </div>
+              </div>
+            </details>
 
             <details class="rounded-md border border-line px-3 py-2">
               <summary class="cursor-pointer text-sm font-medium text-ink">{{ t('studio.advanced') }}</summary>
@@ -868,6 +985,14 @@ async function revealOutputFolder(name: string): Promise<void> {
         >{{ t('studio.bookDetail') }}</RouterLink>
       </CardHeader>
       <CardContent class="space-y-3">
+        <div
+          v-if="exportNotice"
+          class="rounded-md border px-3 py-2 text-xs"
+          :class="exportNotice.kind === 'ok' ? 'border-pine/40 bg-accent-soft text-pine' : 'border-danger/40 bg-danger/10 text-danger'"
+          role="status"
+        >
+          {{ exportNotice.text }}
+        </div>
         <p v-if="outputsError" class="text-sm text-danger" role="alert">{{ outputsError }}</p>
         <p v-else-if="!bookOutputs.length" class="text-sm text-ink-soft">{{ t('studio.outputsEmpty') }}</p>
         <div v-for="output in bookOutputs" :key="output.name" class="flex flex-wrap items-center gap-2 rounded-md border border-line bg-panel-soft/50 px-3 py-2">
@@ -878,6 +1003,7 @@ async function revealOutputFolder(name: string): Promise<void> {
           <div class="flex flex-wrap items-center gap-1.5">
             <Badge v-if="output.canonical">{{ t('studio.badgeCanonical') }}</Badge>
             <Badge v-if="output.preview" variant="outline">{{ t('studio.badgePreview') }}</Badge>
+            <Badge v-if="output.study" variant="secondary">{{ t(output.study === 'ja-short' ? 'studio.badgeStudyShort' : 'studio.badgeStudyReading') }}</Badge>
             <Badge v-if="output.layout" variant="secondary">{{ t('studio.badgeLayout') }}</Badge>
             <Badge v-if="output.locale" variant="outline">{{ t('studio.badgeLocale', { locale: output.locale }) }}</Badge>
             <a
@@ -905,6 +1031,19 @@ async function revealOutputFolder(name: string): Promise<void> {
               @click="void revealOutputFolder(output.name)"
             >
               <FolderOpen class="size-3.5" />{{ t('common.revealFolder') }}
+            </Button>
+            <Button
+              v-for="fmt in isConvertibleOutput(output) && output.format.toLowerCase() === 'epub' ? ['azw3', 'mobi', 'pdf', 'txt'] : []"
+              :key="fmt"
+              type="button"
+              :variant="fmt === 'azw3' ? 'outline' : 'ghost'"
+              size="xs"
+              :disabled="!!exportingOutput"
+              :title="t('detail.exportAs', { fmt: fmt.toUpperCase() })"
+              @click="void exportOutput(output, fmt)"
+            >
+              <LoaderCircle v-if="exportingOutput === `${output.name}:${fmt}`" class="size-3 animate-spin" />
+              <ExternalLink v-else class="size-3" />{{ fmt.toUpperCase() }}
             </Button>
             <RouterLink
               v-if="output.format.toLowerCase() === 'epub'"

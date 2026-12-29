@@ -52,11 +52,13 @@ const epubOutputs = computed(() => outputs.value.filter((output) =>
   output.format.toLowerCase() === 'epub' && output.name.toLowerCase().endsWith('.epub')))
 const outputLabel = (output: OutputRow): string => {
   const kind = output.layout ? t('layout.readerLayout')
-    : output.preview
-      ? t('layout.readerTrial')
-      : output.locale
-        ? t('layout.readerLocale', { locale: output.locale })
-        : output.canonical ? t('layout.readerFinal') : output.name
+    : output.study
+      ? t(output.study === 'ja-short' ? 'studio.badgeStudyShort' : 'studio.badgeStudyReading')
+      : output.preview
+        ? t('layout.readerTrial')
+        : output.locale
+          ? t('layout.readerLocale', { locale: output.locale })
+          : output.canonical ? t('layout.readerFinal') : output.name
   return `${output.book} · ${kind}`
 }
 

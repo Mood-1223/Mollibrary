@@ -36,6 +36,36 @@ _COMPOUNDS = {
 _SKIP = {"ruby", "rt", "rp", "script", "style", "pre", "code", "math", "svg", "textarea", "nav"}
 _BLOCKS = {"p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "br", "section", "tr"}
 
+# Extra CSS injected during Kindle/PDF conversion when an EPUB carries
+# Mollibrary ruby annotations, keeping furigana readable even when source CSS
+# sets tight line-heights (e.g. Calibre-converted Japanese novels).
+RUBY_EXPORT_CSS = """\
+ruby { ruby-position: over; }
+rt { font-size: 0.55em; line-height: 1; }
+ruby.mollibrary-kana rt { color: #334155; }
+ruby.mollibrary-loan rt { color: #4338ca; }
+.bilingual-source, .bilingual-source > p { line-height: 1.9 !important; }
+"""
+
+
+def study_suffix(short_pairs: bool) -> str:
+    return "ja-short" if short_pairs else "ja-reading"
+
+
+def has_mollibrary_ruby(path: Path) -> bool:
+    """Return True when an EPUB contains Mollibrary-generated ruby markup."""
+    if path.suffix.lower() != ".epub" or not path.is_file():
+        return False
+    try:
+        with ZipFile(path) as book:
+            for name in _spine(book):
+                data = book.read(name)
+                if b"mollibrary-kana" in data or b"mollibrary-loan" in data:
+                    return True
+    except Exception:
+        return False
+    return False
+
 
 def _tagger():
     directory = os.environ.get("MOLLIBRARY_UNIDIC_DIR", "").strip()

@@ -45,6 +45,8 @@ import { formatSize, formatTimestamp } from '../utils/format'
 const { t } = useI18n()
 const lib = useLibraryStore()
 const localOpen = ref(false)
+const looseBooks = ref(0)
+const organizing = ref(false)
 const outdated = ref(false)
 const uploadedPdf = ref<{ docId: string; name: string } | null>(null)
 
@@ -55,7 +57,10 @@ const trashLoading = ref(false)
 const restoring = ref(false)
 const undo = ref('')
 const notice = ref('')
-const japanese = (book: BookRow) => /^(ja|jpn)(-|_|$)/i.test(book.language ?? '')
+const japanese = (book: BookRow) =>
+  !!book.is_japanese
+  || /^(ja|jpn)(-|_|$)/i.test(book.language ?? '')
+  || /[\u3040-\u309f\u30a0-\u30ff]/.test(`${book.title ?? ''} ${book.name}`)
 const shelves = computed(() => [
   { id: 'all', icon: BookOpen, count: lib.books.length },
   { id: 'ja', icon: Languages, count: lib.books.filter(japanese).length },
@@ -105,9 +110,43 @@ async function restore(id: string) {
   }
 }
 
+async function refreshInfo() {
+  try {
+    const res = await api.info()
+    localOpen.value = Boolean(res.local_open)
+    outdated.value = !res.library_tools
+    looseBooks.value = res.loose_books ?? 0
+  } catch {
+    // Ignore info fetch failure
+  }
+}
+
+async function organizeLibrary() {
+  if (organizing.value) return
+  organizing.value = true
+  trashError.value = ''
+  notice.value = ''
+  undo.value = ''
+  try {
+    const res = await api.organizeBooks()
+    looseBooks.value = res.loose_remaining ?? 0
+    if (res.moved_books > 0) {
+      notice.value = t('shelf.organized', { books: res.moved_books, files: res.moved_files })
+      if (res.skipped?.length) notice.value += ' ' + t('shelf.organizeSkipped', { n: res.skipped.length })
+    } else {
+      notice.value = t('shelf.organizedNone')
+    }
+    await lib.loadBooks(true)
+  } catch (err) {
+    trashError.value = errorMessage(err)
+  } finally {
+    organizing.value = false
+  }
+}
+
 void refresh()
 onMounted(() => {
-  void api.info().then((res) => { localOpen.value = Boolean(res.local_open); outdated.value = !res.library_tools }).catch(() => undefined)
+  void refreshInfo()
 })
 
 async function openBooksDir(): Promise<void> {
@@ -331,9 +370,14 @@ async function confirmDelete(): Promise<void> {
           <span class="rounded-full px-2 text-xs tabular-nums" :class="active === s.id ? 'bg-accent-soft' : 'bg-panel-soft'">{{ s.count }}</span>
         </button>
       </div>
-      <Button variant="ghost" size="sm" class="mb-1 text-ink-soft" :disabled="lib.loading || trashLoading || restoring" @click="refresh(true)">
-        <RefreshCw :class="{ 'animate-spin': lib.loading || trashLoading }" />{{ t('shelf.reindex') }}
-      </Button>
+      <div class="mb-1 flex items-center gap-1">
+        <Button v-if="looseBooks > 0" variant="outline" size="sm" :disabled="organizing || lib.loading || trashLoading || restoring" @click="void organizeLibrary()">
+          <Loader2 v-if="organizing" class="animate-spin" /><FolderOpen v-else />{{ t(organizing ? 'shelf.organizing' : 'shelf.organize') }}
+        </Button>
+        <Button variant="ghost" size="sm" class="text-ink-soft" :disabled="lib.loading || trashLoading || restoring" @click="refresh(true)">
+          <RefreshCw :class="{ 'animate-spin': lib.loading || trashLoading }" />{{ t('shelf.reindex') }}
+        </Button>
+      </div>
     </div>
     <div v-if="notice" role="status" class="flex flex-wrap items-center gap-2 rounded-lg bg-accent-soft px-4 py-2 text-sm text-pine">
       <span class="min-w-0 flex-1 break-all">{{ notice }}</span>

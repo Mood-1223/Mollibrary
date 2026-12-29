@@ -1200,6 +1200,8 @@ class EPUBBookLoader(BaseBookLoader):
             for pt in list(p.find_all(True)):
                 if _is_noteref_tag(pt):
                     pt.extract()
+        for annotation in p.find_all(["rt", "rp"]):
+            annotation.extract()
         return p
 
     def _process_paragraph(self, p, new_p, index, p_to_save_len, item_file=None):

@@ -137,8 +137,10 @@ def test_upload_then_list_shows_synthetic_book(books_api, tmp_path):
     books, client = books_api
     payload, row = upload_fixture_epub(client, books)
 
-    assert (books / "phase2_fixture.epub").read_bytes() == payload
+    stored = books / "phase2_fixture" / "phase2_fixture.epub"
+    assert stored.read_bytes() == payload
     assert row["name"] == "phase2_fixture.epub"
+    assert row["folder"] == "phase2_fixture"
     assert row["type"] == "epub"
     assert row["size"] == len(payload)
     assert row["has_bilingual"] is False and row["has_temp"] is False and row["has_preview"] is False
@@ -163,13 +165,13 @@ def test_duplicate_upload_returns_409_preserves_bytes_and_leaves_no_temp(books_a
     )
 
     assert response.status_code == 409
-    assert (books / "phase2_fixture.epub").read_bytes() == original_payload
+    assert (books / "phase2_fixture" / "phase2_fixture.epub").read_bytes() == original_payload
     assert sorted(p.name for p in books.iterdir()) == before
 
 
 def test_concurrent_duplicate_upload_does_not_replace_winner(books_api, tmp_path, monkeypatch):
     books, client = books_api
-    destination = books / "race.epub"
+    destination = books / "race" / "race.epub"
     winner = b"file created by the concurrent request"
 
     def concurrent_link(source, target):
@@ -186,7 +188,7 @@ def test_concurrent_duplicate_upload_does_not_replace_winner(books_api, tmp_path
 
     assert response.status_code == 409
     assert destination.read_bytes() == winner
-    assert sorted(p.name for p in books.iterdir()) == ["race.epub"]
+    assert sorted(p.name for p in destination.parent.iterdir()) == ["race.epub"]
 
 
 def test_toc_reports_metadata_toc_tree_and_chapter_paragraphs(books_api):
@@ -231,7 +233,7 @@ def test_cover_serves_png_bytes_and_caches_inside_tmp(books_api, tmp_path):
 def test_cover_cache_invalidates_same_size_book_changed_within_one_second(books_api, tmp_path):
     books, client = books_api
     upload_fixture_epub(client, books)
-    source = books / "phase2_fixture.epub"
+    source = books / "phase2_fixture" / "phase2_fixture.epub"
     first = client.get("/api/books/cover", params={"name": source.name})
     assert first.content == _png_bytes()
 
@@ -296,27 +298,28 @@ def test_download_rejects_symlink_escape_outside_books(books_api, tmp_path):
 def test_same_stem_books_keep_independent_state(books_api):
     books, client = books_api
     upload_fixture_epub(client, books, name="A.epub")
+    folder = books / "A"
     for ext in ("txt", "srt"):
         assert client.post("/api/books/upload", files={"file": (f"A.{ext}", b"text")}).is_success
     for ext in ("epub", "txt", "srt"):
         name = f"A.{ext}"
         assert client.put("/api/books/terms", json={
             "name": name, "terms": [{"src": "Test", "dst": ext}]}).is_success
-        server.bin_path_for(books / name).write_bytes(ext.encode())
-        (books / f"A_bilingual_temp.{ext}").write_bytes(ext.encode())
-        (books / f"A_bilingual.{ext}").write_bytes(ext.encode())
+        server.bin_path_for(folder / name).write_bytes(ext.encode())
+        (folder / f"A_bilingual_temp.{ext}").write_bytes(ext.encode())
+        (folder / f"A_bilingual.{ext}").write_bytes(ext.encode())
     for ext in ("epub", "txt", "srt"):
         assert client.get("/api/books/terms", params={"name": f"A.{ext}"}).json()[
             "terms"][0]["dst"] == ext
     cleared = client.delete("/api/cache?name=A.srt")
     assert {row["name"] for row in cleared.json()["books"]} == {"A.epub", "A.txt"}
-    assert not (books / "A_bilingual_temp.srt").exists()
+    assert not (folder / "A_bilingual_temp.srt").exists()
     assert client.delete("/api/books?name=A.txt").is_success
-    assert (books / "A_bilingual_temp.epub").read_bytes() == b"epub"
-    assert server.bin_path_for(books / "A.epub").read_bytes() == b"epub"
+    assert (folder / "A_bilingual_temp.epub").read_bytes() == b"epub"
+    assert server.bin_path_for(folder / "A.epub").read_bytes() == b"epub"
     assert client.get("/api/books/terms?name=A.epub").json()["terms"][0]["dst"] == "epub"
-    assert not (books / "A_bilingual.txt").exists()
-    assert (books / "A_bilingual.epub").exists() and (books / "A_bilingual.srt").exists()
+    assert not (folder / "A_bilingual.txt").exists()
+    assert (folder / "A_bilingual.epub").exists() and (folder / "A_bilingual.srt").exists()
 
 
 def test_second_import_preserves_existing_legacy_owner(books_api):
@@ -359,7 +362,7 @@ def test_bilingual_upload_reports_layout_destination(books_api):
     _, row = upload_fixture_epub(client, books, name="Alice_bilingual.epub")
     assert row["layout_output"] is True
     assert client.get("/api/books").json() == []
-    assert (books / "Alice_bilingual.epub").is_file()
+    assert (books / "Alice" / "Alice_bilingual.epub").is_file()
 
 
 @pytest.mark.parametrize("query,name", [

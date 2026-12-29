@@ -6,14 +6,14 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import TranslationStudioView from '../src/views/TranslationStudioView.vue'
 import { i18n } from '../src/i18n'
 import { useTaskStore } from '../src/stores/task'
-import type { OutputRow } from '../src/api'
+import type { BookRow, OutputRow } from '../src/api'
 
 const { mockApi, outputRows } = vi.hoisted(() => {
   const outputRows: unknown[] = []
   return {
     outputRows,
     mockApi: {
-      listBooks: vi.fn(async () => [
+      listBooks: vi.fn(async (): Promise<BookRow[]> => [
         {
           name: 'book-a.epub', type: 'epub', size: 2000, mtime: 1, has_bilingual: true,
           has_temp: false, has_preview: false, bin_done: null, bin_corrupted: false,
@@ -75,6 +75,9 @@ const { mockApi, outputRows } = vi.hoisted(() => {
         ],
       })),
       outputs: vi.fn(async () => [...outputRows]),
+      exportOutput: vi.fn(async (name: string, format: string) => ({
+        ok: true, name: name.replace(/\.epub$/i, `.${format}`), format, size: 2048,
+      })),
       startTask: vi.fn(async () => { throw new Error('unused in test') }),
       stopTask: vi.fn(async () => { throw new Error('unused in test') }),
       taskStatus: vi.fn(async () => { throw new Error('unused in test') }),
@@ -187,6 +190,42 @@ describe('TranslationStudioView output presentation', () => {
       '/layout?source=book-a_bilingual_zh-hans.epub',
       '/layout?source=book-a_bilingual_zh-hans_layout_a1b2c3d4e5f6.epub',
     ])
+  })
+
+  it('shows Japanese study badges and triggers one-click AZW3 export from Translation Studio', async () => {
+    outputRows.push(
+      makeRow({
+        name: 'book-a_bilingual_ja-short.epub', canonical: false, study: 'ja-short',
+      }),
+    )
+    const wrapper = await makeWrapper()
+
+    expect(wrapper.text()).toContain('JA Short Ruby')
+    const azw3Button = wrapper.findAll('button').find((b) => b.text().trim() === 'AZW3')
+    expect(azw3Button).toBeTruthy()
+    await azw3Button!.trigger('click')
+    await flushPromises()
+    expect(mockApi.exportOutput).toHaveBeenCalledWith('book-a_bilingual_ja-short.epub', 'azw3')
+    expect(wrapper.text()).toContain('book-a_bilingual_ja-short.azw3')
+  })
+
+  it('defaults Japanese EPUBs to 160-char segmentation with ruby short pairs enabled', async () => {
+    mockApi.listBooks.mockResolvedValueOnce([
+      {
+        name: 'norwegian.epub', title: 'ノルウェーの森', language: 'en', is_japanese: true,
+        type: 'epub', size: 2000, mtime: 1, has_bilingual: false, has_temp: false,
+        has_preview: false, bin_done: null, bin_corrupted: false, bin_error: null, terms_count: 0,
+      },
+    ])
+    const wrapper = await makeWrapper()
+    const seg100 = wrapper.findAll('button').find((b) => b.text().trim() === '100')
+    expect(seg100).toBeTruthy()
+    const checkboxes = wrapper.findAll('input[type="checkbox"]')
+    const checkedLabels = checkboxes
+      .filter((input) => (input.element as HTMLInputElement).checked)
+      .map((input) => input.element.closest('label')?.textContent ?? '')
+    expect(checkedLabels.some((text) => text.includes('Japanese ruby'))).toBe(true)
+    expect(checkedLabels.some((text) => text.includes('Short pairs'))).toBe(true)
   })
 
   it('shows the empty state when no outputs exist yet', async () => {

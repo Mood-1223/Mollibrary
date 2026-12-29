@@ -21,6 +21,8 @@ from typing import Optional, Union
 
 # 排版版本尾缀：任何成品都可以带一个不可变排版快照尾缀
 LAYOUT_TAIL = re.compile(r"_layout_[0-9a-f]{12}$")
+# 日语助读派生尾缀（离线注音 / 短段对照注音），位于 _bilingual[_preview|_locale] 之后、_layout 之前
+STUDY_TAIL = re.compile(r"_(ja-reading|ja-short)$")
 # 语言变体尾缀：_bilingual 之后的语言标签（语言子标签与任意数量的后续子标签，
 # 子标签间允许 - 或 _，与文件名习惯一致）。temp/preview 优先精确匹配，
 # 不会落到此分支。
@@ -45,18 +47,33 @@ def classify_bilingual_stem(stem: str) -> Optional[dict[str, object]]:
     edition: 'canonical' | 'temp' | 'preview'
     locale:  小写语言标签（如 'zh-hans'）或 None
     layout:  是否带 _layout_<12hex> 尾缀
+    study:   可选，日语助读派生类型（'ja-reading' | 'ja-short'），无此尾缀时省略
     src_stem: 归属源书的 stem（去完成品尾缀）"""
     layout = bool(LAYOUT_TAIL.search(stem))
     edition_stem = strip_layout_tails(stem) if layout else stem
+    study_match = STUDY_TAIL.search(edition_stem)
+    study = study_match.group(1) if study_match else None
+    if study_match is not None:
+        edition_stem = edition_stem[:study_match.start()]
     for edition, tail in _EDITION_TAILS:
         if edition_stem.endswith(tail):
-            return {"edition": edition, "locale": None, "layout": layout,
-                    "src_stem": edition_stem[:-len(tail)]}
+            result: dict[str, object] = {
+                "edition": edition, "locale": None, "layout": layout,
+                "src_stem": edition_stem[:-len(tail)],
+            }
+            if study is not None:
+                result["study"] = study
+            return result
     match = LOCALE_TAIL.search(edition_stem)
     if match is None:
         return None
-    return {"edition": "canonical", "locale": match.group(1).lower(),
-            "layout": layout, "src_stem": edition_stem[:match.start()]}
+    result = {
+        "edition": "canonical", "locale": match.group(1).lower(),
+        "layout": layout, "src_stem": edition_stem[:match.start()],
+    }
+    if study is not None:
+        result["study"] = study
+    return result
 
 
 def classify_bilingual_output(name: Union[str, Path]) -> Optional[dict[str, object]]:

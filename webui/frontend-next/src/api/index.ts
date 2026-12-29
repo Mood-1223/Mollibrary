@@ -9,6 +9,7 @@ import type {
   BookRow,
   TrashRow,
   JapanesePage,
+  JapaneseSaveResult,
   CloudProfilePayload,
   CloudProfilesResponse,
   ConfigUpdatePayload,
@@ -66,6 +67,7 @@ export const api = {
   languages: () => get<LanguageRow[]>('/api/languages'),
 
   listBooks: (reindex = false) => get<BookRow[]>('/api/books', reindex ? { reindex } : undefined),
+  organizeBooks: () => post<{ ok: boolean; moved_books: number; moved_files: number; skipped: string[]; folders: string[]; loose_remaining: number }>('/api/books/organize'),
   trash: () => get<TrashRow[]>('/api/books/trash'),
   restoreBook: (id: string) => post<{ ok: boolean; name: string }>(`/api/books/trash/${encodeURIComponent(id)}/restore`),
   purgeBook: (id: string) => del<{ ok: boolean }>(`/api/books/trash/${encodeURIComponent(id)}`),
@@ -73,6 +75,15 @@ export const api = {
     review || shortPairs || Object.keys(decisions).length
       ? post<JapanesePage>('/api/books/japanese', { name, edition, chapter, decisions, review, short_pairs: shortPairs })
       : get<JapanesePage>('/api/books/japanese', { name, edition, chapter }),
+  saveJapaneseStudy: (payload: {
+    name: string
+    edition: string
+    kana: boolean
+    loans: boolean
+    short_pairs: boolean
+    decisions: Record<string, number>
+    format: 'epub' | 'azw3'
+  }) => post<JapaneseSaveResult>('/api/books/japanese', { ...payload, save: true }),
   progress: (name: string) => get<ResumeState>('/api/books/progress', { name }),
   saveVersion: (book: string, label: string, progress = false) =>
     post<VersionRow>('/api/versions', { book, label, progress }),

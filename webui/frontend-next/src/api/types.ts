@@ -11,6 +11,7 @@ export interface ServerInfo {
   progress_versions?: boolean
   version: string
   books_dir: string
+  loose_books?: number
   runs_dir: string
   python: string
   time: string
@@ -98,6 +99,8 @@ export interface BookRow {
   title?: string
   author?: string
   language?: string
+  is_japanese?: boolean
+  folder?: string
   revision?: string
   name: string
   type: string
@@ -139,11 +142,14 @@ export interface BookMeta {
 
 export interface OutputRow {
   name: string
+  folder?: string
   size: number
   mtime: number
   temp: boolean
   preview: boolean
   layout: boolean
+  /** Japanese study edition tag: 'ja-reading' | 'ja-short'; null otherwise. */
+  study?: 'ja-reading' | 'ja-short' | null
   /** Locale tag for _bilingual_<locale> variants, e.g. 'zh-hans'; null otherwise. */
   locale: string | null
   book: string
@@ -439,6 +445,11 @@ export interface TaskStartPayload {
   context_paragraph_limit?: number
   accumulated_num?: number
   resume: boolean | null
+  ja_ruby?: boolean
+  ja_kana?: boolean
+  ja_loans?: boolean
+  ja_short_pairs?: boolean
+  auto_export_azw3?: boolean
 }
 
 export interface TaskLogsResult {
@@ -530,6 +541,18 @@ export interface EpubcheckReport {
   version: string | null
   source: string | null
   reason: string | null
+}
+
+export interface JapaneseSaveResult {
+  ok: boolean
+  name?: string
+  epub_name?: string
+  format?: 'epub' | 'azw3'
+  size?: number
+  duration_ms?: number
+  error?: string
+  cause?: string
+  log_hint?: string
 }
 
 export interface ExportResult {
