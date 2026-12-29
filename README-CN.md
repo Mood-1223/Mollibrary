@@ -5,159 +5,172 @@
 [![MIT 许可证](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10–3.12](https://img.shields.io/badge/Python-3.10--3.12-blue.svg)](https://www.python.org/)
 
-Mollibrary 是一款图书翻译与双语电子书制作工具。你可以在网页上管理书库、使用本地模型或云端 API 翻译、处理扫描 PDF，以及为电子阅读器排版和导出 EPUB。项目基于 [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker)，并保留命令行用法。
+本地优先的图书翻译与双语电子书工作台：支持书库管理、本地/云端模型翻译、日语假名注音与外来词溯源、双语书自动对齐合并、扫描 PDF 识别与视觉端到端直译，以及面向阅读器的排版导出。
 
-[安装与启动](#安装与启动) · [翻译图书](#翻译图书) · [处理-pdf](#处理-pdf) · [模型配置](#模型配置) · [命令行](#命令行)
+基于 [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker) 构建，并完整保留其命令行工作流。
 
-## 安装与启动
+[快速开始](#快速开始) · [核心功能](#核心功能) · [日语助读](#日语助读) · [双语合并](#双语合并) · [处理-pdf](#处理-pdf) · [模型配置](#模型配置) · [命令行](#命令行)
 
-Windows、Linux 和 macOS 请使用 **Python 3.10、3.11 或 3.12**。如果 Linux 发行版单独提供 `venv` 软件包，请安装与你的 Python 版本对应的软件包。首次配置需要联网下载依赖和选中的模型。仓库附带已构建的前端资源，启动 WebUI 无需安装 Node.js。
+---
 
-已有项目目录时，直接在项目根目录运行后面的启动命令。首次获取项目可先克隆仓库。
+## 核心功能
+
+- **一书一目录的书库工作区**：按书名/作者/文件名/语言搜索，每页 20 本，支持封面缓存、历史版本、进度快照与可还原回收站。每本书拥有独立子目录，集中存放原书、双语成品、日语助读版、排版快照、Kindle 导出及隐藏缓存（向下兼容旧版平铺书库）。
+- **翻译工作台**：支持 EPUB、TXT、SRT 及无 DRM 的 MOBI/AZW3（通过 Calibre 转换），可选本地 GGUF 模型或 OpenAI/Anthropic 兼容云端 API；支持章节选择、快速试译、长段落切分、排版顺序、本地术语表生成、断点续译、备份重译与跨午夜定时队列。
+- **日语助读与一键注音翻译**：基于 Fugashi + UniDic-lite 的离线平假名注音与外来词原词标注，支持全书自定义读音、本地 AI 有限校对、双语对话块重排与短段对照导出（`*_ja-short.epub`）；也可在翻译工作台一键开启注音并自动导出 AZW3。
+- **排版工作台与阅读器**：内置 EPUB 阅读器与排版预览，调整字体（可选嵌入 Noto CJK）、页边距与阅读顺序，零重译导出新副本；内置结构校验并可选接 EPUBCheck，配合 Calibre 导出 AZW3/MOBI。
+- **双语书自动合并**：使用本地 E5/LaBSE 向量模型匹配英文原版与中文出版译本，优先复用可信译文，缺口可由模型补译，输出 EPUB 及逐段来源质量报告。
+- **PDF 文档处理**：支持提取文字层或本地 RapidOCR 扫描识别 + 逐页校正，也支持使用 Index-Translate 2B/9B（视觉投影）对扫描页进行本地端到端直译。
+- **Tailscale 远程访问**：可按需额外监听服务器的 Tailscale IPv4 地址，方便在私有网络内跨设备使用。
+
+---
+
+## 快速开始
+
+Windows、Linux 与 macOS 请使用 **Python 3.10、3.11 或 3.12**（部分 Linux 发行版需单独安装对应版本的 `venv` 包）。仓库已自带构建好的前端静态资源，**运行 WebUI 无需 Node.js**。
 
 ```bash
 git clone https://github.com/Mood-1223/Mollibrary.git
 cd Mollibrary
 ```
 
-**Windows（PowerShell）**
+**Windows（PowerShell）**（也可直接双击 `webui\start_webui.bat`）：
 
 ```powershell
 .\webui\start_webui.bat
 ```
 
-也可以在文件资源管理器里双击 `webui\start_webui.bat`。
-
-**Linux 和 macOS**
+**Linux / macOS**：
 
 ```bash
 bash webui/start_webui.sh
 ```
 
-服务就绪后打开 [WebUI](http://127.0.0.1:8723/)。根地址默认进入 UI 2.0 的 [`/next/`](http://127.0.0.1:8723/next/)，旧版界面位于 [`/legacy/`](http://127.0.0.1:8723/legacy/)。
+服务就绪后访问 **http://127.0.0.1:8723/**。根路径默认进入 [`/next/`](http://127.0.0.1:8723/next/) 新版界面，旧版界面保留在 [`/legacy/`](http://127.0.0.1:8723/legacy/)。
 
-### 首次启动
+### 首次启动向导
 
-启动器会创建项目内的 `.venv` 并安装基础依赖。首次交互启动时，终端向导分四步配置：
+启动器会自动创建项目内 `.venv` 并安装基础依赖，随后按四步引导选择可选组件：
 
 | 步骤 | 选择方式 |
 | --- | --- |
-| 1. PDF 组件 | `1` 安装 PyMuPDF，用于提取 PDF 文字层。 `2` 在此基础上安装 RapidOCR 和 ONNX Runtime，用于识别扫描件。 `s` 跳过 PDF 组件。 |
-| 2. 普通本地翻译模型 | 输入编号多选，例如 `1,3`。按回车跳过。 |
-| 3. 本地视觉直译模型 | 可选择 Index-Translate 2B、9B 或两者，向导会下载对应的视觉投影文件。如果第一步跳过了 PDF 组件，这一步会补装 PDF 基础组件。 |
-| 4. 启动时加载模型 | 可从已选或已缓存的模型中启动一款，设备可选 `auto`、`cpu` 或 `gpu:N`。按回车或输入 `s` 只准备文件，暂不加载模型。 |
+| 1. PDF 组件 | `1` 安装 PyMuPDF（文字层提取）· `2` 追加 RapidOCR + ONNX Runtime（扫描件 OCR）· `s` 跳过 |
+| 2. 本地文本模型 | 输入编号多选（如 `1,3`），回车跳过 |
+| 3. 本地视觉模型 | Index-Translate 2B、9B 或两者（自动配套视觉投影与基础 PDF 组件） |
+| 4. 启动时加载模型 | 以 `auto`、`cpu` 或 `gpu:N` 启动一款模型，回车或 `s` 暂不加载 |
 
-确认前可查看下载预估。启动器会校验并复用已下载的文件，下次交互启动时可以继续安装尚未完成的组件。如果只用云端接口翻译图书，可以跳过可选组件，在 WebUI 启动后到「模型中心」配置服务商。
+所有下载会校验并缓存复用。仅使用云端 API 时，可直接跳过全部可选组件，启动后在「模型中心」配置服务商。
 
-| 启动参数 | 用途 |
+### 常用启动参数与环境变量
+
+| 参数 / 变量 | 说明 |
 | --- | --- |
-| `--setup` | 在交互式终端里重新打开完整安装向导。 |
-| `--check` | 诊断当前环境，无需安装组件。 |
-| `--extras pdf` / `--extras ocr` | 安装 PDF 基础组件或补装 OCR。 |
-| `--reinstall` | 重新安装基础依赖。 |
+| `--setup` | 在交互式终端重新打开完整安装向导 |
+| `--check` | 仅诊断当前环境，不执行安装 |
+| `--extras pdf` / `--extras ocr` | 安装 PDF 基础组件或补装 OCR |
+| `--reinstall` | 重新安装基础依赖 |
+| `BBM_WEBUI_PORT` | 自定义 WebUI 端口（默认 `8723`） |
+| `BBM_LLM_PORT` | 自定义托管本地模型端口（默认 `8724`） |
+| `BBM_LLM_CACHE` | 自定义模型缓存目录（默认 `webui/.llm-cache/`） |
+| `BBM_PYTHON` | 指定 Python 可执行文件路径 |
+| `BBM_PIP_INDEX` | 指定 pip 镜像 simple index 地址 |
 
-例如，Linux 和 macOS 使用 `bash webui/start_webui.sh --setup`，Windows PowerShell 使用 `.\webui\start_webui.bat --setup`。
+仓库同时提供用于基础部署的 [WebUI Dockerfile](Dockerfile.webui)。
 
-如果 `8723` 端口被占用，可在启动前通过 `BBM_WEBUI_PORT` 指定其他端口。用 `BBM_PYTHON` 可以指定 Python 可执行文件。依赖下载超时时，可将 `BBM_PIP_INDEX` 指向 pip 镜像的 simple index 地址。仓库还提供用于基础安装的 [WebUI Dockerfile](Dockerfile.webui)。
+---
 
-## 翻译图书
+## 使用指南
 
-1. 在「模型中心」启动本地翻译模型，或保存并测试一项 OpenAI 兼容的云端配置。云端配置需要填写 API 地址、模型名和 API Key。
-2. 在「我的书库」上传 EPUB、TXT、SRT、MOBI 或 AZW3。无 DRM 的 MOBI 和 AZW3 由 WebUI 服务器上的 Calibre 转为 EPUB。EPUB 支持按章节选择翻译范围。
-3. 在「翻译工作台」选择源语言、目标语言和模型，并按需选择可用的章节。可以先用少量段落试译。试译与正式译本分别保存。
-4. 立即开始翻译，或前往「队列与定时」安排多本书。定时任务按服务器时间运行，支持跨午夜，窗口结束后会暂停，并在下一个窗口从断点继续。定时运行时请保持 WebUI 和所选模型服务可用。
-5. 在书库阅读或下载成品。双语 EPUB 可以送到「排版工作台」，调整字体、页边距和阅读顺序，预览后导出新版本。排版会复用已有译文。
+### 1. 翻译图书
 
-翻译支持术语表、长段落切分，以及原文在前、译文在前或仅保留译文。概览页显示正在运行的任务，翻译工作台可查看进度、日志和运行历史。
+1. 在「模型中心」启动本地模型，或保存并测试云端配置（API 地址、模型名、API Key）。
+2. 在「我的书库」上传 EPUB、TXT、SRT、MOBI 或 AZW3。无 DRM 的 MOBI/AZW3 会由服务器上的 Calibre 自动转为 EPUB；EPUB 支持按章节选择。
+3. 在「翻译工作台」设置源/目标语言、模型、分段长度、输出顺序（原文在前 / 译文在前 / 仅译文）与章节范围。建议先跑一次**快速试译**，试译结果与正式译本独立保存。
+4. 立即开始或加入「队列与定时」。定时任务按服务器时间运行，支持跨午夜窗口，结束时安全暂停并在下一窗口断点续译。
+5. 在内置阅读器或「排版工作台」查看与导出成品。
 
-**导入已有译本。** 上传 `A_bilingual.epub` 时，书库会显示“打开排版工作台”。按文件名识别的双语成品不会加入待翻译的源书列表。若要作为普通源书使用，请先移除文件名里的 `_bilingual` 后缀。
+**实用说明：**
+- 上传 `A_bilingual.epub` 会引导至「排版工作台」，不会误入待翻译源书列表；若需作为源书重译，请先去掉 `_bilingual` 后缀。
+- **一书一目录与同名隔离**：每本书的源文件、双语版、日语助读版、排版快照、Kindle 导出与隐藏缓存集中存放在 `test_books/` 下的对应子目录中。同名不同格式（如 `A.epub` 与 `A.txt`）使用独立进度和术语文件（`.A.epub.progress.bin`、`.A.epub.glossary.json`）；旧书库中无法判断归属的共用旧缓存会安全移至 `.legacy-recovery-*` 供人工核对。
+- **一键日语注音与自动导出 AZW3**：在翻译工作台可直接勾选翻译后生成日语助读版（平假名、外来词原词、短段对照模式），不会污染标准双语 EPUB；安装 Calibre 后还可顺带自动导出 AZW3。
 
-**同名书籍和断点。** 局部清理缓存和删除书籍只影响选中的格式。比如 `A.epub` 和 `A.txt` 分别保存翻译进度和术语。新文件按完整书名命名，例如 `.A.epub.progress.bin` 和 `.A.epub.glossary.json`。只有一个对应源文件时，程序继续使用旧的 `.A.temp.bin` 和 `.A.terms.json`。通过 WebUI 加入第二种格式前，已有缓存会转到原书的新文件名。
+### 2. 本地术语表
 
-旧书库里已经有同名多种格式时，程序不会猜测共用缓存的归属。删除其中一本或继续导入同名书时，无法归属的旧文件会移到书库下的隐藏目录 `.legacy-recovery-*`，供人工核对。重新导出失败时会保留上次成功的文件。
+在「翻译工作台」选好本地模型、目标语言与章节后，点击「本地生成」。程序会在选定范围的前 1500 段内抽取最多 1600 字符，向本地模型单次请求最多 12 条候选（模型离线时不会回退云端）。
 
-### 让本地模型使用本书术语
+1. 核对译名、删去普通词，或点「校对与编辑」手动补充。
+2. 点击「保存并启用」，每次翻译请求最多自动携带 12 条命中词对，日志会标注命中情况。
+3. 长书可切换章节再次生成，已有词条会保留。切换目标语言会自动停用不匹配的词表。
 
-在「翻译工作台」选好本地模型和目标语言，点击「本地生成」。EPUB 可以先选章节。程序从所选范围的前 1500 段内抽取最多 1600 个字符，向本机模型请求一次，最多返回 12 条候选。模型离线时不会改用云端。
+若未保存词表便直接勾选「使用本书术语库」，则会触发较慢的分批预扫描。
 
-1. 核对人名、地名和专有名词，改掉不合适的译名，删除普通词。也可以点「校对与编辑」手动补词。取消会放弃这次草稿。
-2. 点「保存并启用」，再试译含有这些名字的段落。翻译时每次只发送当前原文命中的词对，最多 12 条。日志里的「首次命中」表示已经发送，请在译文中确认模型是否采纳。
-3. 长篇可以换章节再生成，已有译名会保留。每本书保存一份词表，切换目标语言会停用不匹配的词表。
+### 3. 续译、重译与版本管理
 
-若没有现成词表，直接勾选「使用本书术语库」开始翻译会由所选模型分批预扫描，耗时较长。想先检查候选词时，请先点「本地生成」。
+- **继续翻译**：打开原书后自动恢复断点记录的语言、分段、策略与章节范围；调整冲突时可点「恢复上次设置」。模型端点与密钥不会自动切换或回填，请自行确认。
+- **从头重译**：会先分别备份未完成进度与现有正式译本（备份失败则中止），新译本完成后才替换正式版本。
+- **版本与进度快照**：每本书分别保留最近 20 份正式译本快照和 20 份进度快照；进度 ZIP 可能含原文、译文与自定义提示词，请妥善保管。
+- **回收站**：移入回收站会连带保留原书、译本、断点、术语与版本，支持立即撤销和冲突校验还原，仅在确认「彻底删除」后清除。
+- **迁移备份**：请一并备份 `test_books/`（含 `.mollibrary/` 索引与回收站及隐藏文件）和 `webui/runs/versions/`。
 
-### 继续翻译还是从头重译
+### 4. 日语助读
 
-重新打开书库里的**原书**，进入「翻译工作台」。看到「已保存进度」后，检查段数、目标语言、分段长度和章节，再点「继续翻译」。例如上次按 160 字符分段，后来把全局设置改为 640，工作台会优先使用这本书断点里的 160。
+打开 EPUB 或 TXT（UTF-8 / CP932，每 100 行一节）书籍详情，展开「日语助读」。可独立开关「汉字平假名」与「外来词原词」；双语 EPUB 可选标注原文或译文，并可开启**短段对照**对相邻日/中对话块重排，导出 `*_ja-short.epub`（与 `*_ja-reading.epub` 并存）。
 
-- **继续翻译。** 工作台会带入可找回的设置。更改了分段、语言、翻译策略或章节范围时，点「恢复上次设置」即可还原。仍需自行选择对应的模型和推理来源，程序不会切换接口或恢复密钥。缺少配置记录的旧断点需要手动核对。仅上传一份临时译本无法重建续译点。
-- **从头重译。** 在「续译方式」选择「从头开始」，确认「备份并重译」。会先备份未完成的进度和已有正式译本，备份失败就停止。新译本完成时才替换正式译本。如果只想比较翻译参数，使用「快速试译」即可，原进度保持不变。
-- **找回进度。** 在书籍详情的「历史版本」里选择「恢复进度」，当前未完成的进度会先备份。之后回到翻译工作台继续。原书、正式译本和当前术语库保持不变。也可以提前「保存翻译进度」并写备注。每本书分别保留最近 20 份进度和 20 份正式译本。进度 ZIP 可能包含原文、译文和自定义提示词，请妥善保管。
-- **迁移书库。** 一起复制原书、隐藏的断点、续译设置（例如 `.A.epub.resume.json`）、术语库和已有临时译本。历史版本另保存在 `webui/runs/versions/`。恢复时会核对源书内容，避免旧进度套用到同名新版。
+- 预览与导出完全离线，基于 **Fugashi + UniDic-lite**。读音按词切分并保留送假名（如「食べる」仅在「食」上标「タ」）；外来词原词依据词典及少量常见词补充（如 [パン → pão](https://kotobank.jp/word/%E3%81%B1%E3%82%93-362590)、[コーヒー → koffie](https://kotobank.jp/word/%E7%8F%88%E7%90%B2-498320)）。专名、多音字与词源仍建议人工复核。
+- 启动前设置 `MOLLIBRARY_UNIDIC_DIR`（含 `sys.dic`）可切换到兼容的自定义 UniDic 词典。
+- 可在术语表的「日语助读」中设定全书统一读音或外文拼写（仅建议用于无歧义词条）。
+- 「本地 AI 校对本章」仅在主动触发时将短上下文送交本机模型做候选选择（单次最多 120 处）；已有注音、确定术语与语法规则优先。
+- 本机 Index-Translate 分层提示模式在日译简中时会检查孤立残留的平假名并局部重试一次，云端与自定义提示词不受影响。
 
-### 书库索引、版本和回收站
+### 5. 排版工作台与导出
 
-「我的书库」按书名、作者、文件名或语言搜索，每页 20 本。程序会在本地缓存 EPUB 的书名、作者、语言和封面状态，书籍变动后自动更新。「重建索引」可重新读取全库元数据。「日语书籍」按 EPUB 语言标签筛选。
+在「排版工作台」调整字体、页边距、阅读顺序及可选嵌入 **Noto CJK** 字体，预览后零重译导出新版本。发布前会执行内部结构校验；若系统安装了 `epubcheck` 命令或配置了 `BBM_EPUBCHECK_JAR` + Java，还会自动调用 [EPUBCheck](https://github.com/w3c/epubcheck)。导出 AZW3/MOBI 需本机可用 Calibre 的 `ebook-convert`，EPUB 导出无此依赖。
 
-- 在书籍详情的「历史版本」里给正式译本保存快照，可填写备注、下载或恢复。每本源书按完整文件名保留最近 20 个快照。恢复时先备份现有译本，再替换正式译本。源书、续译点和已有导出文件保持原样。
-- 「移入回收站」会一起保留源书、所属译本、续译点、术语和历史版本。可以立即撤销，也可以在「回收站」查看文件清单和还原。同名文件会阻止还原。回收站没有定期清空，只有确认「彻底删除」后才会清除该条记录关联的文件和版本。
-- 迁移时请把书库隐藏目录 `.mollibrary/` 和 `webui/runs/versions/` 一起备份。前者包含索引和回收站，后者保存版本文件及其归属记录。
+### 6. Tailscale 远程访问
 
-### 日语助读
+1. 服务器与客户端均接入 Tailscale，在服务器终端通过启动脚本运行 Mollibrary。
+2. 本机打开 `http://127.0.0.1:8723/`，进入「设置 → 网络 → 开启 Tailscale 访问」后重启服务。
+3. 在客户端打开设置页显示的 Tailscale 地址即可使用。
 
-打开 EPUB 或 TXT 的书籍详情，展开「日语助读」。可分别开关「汉字平假名」和「外来词原词」，并在双语 EPUB 中选择标注原文或译文。导出会生成整本副本，保留原书已有的注音。TXT 支持 UTF-8 和 CP932，每 100 行分为一节。
+开启后仅额外在服务器的 Tailscale IPv4 地址上监听 HTTP。Mollibrary 无内置登录认证，请依赖 Tailscale 访问规则控制权限。
 
-- 预览默认使用本地 UniDic Lite。需要其他兼容版本时，可在启动服务前将环境变量 `MOLLIBRARY_UNIDIC_DIR` 指向含 `sys.dic` 的 UniDic 词典目录。
-- 在翻译工作台的术语库中打开「日语助读」，为原词填写全书通用的假名或外文拼写。保存后对源书和双语原文生效。不要为不同语境有不同意思的词指定统一拼写。
-- 点击「本地 AI 校对本章」，让本机模型根据短上下文选择读音或原词。一次最多处理 120 处，可再次点击继续。只对主动校对的章节使用模型，失败时保留词典预览。切换标注版本或离开页面会清除临时选择，请先导出。已有注音、明确的术语和语法规则优先，拟声词和专名仍有可能误判。
-- 本机 Index-Translate 的分层提示模式在日译简中时会检查句中残留的平假名。对单个可定位的片段最多补译一次，保留周围文字。自定义提示和云端请求不受影响。
+---
 
-标注使用随 WebUI 安装的 Fugashi 和 UniDic-lite 在本地完成，不调用翻译模型。读音按词切分，保留送假名，例如「食べる」只在「食」上方显示「タ」。外来词以词典原词和少量常见复合词补充为依据，例如 [パン → pão](https://kotobank.jp/word/%E3%81%B1%E3%82%93-362590) 和 [コーヒー → koffie](https://kotobank.jp/word/%E7%8F%88%E7%90%B2-498320)。无匹配的词会保留原样，专名、多音字和词源可能误判。
+## 双语合并
 
-### 合并英文原版和中文出版译本
+进入「我的书库 → 合并双语书 → 自动合并」，上传或选择英文原版与中文出版译本 EPUB。可先试合并前两章或直接合并整书：系统会对齐章节与段落，优先复用可靠的出版译文，有模型时补译确认的缺口，其余保留英文原文；完成后导出 EPUB 及逐段来源质量报告，中断可从最近章节继续。
 
-进入「我的书库 → 合并双语书 → 自动合并」，上传或选择两本 EPUB，设置质量和阅读粒度，再试合并前两章或合并整书。程序匹配章节和文本，优先复用可信的出版译文。有可用模型时补译可确认的缺口，其余内容保留英文原文。完成后可以下载 EPUB 和带译文来源的质量报告，也可以在排版工作台预览。中断后从最近完成的章节继续。
+在 WebUI 的 Python 环境中安装本地向量模型：
 
-在项目根目录使用 WebUI 的 Python 环境安装向量模型。
-
-```sh
+```bash
 python -m pip install -r requirements-alignment.txt
-python -m webui.local_llm.reference_setup                   # 默认 E5，约 135 MB
-python -m webui.local_llm.reference_setup --model labse     # 可选 LaBSE，约 488 MB
+python -m webui.local_llm.reference_setup               # 默认 E5（约 135 MB）
+python -m webui.local_llm.reference_setup --model labse # 可选 LaBSE（约 488 MB）
 ```
 
-高质量模式会结合段落边界做句级搜索，并有限次调用模型检查疑难配对。可在模型中心启动本地翻译模型。已安装 Ollama 指令模型时，可在启动 WebUI 前设置 `BBM_MERGE_REVIEW_MODEL` 供语义校验使用。选择「仅用本地模型」可以离线运行。主动选择已配置的云端接口时，待校验或补译的片段会发送给该服务商，向量计算仍在本机完成。参考辅助和手动配对模式也可继续使用。
+选择「仅用本地模型」即可完全离线运行（若本机装有 Ollama 指令模型，可通过 `BBM_MERGE_REVIEW_MODEL` 指定语义校验模型）。仅在显式选择云端配置时，待校验/补译片段才会发送至对应服务商，向量计算始终在本地完成。同时保留参考辅助与手动配对模式。
 
-排版工作台会在导出前检查 EPUB 结构。系统能运行 `epubcheck` 命令，或通过 `BBM_EPUBCHECK_JAR` 指定 JAR 且 Java 可用时，还可运行 [EPUBCheck](https://github.com/w3c/epubcheck)。导出 AZW3 或 MOBI 时，运行 WebUI 的电脑需要安装 Calibre 并能调用 `ebook-convert`。EPUB 导出可以单独使用。
-
-### 从 Tailscale 内的其他设备访问
-
-1. 让服务器和客户端都连接 Tailscale。在服务器终端运行启动脚本。
-2. 在服务器本机打开 `http://127.0.0.1:8723/`，进入「设置 → 网络」，点击「开启 Tailscale 访问」。随后用同一个脚本重新启动。如果由系统服务管理，则重启 WebUI 服务。
-3. 在客户端浏览器打开设置页显示的 Tailscale 地址，即可选模型、上传书籍和翻译。
-
-开启后只额外监听服务器的 Tailscale IPv4 地址，使用 HTTP。访问权限由 Tailscale 规则管理，Mollibrary 无独立登录。本机地址仍可使用，下次启动会沿用已保存的设置。
+---
 
 ## 处理 PDF
 
-在「PDF 文档处理」上传文件，再按你想要的结果选择处理方式。
+在「PDF 文档处理」上传文件并选择工作流：
 
 | 处理方式 | 适合场景 | 依赖 | 输出 |
 | --- | --- | --- | --- |
-| **文字提取 / OCR** | 将 PDF 转为可重排电子书。优先提取已有文字层，需要时通过本地 OCR 识别扫描页。 | PyMuPDF。没有可用文字层的页面需要启用 OCR。 | EPUB 或 TXT。安装 Calibre 后可导出 AZW3、MOBI。 |
-| **本地视觉端到端直译（Index-Translate）** | 用本地模型直接读取并翻译扫描页，也可在文字层可靠时走文本翻译。 | PyMuPDF，以及已启用视觉投影并正在运行的 Index-Translate 2B 或 9B。 | 纯译文或双语 EPUB。安装 Calibre 后可导出 AZW3、MOBI。 |
+| **文字提取 / OCR** | 将文字型或扫描 PDF 转为可重排电子书 | PyMuPDF（扫描件需启用 OCR） | EPUB、TXT（配 Calibre 可出 AZW3/MOBI） |
+| **本地视觉直译（Index-Translate）** | 直接读取并翻译扫描页，文字层可靠时自动走文本翻译 | PyMuPDF + 启用视觉投影的 Index-Translate 2B/9B | 纯译文或双语 EPUB（配 Calibre 可出 AZW3/MOBI） |
 
-**文字提取 / OCR。** 可逐页检查和修改识别出的文字，再用保存的校正内容重建电子书。如需后续翻译，把生成的 EPUB 送入翻译书库。可选的 AI 校对默认关闭。
+- **文字提取 / OCR**：逐页检查与编辑文本后重建电子书，可送入翻译书库继续翻译；远程 AI 校对默认关闭。
+- **本地视觉直译**：在「模型中心」启用视觉模式启动 Index-Translate，可先「试译前 5 页」或填写从 1 开始的物理页码范围（如 `15-17`），留空则处理全文。支持逐页编辑 Markdown 译文、单页重试、重新生成或送入排版工作台；参数不变时自动复用已完成页面。
 
-**本地视觉直译。** 在「模型中心」启动 Index-Translate 时启用视觉。回到「PDF 文档处理」，切换到视觉直译并等待模型就绪。选择目标语言后，可点击「试译前 5 页」，或手动填写 `15-17` 等页码范围。这里使用从 1 开始计数的 PDF 实际页码。留空会处理整份 PDF。翻译设置相同时，可以复用已完成的页面。
+详细选项与故障排查见 [PDF 文档处理指南](docs/document_processing.md)。
 
-在「逐页校正」里可编辑 Markdown 译文、重译单页，或按已保存的内容重新生成电子书。双语成品可送到「排版工作台」。复杂公式、表格、插图和模糊扫描页建议先抽查。导出电子书采用可重排版式，页面布局可能与原始 PDF 不同。
-
-解析器选项、存储与故障排查见 [PDF 文档处理指南](docs/document_processing.md)。
+---
 
 ## 模型配置
 
-本地启动器会下载并校验 GGUF 权重，再用 llama.cpp 启动模型。下表为下载体积，按十进制 GB 估算，另需下载 llama.cpp 和其他依赖。Index-Translate 的文字与视觉模式共用同一份模型权重，视觉模式需额外下载配套的投影文件。
+启动器会自动下载并校验 GGUF 权重，经由 `llama.cpp` 运行。下表为十进制 GB 估算体积，不含运行时依赖。
 
 | 模型 | 仅文字权重 | 含视觉投影 |
 | --- | ---: | ---: |
@@ -167,50 +180,69 @@ python -m webui.local_llm.reference_setup --model labse     # 可选 LaBSE，约
 | Index-Translate 2B | 1.31 GB | 1.67 GB |
 | Index-Translate 9B | 5.78 GB | 6.40 GB |
 
-- **设备选择。** 支持 CPU 模式。Windows 和 Linux x64 使用 Vulkan 加速，Apple Silicon 使用 Metal。
-- **Vulkan 视觉模型。** 设备报告的可用显存达到 4 GiB（2B）或 10 GiB（9B）时，启动器可以尝试把全部模型层放到 GPU。低于该阈值时使用该模型的默认 GPU 层数。可通过 `BBM_LLM_NGL` 覆盖，实际加载层数请查看运行状态。
-- **云端配置。** 在「模型中心」维护服务商配置，在「翻译工作台」按任务选择模型来源。当前云端配置也会同步到 `config.json`，供翻译命令行使用。
+- **硬件加速**：支持 CPU、Vulkan（Windows / Linux x64）与 Metal（Apple Silicon）。
+- **Vulkan 视觉卸载**：可用显存达到 4 GiB（2B）或 10 GiB（9B）时尝试全层卸载到 GPU，否则按模型默认层数运行，可用 `BBM_LLM_NGL` 手动覆盖。
+- **云端配置**：在「模型中心」管理 OpenAI/Anthropic 兼容配置，当前启用配置会同步到 `config.json` 供命令行使用。
 
-WebUI 默认使用端口 `8723`（`BBM_WEBUI_PORT`）。托管的本地模型服务优先使用 `8724`（`BBM_LLM_PORT`）。模型默认缓存于 `webui/.llm-cache/`，可用 `BBM_LLM_CACHE` 指定目录。
+---
 
 ## 命令行
 
-在项目根目录、启动器创建的 Python 环境中运行。翻译图书前可参考 [配置示例](config.example.json)，在 `config.json` 中配置服务商。
+在项目根目录激活 `.venv` 后运行；命令行翻译前可参考 [config.example.json](config.example.json) 创建 `config.json`。
 
 ```bash
-# 正式翻译前先试译几段
+# 先试译前 10 段
 python make_book.py --book_name book.epub --language zh-hans --test --test_num 10
 
 # 将带文字层的 PDF 转为 EPUB
 python make_ebook.py --pdf book.pdf --ocr off --formats epub
 
-# 使用正在运行的本地视觉模型试译 PDF 前五页
+# 使用本地视觉模型试译扫描 PDF 第 1–5 页
 python make_ebook.py --pdf scan.pdf --doc-id my-scan --vlm --vlm-pages 1-5 --vlm-target zh-hans --formats epub
+
+# 查看已安装的 PDF、OCR 与导出组件
+python make_ebook.py --info
 ```
 
-更多参数见 [命令行参考](docs/cmd.md)、[语言代码](docs/model_lang.md) 和 [提示词指南](docs/prompt.md)。运行 `python make_ebook.py --info` 可查看已安装的 PDF、OCR 和格式转换组件。
+更多文档：[命令行参考](docs/cmd.md) · [语言代码](docs/model_lang.md) · [提示词指南](docs/prompt.md)
+
+---
 
 ## 数据与隐私
 
-迁移书库或保留运行记录时，可备份下列目录和文件。
-
-| 默认位置 | 内容 |
+| 默认路径 | 内容 |
 | --- | --- |
-| `test_books/` | 源书、译本、排版版本，以及隐藏的断点和术语表文件。 |
-| `doc_library/` | 源 PDF、文档任务、逐页处理结果与成品。 |
-| `webui/runs/`、`webui/schedule.json`、`webui/last_task.json` | 翻译历史、日志、定时队列与最近任务状态。 |
-| `config.json`、`cloud_profiles.json`、`webui/local_model.json` | 云端与本地模型配置。前两个文件可能含有 API Key。 |
+| `test_books/` | 一书一目录工作区、原书、双语与日语助读成品、排版快照、隐藏缓存及 `.mollibrary/`（索引与回收站） |
+| `doc_library/` | 源 PDF、文档任务、逐页结果与成品 |
+| `webui/runs/`、`webui/schedule.json`、`webui/last_task.json` | 运行历史、日志、版本快照、定时队列与最近任务状态 |
+| `config.json`、`cloud_profiles.json`、`webui/local_model.json` | 服务商与本地模型配置（前两项可能含 API Key，已忽略入库） |
 
-OCR 和托管的本地视觉模型在本机运行。使用云端翻译或启用远程 AI 校对时，所选文字会发给对应的服务商。WebUI 默认仅监听本机回环地址，且没有内置登录认证。允许其他设备访问时，请在外层配置访问控制。详见 [网络配置说明](docs/reliability/PHASE_1_NETWORK.md)。
+OCR、向量对齐、日语标注与托管本地模型均在本机离线运行；仅在你主动选择云端模型或开启远程 AI 校对时才会将相应片段发给服务商。WebUI 默认仅绑定 `127.0.0.1` 且无内置登录认证，开放到其他设备前请务必配置访问控制。详见 [网络配置说明](docs/reliability/PHASE_1_NETWORK.md)。
+
+---
 
 ## 开发
 
-默认的 Vue 3 前端在 `webui/frontend-next/`，后端使用 FastAPI。参见 [WebUI API 概览](webui/README.md#主要-api)、[PDF 子系统设计](document_processing/DESIGN.md) 和 [文档接口约定](document_processing/CONTRACT.md)。
+- **前端**：`webui/frontend-next/`（Vue 3 + TypeScript + Vite）
+- **后端**：`webui/`（FastAPI）、`book_maker/`（翻译与排版引擎）、`document_processing/`（PDF 子系统）
 
-后端使用 `pytest`。在 `webui/frontend-next/` 下运行 `npm ci` 安装前端依赖，`npm test` 运行 Vitest，`npm run typecheck` 检查类型，`npm run build` 重新构建资源。部分集成测试需要外部翻译服务、OCR 引擎或 Calibre。
+```bash
+# 后端测试
+pytest
+
+# 前端测试、类型检查与构建（在 webui/frontend-next/ 下）
+npm ci
+npm test
+npm run typecheck
+npm run build
+```
+
+相关文档：[WebUI API 概览](webui/README.md#主要-api) · [PDF 子系统设计](document_processing/DESIGN.md) · [文档接口约定](document_processing/CONTRACT.md)
+
+---
 
 ## 许可证与致谢
 
-Mollibrary 使用 [MIT 许可证](LICENSE)，保留上游 [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker) 的原版权声明。项目使用 [llama.cpp](https://github.com/ggml-org/llama.cpp)、[EbookLib](https://github.com/aerkalov/ebooklib)、[PyMuPDF4LLM](https://github.com/pymupdf/pymupdf4llm)、[RapidOCR](https://github.com/RapidAI/RapidOCR) 和 [Calibre](https://calibre-ebook.com/)，并可选用 [Docling](https://github.com/DS4SD/docling) 和 [EPUBCheck](https://github.com/w3c/epubcheck)。部分 WebUI 设计借鉴了 [AstrBot](https://github.com/AstrBotDevs/AstrBot)。
+Mollibrary 使用 [MIT 许可证](LICENSE)，保留上游 [bilingual_book_maker](https://github.com/Yihong0618/bilingual_book_maker) 的原版权声明。项目使用 [llama.cpp](https://github.com/ggml-org/llama.cpp)、[EbookLib](https://github.com/aerkalov/ebooklib)、[PyMuPDF4LLM](https://github.com/pymupdf/pymupdf4llm)、[RapidOCR](https://github.com/RapidAI/RapidOCR) 和 [Calibre](https://calibre-ebook.com/)，并可选用 [Docling](https://github.com/docling-project/docling) 和 [EPUBCheck](https://github.com/w3c/epubcheck)。
 
-请仅处理公有领域作品或你有权处理的内容。使用前请阅读 [免责声明](disclaimer.md)。
+请仅处理公有领域作品或你有权处理的内容，使用前请阅读 [免责声明](disclaimer.md)。
